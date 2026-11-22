@@ -1,0 +1,26 @@
+# apple firmware, bootrom dumps and anything derived from them stay local
+firmware/
+*.ipsw
+*.img3
+*.dfu
+*.dmg
+*.dec
+*.macho
+
+# build outputs
+build/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# local environments and secrets
+.venv/
+.env
+*.env
+.claude/settings.local.json
+reference/
+
+# local scratch
+trace.log
+.irecovery

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fourscore_tools"
+version = "0.1.0"
+description = "firmware tooling for the fourscore iphone 4 emulator"
+requires-python = ">=3.12"
+dependencies = ["cryptography>=42"]
+
+[project.scripts]
+fourscore-tools = "fourscore_tools.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fourscore_tools*"]
+
+[tool.mypy]
+strict = true

@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+import pytest
+
+from fourscore_tools import devicetree as dt
+from fourscore_tools import kernelboot as kb
+from fourscore_tools import macho
+
+ROOT = Path(__file__).resolve().parents[2]
+REAL_KERNEL = ROOT / "firmware/decrypted/kernelcache.release.n90.macho"
+REAL_DT = ROOT / "firmware/decrypted/DeviceTree.n90ap.img3.dec"
+
+
+def _node(name: str, parent: dt.DtNode | None = None, **props: bytes) -> dt.DtNode:
+    node = dt.DtNode(props={"name": name.encode() + b"\x00", **props}, parent=parent)
+    if parent is not None:
+        parent.children.append(node)
+    return node
+
+
+def _tree() -> dt.DtNode:
+    z = bytes
+    root = _node("device-tree", **{
+        "clock-frequency": z(4), "platform-name": z(32), "model-number": z(32),
+        "region-info": z(32), "serial-number": z(32), "mlb-serial-number": z(32)})
+    _node("chosen", root, **{
+        "firmware-version": z(256), "root-matching": z(256), "chip-id": z(4), "board-id": z(4),
+        "unique-chip-id": z(8), "die-id": z(8), "display-scale": z(4), "display-rotation": z(4),
+        "debug-enabled": z(4), "secure-boot": z(4), "production-cert": z(4),
+        "development-cert": z(4), "system-trusted": z(4)})
+    cpus = _node("cpus", root)
+    _node("cpu0", cpus, **{k: z(4) for k in (
+        "clock-frequency", "memory-frequency", "bus-frequency", "peripheral-frequency",
+        "fixed-frequency", "timebase-frequency", "cpu-version")})
+    _node("arm-io", root, **{"clock-frequencies": z(256), "usbphy-frequency": z(4),
+                             "chip-revision": z(4)})
+    flash = _node("flash-controller0", root.children[-1])
+    disk_props = {name: z(4) for name in kb.NAND_U32_PROPS}
+    disk_props["device-readid"] = z(8)
+    _node("disk", flash, **disk_props)
+    _node("memory", root, reg=z(8))
+    _node("vram", root, reg=z(8))
+    _node("pram", root, reg=z(8))
+    return root
+
+
+def _kernel(entry: int | None = 0x80002010) -> macho.MachO:
+    blob = bytes(range(256)) * 32
+    segs = [macho.Segment("__TEXT", 0x80001000, 0x3000, 0, 0x1000),
+            macho.Segment("__DATA", 0x80004000, 0x2000, 0x1000, 0x800),
+            macho.Segment("__LAST", 0x80006000, 0, 0, 0)]
+    return macho.MachO(12, 2, segs, blob, entry)
+
+
+def test_bundle_round_trip() -> None:
+    b = kb.Bundle(0x40002010, 0x40010000, [kb.BundleSegment(0x40001000, b"abc"),
+                                          kb.BundleSegment(0x40005000, b"")])
+    assert kb.Bundle.parse(b.serialize()) == b
+
+
+@pytest.mark.parametrize("blob", [b"", b"FSBT", b"XXXX" + bytes(16), kb.BUNDLE_HEADER.pack(b"FSBT", 1, 0, 0, 5)])
+def test_bundle_rejects_malformed(blob: bytes) -> None:
+    with pytest.raises(kb.KernelBootError):
+        kb.Bundle.parse(blob)
+
+
+def test_bundle_rejects_truncated_data() -> None:
+    good = kb.Bundle(1, 2, [kb.BundleSegment(0x40000000, b"0123456789")]).serialize()
+    with pytest.raises(kb.KernelBootError):
+        kb.Bundle.parse(good[:-3])
+
+
+def test_layout_and_boot_args() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree())
+    assert bundle.entry == 0x40002010
+    by_phys = {s.phys: s.data for s in bundle.segments}
+    assert by_phys[0x40001000] == _kernel().blob[0:0x1000]
+    assert by_phys[0x40004000] == _kernel().blob[0x1000:0x1800]
+    args = by_phys[bundle.r0]
+    assert len(args) == kb.BOOT_ARGS_BYTES
+    rev, ver, virt, phys, mem, top = struct.unpack_from("<HHIIII", args, 0)
+    assert (rev, ver, virt, phys, mem) == (2, 3, kb.VIRT_BASE, kb.PHYS_BASE, kb.USABLE_SIZE)
+    assert top % kb.TTB_ALIGN == 0
+    dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
+    dt_phys = dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE
+    assert dt_phys % kb.PAGE == 0 and dt_phys >= 0x40006000
+    assert len(by_phys[dt_phys]) == dt_len
+    # everything the kernel is told about sits below the page table area
+    assert dt_phys + dt_len <= bundle.r0 and bundle.r0 + kb.BOOT_ARGS_BYTES <= top
+    assert args[56:56 + 256].split(b"\x00")[0].decode() == kb.DEFAULT_COMMAND_LINE
+    assert struct.unpack_from("<II", args, 312) == (0, kb.DRAM_SIZE)
+
+
+def test_physical_pointer_option() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(pointers_virtual=False))
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
+    assert dt_ptr < kb.VIRT_BASE and len(next(s.data for s in bundle.segments if s.phys == dt_ptr)) == dt_len
+
+
+def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(ecid=0x1122334455667788, serial_number="SER123"))
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
+    blob = next(s.data for s in bundle.segments if s.phys == dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE)
+    root = dt.parse(blob)
+    chosen = root.find("/chosen")
+    assert chosen is not None
+    assert chosen.props["chip-id"] == struct.pack("<I", 0x8930)
+    assert chosen.props["unique-chip-id"] == struct.pack("<Q", 0x1122334455667788)
+    assert chosen.props["debug-enabled"] == struct.pack("<I", 1)
+    assert chosen.string("firmware-version") == kb.FIRMWARE_VERSION
+    assert "Partition ID" in (chosen.string("root-matching") or "")
+    assert root.string("serial-number") == "SER123"
+    cpu = root.find("/cpus/cpu0")
+    assert cpu is not None and cpu.u32s("clock-frequency") == [800000000]
+    assert cpu.u32s("timebase-frequency") == [24000000]
+    table = root.find("/arm-io")
+    assert table is not None
+    freqs = table.u32s("clock-frequencies")
+    assert len(freqs) == 64 and freqs[:3] == [24000000, 800000000, 500000000] and freqs[60:] == [0] * 4
+    assert root.find("/memory").u32s("reg") == [kb.PHYS_BASE, kb.USABLE_SIZE]  # type: ignore[union-attr]
+    assert root.find("/vram").u32s("reg") == [kb.VRAM_BASE, kb.VRAM_SIZE]  # type: ignore[union-attr]
+    assert root.find("/pram").u32s("reg") == [kb.PRAM_BASE, kb.PRAM_SIZE]  # type: ignore[union-attr]
+    # the reserved area ends exactly at the top of dram and sits above everything usable
+    assert kb.PRAM_BASE + kb.PRAM_SIZE <= kb.PHYS_BASE + kb.DRAM_SIZE
+    assert kb.VRAM_BASE == kb.PHYS_BASE + kb.USABLE_SIZE
+    disk = root.find("/arm-io/flash-controller0/disk")
+    assert disk is not None
+    assert disk.u32s("#ce") == [4] and disk.u32s("#ce-blocks") == [4152]
+    assert disk.u32s("#page-bytes") == [8192] and disk.u32s("vendor-type") == [0x100014]
+    assert disk.props["device-readid"] == struct.pack("<Q", 0x000043547294D7EC)
+    # no timing word may stay zero, the kernel divides by some of them
+    assert all(disk.u32s(n)[0] for n in kb.NAND_U32_PROPS)
+    mm = root.find("/chosen/memory-map")
+    assert mm is not None
+    assert struct.unpack("<II", mm.props["DeviceTree"]) == (dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE, dt_len)
+    assert struct.unpack("<II", mm.props["BootArgs"]) == (bundle.r0, kb.BOOT_ARGS_BYTES)
+    assert struct.unpack("<II", mm.props["Kernel"]) == (0x40001000, 0x5000)
+
+
+def test_errors() -> None:
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(_kernel(entry=None), _tree())
+    bad = _kernel()
+    bad.segments.append(macho.Segment("__BAD", 0x1000, 0x1000, 0, 0))
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(bad, _tree())
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(_kernel(), _tree(), kb.BootConfig(command_line="x" * 300))
+    tree = _tree()
+    chosen = tree.find("/chosen")
+    assert chosen is not None
+    del chosen.props["chip-id"]
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(_kernel(), tree)
+
+
+@pytest.mark.skipif(not (REAL_KERNEL.exists() and REAL_DT.exists()), reason="firmware not extracted")
+def test_real_firmware_bundle() -> None:
+    kernel = macho.MachO.parse(REAL_KERNEL.read_bytes())
+    tree = dt.parse(REAL_DT.read_bytes())
+    assert dt.serialize(tree) == REAL_DT.read_bytes()
+    bundle = kb.build_bundle(kernel, tree)
+    assert bundle.entry == 0x4007A058
+    assert bundle.r0 % kb.PAGE == 0
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    top = struct.unpack_from("<I", args, 16)[0]
+    assert top % kb.TTB_ALIGN == 0 and top > 0x40B4F000
+    for seg in bundle.segments:
+        assert kb.PHYS_BASE <= seg.phys and seg.phys + len(seg.data) <= top

@@ -1,0 +1,301 @@
+"""builds the boot bundle that starts the kernel directly, standing in for iboot's last steps.
+
+iboot loads the kernel segments, fills the device tree it received, writes a
+boot_args block and jumps in with the mmu off. this module reproduces that
+contract offline so the emulator only has to copy the result into dram.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+
+from .devicetree import DtNode, serialize
+from .macho import MachO
+
+VIRT_BASE = 0x80000000
+PHYS_BASE = 0x40000000
+DRAM_SIZE = 0x20000000
+# the top of dram is carved out the way iboot does it: video memory and the persistent ram the
+# kernel scans for a previous panic log, both described by the /vram and /pram tree nodes
+VRAM_SIZE = 0x00800000
+PRAM_SIZE = 0x00100000
+RESERVED_TOP = 0x01000000
+USABLE_SIZE = DRAM_SIZE - RESERVED_TOP
+VRAM_BASE = PHYS_BASE + USABLE_SIZE
+PRAM_BASE = VRAM_BASE + VRAM_SIZE
+PAGE = 0x1000
+# the kernel puts its first level translation table at topOfKernelData
+TTB_ALIGN = 0x4000
+
+# the kernel's pe_identify_machine panics with "epoch mismatch" unless the version is 3;
+# the revision is not checked there and keeps the value ios 4 and 5 iboots wrote
+BOOT_ARGS_REVISION = 2
+BOOT_ARGS_VERSION = 3
+BOOT_ARGS_BYTES = 320
+COMMAND_LINE_BYTES = 256
+DEFAULT_COMMAND_LINE = "-v serial=3 debug=0x14e rd=disk0s1"
+FIRMWARE_VERSION = "iBoot-1219.62.16"
+# partition id 1 is the system volume of the lwvm layout
+ROOT_MATCHING = ("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
+                 "<dict><key>Partition ID</key><integer>1</integer></dict></dict>")
+
+# the clock table iboot builds at /arm-io/clock-frequencies, read from a running iboot on
+# the emulated clock tree (55 words; the property holds 64, the rest are zero). slots 5 and
+# 6 are the cpu and memory clocks, which iboot only programs later in its boot, so they carry
+# the values the performance state settles on.
+CLOCK_FREQUENCIES = [
+    24000000, 800000000, 500000000, 1026000000, 0, 800000000, 200000000, 800000000,
+    0, 800000000, 200000000, 102600000, 1026000000, 160000000, 51300000, 200000000,
+    100000000, 0, 102600000, 51300000, 200000000, 48857142, 0, 2000000,
+    342000000, 0, 200000000, 100000000, 200000000, 160000000, 200000000, 171000000,
+    100000000, 102600000, 100000000, 100000000, 51300000, 54000000, 0, 68400000,
+    342000000, 51300000, 0, 51300000, 0, 0, 12000000, 24000000,
+    24000000, 48857142, 24000000, 24000000, 1000000, 1000000, 1000000,
+]
+CLOCK_TABLE_ENTRIES = 64
+FREQ_CPU = 800000000
+FREQ_MEMORY = 200000000
+FREQ_BUS = 100000000
+FREQ_PERIPHERAL = 100000000
+FREQ_FIXED = 24000000
+FREQ_TIMEBASE = 24000000
+FREQ_USBPHY = 24000000
+CHIP_ID = 0x8930
+CHIP_REVISION = 0x50
+CORTEX_A8_MIDR = 0x410FC080
+
+# geometry and timing iboot's nand driver writes into /arm-io/flash-controller0/disk from its chip
+# table (docs/nand-a4.md section 3.3); the kernel counts chips from these, so zeros mean "no nand".
+# chips sit on fmi0 ce0, ce1 and fmi1 ce8, ce9. the timing words only matter on silicon.
+NAND_NODE = "/arm-io/flash-controller0/disk"
+NAND_CHIP_ID = 0x000043547294D7EC
+NAND_CLOCKS = 10
+NAND_U32_PROPS: dict[str, int] = {
+    "#ce": 4, "#ce-blocks": 4152, "#block-pages": 128, "#page-bytes": 8192, "#spare-bytes": 436,
+    "#databus": 8, "#die-ce": 1, "caus-ce": 1, "blocks-cau": 4152, "cau-bits": 13,
+    "page-bits": 13, "block-bits": 7, "bbt-format": 8, "ce-bitmap": 0x303,
+    "meta-per-logical-page": 12, "valid-meta-per-logical-page": 10, "logical-page-size": 8192,
+    "vendor-type": 0x100014, "ecc-correctable": 30, "ecc-threshold": 25,
+    "mlc-pages": 128, "slc-pages": 64, "max-transaction-size": 0x4000,
+    "ce-setup-clks": NAND_CLOCKS, "ce-hold-clks": NAND_CLOCKS, "read-setup-clks": NAND_CLOCKS,
+    "read-hold-clks": NAND_CLOCKS, "read-pre-clks": NAND_CLOCKS, "read-post-clks": NAND_CLOCKS,
+    "read-dccycle-clks": NAND_CLOCKS, "write-setup-clks": NAND_CLOCKS,
+    "write-hold-clks": NAND_CLOCKS, "write-pre-clks": NAND_CLOCKS,
+    "write-post-clks": NAND_CLOCKS, "whr-clks": NAND_CLOCKS, "adl-clks": NAND_CLOCKS,
+}
+
+BUNDLE_MAGIC = b"FSBT"
+BUNDLE_VERSION = 1
+BUNDLE_HEADER = struct.Struct("<4sIIII")
+BUNDLE_SEGMENT = struct.Struct("<II")
+
+
+class KernelBootError(ValueError):
+    """raised when the kernel or tree cannot be laid out for a boot."""
+
+
+@dataclass(frozen=True)
+class BootConfig:
+    command_line: str = DEFAULT_COMMAND_LINE
+    ecid: int = 0x0000001C008EF4C5
+    serial_number: str = "FOURSC0RE001"
+    # the stub converts only r0 to virtual, so pointers inside boot_args are assumed virtual
+    pointers_virtual: bool = True
+
+
+@dataclass(frozen=True)
+class BundleSegment:
+    phys: int
+    data: bytes
+
+
+@dataclass
+class Bundle:
+    entry: int
+    r0: int
+    segments: list[BundleSegment] = field(default_factory=list)
+
+    def serialize(self) -> bytes:
+        out = bytearray(BUNDLE_HEADER.pack(BUNDLE_MAGIC, BUNDLE_VERSION, self.entry, self.r0,
+                                           len(self.segments)))
+        for seg in self.segments:
+            out += BUNDLE_SEGMENT.pack(seg.phys, len(seg.data))
+        for seg in self.segments:
+            out += seg.data
+        return bytes(out)
+
+    @classmethod
+    def parse(cls, blob: bytes) -> Bundle:
+        if len(blob) < BUNDLE_HEADER.size:
+            raise KernelBootError("bundle truncated")
+        magic, version, entry, r0, count = BUNDLE_HEADER.unpack_from(blob, 0)
+        if magic != BUNDLE_MAGIC or version != BUNDLE_VERSION:
+            raise KernelBootError("not a fourscore boot bundle")
+        table = BUNDLE_HEADER.size
+        data_off = table + count * BUNDLE_SEGMENT.size
+        if data_off > len(blob):
+            raise KernelBootError("segment table truncated")
+        segments = []
+        for i in range(count):
+            phys, length = BUNDLE_SEGMENT.unpack_from(blob, table + i * BUNDLE_SEGMENT.size)
+            if data_off + length > len(blob):
+                raise KernelBootError("segment data truncated")
+            segments.append(BundleSegment(phys, blob[data_off:data_off + length]))
+            data_off += length
+        return cls(entry, r0, segments)
+
+
+def align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def virt_to_phys(vaddr: int) -> int:
+    return vaddr - VIRT_BASE + PHYS_BASE
+
+
+def phys_to_virt(paddr: int) -> int:
+    return paddr - PHYS_BASE + VIRT_BASE
+
+
+def _text(value: str, size: int) -> bytes:
+    raw = value.encode("ascii") + b"\x00"
+    if len(raw) > size:
+        raise KernelBootError(f"{value!r} does not fit a {size} byte property")
+    return raw.ljust(size, b"\x00")
+
+
+def _u32(value: int) -> bytes:
+    return struct.pack("<I", value)
+
+
+def _set(node: DtNode, name: str, value: bytes) -> None:
+    """replaces an existing property; the tree layout fixes each property's size."""
+    old = node.props.get(name)
+    if old is None:
+        raise KernelBootError(f"{node.path} has no property {name}")
+    if len(value) != len(old):
+        raise KernelBootError(f"{node.path}/{name} is {len(old)} bytes, not {len(value)}")
+    node.props[name] = value
+
+
+def _node(root: DtNode, path: str) -> DtNode:
+    found = root.find(path)
+    if found is None:
+        raise KernelBootError(f"device tree has no {path}")
+    return found
+
+
+def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
+    """fills the properties iboot's UpdateDeviceTree sets, from the emulated machine."""
+    chosen = _node(root, "/chosen")
+    ecid = struct.pack("<Q", cfg.ecid)
+    _set(chosen, "firmware-version", _text(FIRMWARE_VERSION, 256))
+    _set(chosen, "root-matching", _text(ROOT_MATCHING, 256))
+    _set(chosen, "chip-id", _u32(CHIP_ID))
+    _set(chosen, "board-id", _u32(0))
+    _set(chosen, "unique-chip-id", ecid)
+    _set(chosen, "die-id", ecid)
+    _set(chosen, "display-scale", _u32(2))
+    _set(chosen, "display-rotation", _u32(0))
+    # debug-enabled is what PE_i_can_has_debugger reports, which relaxes several kernel checks
+    _set(chosen, "debug-enabled", _u32(1))
+    _set(chosen, "secure-boot", _u32(1))
+    _set(chosen, "production-cert", _u32(1))
+    _set(chosen, "development-cert", _u32(0))
+    _set(chosen, "system-trusted", _u32(1))
+
+    cpu = _node(root, "/cpus/cpu0")
+    for name, freq in (("clock-frequency", FREQ_CPU), ("memory-frequency", FREQ_MEMORY),
+                       ("bus-frequency", FREQ_BUS), ("peripheral-frequency", FREQ_PERIPHERAL),
+                       ("fixed-frequency", FREQ_FIXED), ("timebase-frequency", FREQ_TIMEBASE)):
+        _set(cpu, name, _u32(freq))
+    _set(cpu, "cpu-version", _u32(CORTEX_A8_MIDR))
+
+    arm_io = _node(root, "/arm-io")
+    table = CLOCK_FREQUENCIES + [0] * (CLOCK_TABLE_ENTRIES - len(CLOCK_FREQUENCIES))
+    _set(arm_io, "clock-frequencies", struct.pack(f"<{CLOCK_TABLE_ENTRIES}I", *table))
+    _set(arm_io, "usbphy-frequency", _u32(FREQ_USBPHY))
+    _set(arm_io, "chip-revision", _u32(CHIP_REVISION))
+
+    nand = _node(root, NAND_NODE)
+    for name, value in NAND_U32_PROPS.items():
+        _set(nand, name, _u32(value))
+    _set(nand, "device-readid", struct.pack("<Q", NAND_CHIP_ID))
+
+    _set(_node(root, "/memory"), "reg", struct.pack("<II", PHYS_BASE, USABLE_SIZE))
+    _set(_node(root, "/vram"), "reg", struct.pack("<II", VRAM_BASE, VRAM_SIZE))
+    _set(_node(root, "/pram"), "reg", struct.pack("<II", PRAM_BASE, PRAM_SIZE))
+    _set(root, "clock-frequency", _u32(FREQ_FIXED))
+    _set(root, "platform-name", _text("s5l8930x", 32))
+    _set(root, "model-number", _text("MC318", 32))
+    _set(root, "region-info", _text("LL/A", 32))
+    _set(root, "serial-number", _text(cfg.serial_number, 32))
+    _set(root, "mlb-serial-number", _text(cfg.serial_number, 32))
+
+
+def _set_memory_map(root: DtNode, entries: dict[str, tuple[int, int]]) -> None:
+    """creates or refreshes /chosen/memory-map with one (address, size) pair per region."""
+    chosen = _node(root, "/chosen")
+    node = chosen.find("memory-map")
+    if node is None:
+        node = DtNode(props={"name": b"memory-map\x00"}, parent=chosen)
+        chosen.children.append(node)
+    for name, (addr, size) in entries.items():
+        node.props[name] = struct.pack("<II", addr, size)
+
+
+def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_line: str) -> bytes:
+    cmdline = command_line.encode("ascii")
+    if len(cmdline) >= COMMAND_LINE_BYTES:
+        raise KernelBootError("command line too long")
+    # video stays empty until the display is brought up, so the console is serial only
+    video = struct.pack("<6I", 0, 0, 0, 0, 0, 0)
+    out = struct.pack("<HHIIII", BOOT_ARGS_REVISION, BOOT_ARGS_VERSION, VIRT_BASE, PHYS_BASE,
+                      USABLE_SIZE, top_of_kernel_data)
+    out += video + struct.pack("<III", 0, dt_addr, dt_len)
+    out += cmdline.ljust(COMMAND_LINE_BYTES, b"\x00") + struct.pack("<II", 0, DRAM_SIZE)
+    assert len(out) == BOOT_ARGS_BYTES
+    return out
+
+
+def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig()) -> Bundle:
+    """lays out kernel, device tree and boot_args, patches the tree, returns the bundle."""
+    if kernel.entry is None:
+        raise KernelBootError("kernel has no unix thread entry point")
+    segments: list[BundleSegment] = []
+    kernel_base = 0xFFFFFFFF
+    kernel_end = 0
+    for seg in kernel.segments:
+        if seg.vmsize == 0:
+            continue
+        if seg.vmaddr < VIRT_BASE:
+            raise KernelBootError(f"segment {seg.name} lies below the kernel virtual base")
+        phys = virt_to_phys(seg.vmaddr)
+        kernel_base = min(kernel_base, phys)
+        kernel_end = max(kernel_end, phys + seg.vmsize)
+        if seg.filesize:
+            segments.append(BundleSegment(phys, kernel.blob[seg.fileoff:seg.fileoff + seg.filesize]))
+    if kernel_end == 0 or kernel_end > PHYS_BASE + USABLE_SIZE:
+        raise KernelBootError("kernel does not fit in dram")
+
+    patch_devicetree(devicetree, cfg)
+    dt_addr = align_up(kernel_end, PAGE)
+    # the memory map values are fixed size, so a first pass gives the final tree length
+    regions = {"Kernel": (kernel_base, kernel_end - kernel_base), "DeviceTree": (dt_addr, 0),
+               "BootArgs": (0, BOOT_ARGS_BYTES)}
+    _set_memory_map(devicetree, regions)
+    dt_len = len(serialize(devicetree))
+    args_addr = align_up(dt_addr + dt_len, PAGE)
+    top = align_up(args_addr + BOOT_ARGS_BYTES, TTB_ALIGN)
+    if top + 0x10000 > PHYS_BASE + USABLE_SIZE:
+        raise KernelBootError("no room for the kernel page tables")
+    _set_memory_map(devicetree, {"DeviceTree": (dt_addr, dt_len), "BootArgs": (args_addr, BOOT_ARGS_BYTES)})
+    dt_blob = serialize(devicetree)
+    assert len(dt_blob) == dt_len
+
+    dt_pointer = phys_to_virt(dt_addr) if cfg.pointers_virtual else dt_addr
+    args = pack_boot_args(top, dt_pointer, dt_len, cfg.command_line)
+    segments.append(BundleSegment(dt_addr, dt_blob))
+    segments.append(BundleSegment(args_addr, args))
+    return Bundle(virt_to_phys(kernel.entry), args_addr, segments)
