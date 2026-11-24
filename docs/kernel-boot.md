@@ -945,3 +945,32 @@ right lpn).
   `dart/unmapped-is-black`; 76 pass. pytest for the ioreg and dyldcache decoders.
 - Next: why the display powers off about 6 s after the first frame (SpringBoard idle/backlight or the power state
   AppleCLCD reports), then touch input, then the activation check now that Setup is visible.
+
+## Session 29: hardware buttons wake the locked phone (2026-11-24)
+
+- The black panel about 6 s after the first frame is not a display bug. The kernel logs
+  `ApplePinotLCD::_lcdEnable: enable: 0` when SpringBoard's lock screen idle timeout fires, as on a real iPhone, and
+  nothing could wake it because no button input existed. The Setup slider text also cycles through languages on its
+  own ("Konfigurieren", "indstil", ...), so the locale changes are normal.
+- How iOS uses the buttons: `/device-tree/buttons` has `button-names` hold, menu, volup, voldown, ringerab on gpio
+  port 0 pins 1, 0, 2, 3, 4, and `AppleM68Buttons` unmasks IC pins 0 to 4 (group 0). Every button pin word reads
+  `0x20c` once configured, bits 3:2 = 3, treated as both edges. The handler defers the real work: after an edge it
+  acknowledges `0x880` and only later reads all five pin words. A tap released before that read looks like no press at
+  all (seen with `sendkey end` at its default 100 ms).
+- `gpio.c`: `gpio_set_button` now calls `gpio_button_ic`. A press or a release latches an IC edge when the pin word
+  has type 3, and the line level follows the button for level pins. A pin the driver has not configured yet latches
+  nothing, so the boot hold release stays invisible.
+- New `qemu/hw/arm/s5l8930/button-keys.c` (`fourscore-button-keys`, created and wired in `s5l8930.c`): a QEMU input
+  handler that maps host keys to the gpio `button` inputs. Home = home, End = power (hold), PageUp / PageDown = volume
+  up / down, R = ringer switch (toggles per press). Momentary buttons stay pressed for at least `min-hold-ms`
+  (default 500, virtual clock) so a quick tap survives the deferred handler.
+- Result on nand-z: End and Home each wake the panel (`_lcdEnable: enable: 1`, lock screen back, off again about 6 s
+  later). Volume does not wake it, as on a real locked iPhone. Monitor `sendkey end` works in `-display none` runs.
+- Tests: 8 new qtests (`gpio-ic/button-edges-latch`, `button-masked-is-quiet`, `button-level-pin-holds`,
+  `boot-hold-release-is-clean`, `button-keys/follow-host-keys`, `long-hold-releases-at-once`, `repress-extends-tap`,
+  `ringer-toggles`); 84 pass.
+- Next: touch input. The multitouch node is `/arm-io/spi1/multi-touch` (`multi-touch,n90`, driver
+  `AppleMultitouchN1SPI`), interrupt gpio 21, reset gpio 20, chip select gpio 49. It matches and starts, then fails with
+  `Could not detect HBPP. Response: 0xFF x16` because spi1 has no slave. Needs a new SSI slave that answers the HBPP
+  handshake as "already bootloaded", then N1 finger frames (layout not in any reference; needs kernelcache
+  disassembly), plus an absolute pointer input handler. Then the activation check.
