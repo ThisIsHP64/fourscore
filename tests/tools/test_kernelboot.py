@@ -41,6 +41,9 @@ def _tree() -> dt.DtNode:
     disk_props = {name: z(4) for name in kb.NAND_U32_PROPS}
     disk_props["device-readid"] = z(8)
     _node("disk", flash, **disk_props)
+    _node("sdio", root.children[-1], **{"local-mac-address": z(6)})
+    dsim = _node("mipi-dsim", root.children[-1])
+    _node("lcd", dsim, **{"lcd-panel-id": z(4)})
     _node("memory", root, reg=z(8))
     _node("vram", root, reg=z(8))
     _node("pram", root, reg=z(8))
@@ -115,6 +118,8 @@ def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
     assert chosen.string("firmware-version") == kb.FIRMWARE_VERSION
     assert "Partition ID" in (chosen.string("root-matching") or "")
     assert root.string("serial-number") == "SER123"
+    sdio = root.find("/arm-io/sdio")
+    assert sdio is not None and sdio.props["local-mac-address"] == kb.DEFAULT_WIFI_MAC
     cpu = root.find("/cpus/cpu0")
     assert cpu is not None and cpu.u32s("clock-frequency") == [800000000]
     assert cpu.u32s("timebase-frequency") == [24000000]
@@ -135,6 +140,8 @@ def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
     assert disk.props["device-readid"] == struct.pack("<Q", 0x000043547294D7EC)
     # no timing word may stay zero, the kernel divides by some of them
     assert all(disk.u32s(n)[0] for n in kb.NAND_U32_PROPS)
+    lcd = root.find(kb.LCD_NODE)
+    assert lcd is not None and lcd.u32s("lcd-panel-id") == [kb.LCD_PANEL_ID] and kb.LCD_PANEL_ID != 0
     mm = root.find("/chosen/memory-map")
     assert mm is not None
     assert struct.unpack("<II", mm.props["DeviceTree"]) == (dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE, dt_len)
@@ -172,3 +179,41 @@ def test_real_firmware_bundle() -> None:
     assert top % kb.TTB_ALIGN == 0 and top > 0x40B4F000
     for seg in bundle.segments:
         assert kb.PHYS_BASE <= seg.phys and seg.phys + len(seg.data) <= top
+
+
+def test_video_block_describes_the_vram_framebuffer() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree())
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    base, display, rowbytes, width, height, depth = struct.unpack_from("<6I", args, 20)
+    assert (base, display) == (kb.VRAM_BASE, kb.VIDEO_GRAPHICS_MODE)
+    assert (rowbytes, width, height, depth) == (2560, 640, 960, 32)
+    assert rowbytes * height <= kb.VRAM_SIZE
+    # nothing but the framebuffer words changed
+    assert struct.unpack_from("<I", args, 44) == (0,)
+
+
+def test_no_video_leaves_the_block_empty() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(video=False))
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    assert args[20:44] == bytes(24)
+
+
+def test_logo_becomes_a_vram_segment() -> None:
+    logo = bytes([1, 2, 3, 0]) * 16
+    bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(logo=logo))
+    assert next(s.data for s in bundle.segments if s.phys == kb.VRAM_BASE) == logo
+    assert not any(s.phys == kb.VRAM_BASE for s in kb.build_bundle(_kernel(), _tree()).segments)
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(_kernel(), _tree(), kb.BootConfig(logo=bytes(kb.VRAM_SIZE + 4)))
+
+
+def test_default_command_line_relaxes_code_signing() -> None:
+    # patched system binaries only run when amfi accepts these, see kernelboot.CODE_SIGNING_ARGS
+    words = kb.DEFAULT_COMMAND_LINE.split()
+    assert "cs_enforcement_disable=1" in words and "amfi_get_out_of_my_way=1" in words
+    assert len(kb.DEFAULT_COMMAND_LINE) < kb.COMMAND_LINE_BYTES
+
+
+def test_wifi_mac_must_be_six_bytes() -> None:
+    with pytest.raises(kb.KernelBootError):
+        kb.build_bundle(_kernel(), _tree(), kb.BootConfig(wifi_mac=b"\x02\x00"))

@@ -215,10 +215,111 @@ FRAME_NAMES = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"
                "cpsr", "fsr", "far", "exc"]
 
 
-def describe_user_state(read: MemoryReader, thread_addr: int) -> str:
-    """formats the saved user registers of a thread and walks its r7 frame chain for return addresses."""
-    ptr = _u32(_read_exact(read, thread_addr + THREAD_USER_STATE, 4), 0)
-    state = read(ptr, USER_STATE_WORDS * 4)
+# a crashing thread's stack often holds pointers to the text that explains the crash (an uncaught exception
+# reason, a failed assertion), so the words above sp are checked for pointers to printable strings
+STACK_SCAN_WORDS = 384
+MIN_STRING_LEN = 8
+STRING_READ = 96
+MAX_STRINGS = 24
+# a constant CFString is {isa, flags, char pointer, length}
+CFSTRING_PTR = 8
+CFSTRING_LEN = 12
+
+
+def _printable_prefix(raw: bytes) -> str:
+    end = 0
+    while end < len(raw) and 32 <= raw[end] < 127:
+        end += 1
+    return raw[:end].decode("ascii")
+
+
+def _read_text(read: MemoryReader, addr: int) -> str:
+    """reads a printable ascii run at addr, retrying with a short read when the long one crosses a page."""
+    for size in (STRING_READ, 32, 16):
+        raw = read(addr, size)
+        if raw:
+            return _printable_prefix(raw)
+    return ""
+
+
+def _resolve_text(read: MemoryReader, word: int) -> str:
+    """returns the printable text a user pointer refers to, directly or through a CFString header, else an empty string."""
+    if word < 0x1000 or word & 0x80000000:
+        return ""
+    text = _read_text(read, word)
+    if len(text) < MIN_STRING_LEN:
+        head = read(word, 16)
+        if len(head) == 16:
+            text = _read_text(read, _u32(head, CFSTRING_PTR)) if _u32(head, CFSTRING_PTR) >= 0x1000 else ""
+    return text if len(text) >= MIN_STRING_LEN else ""
+
+
+def scan_stack_strings(read: MemoryReader, sp: int) -> list[str]:
+    """returns the distinct strings that stack words point to, directly or through a CFString header."""
+    raw = read(sp, STACK_SCAN_WORDS * 4)
+    if len(raw) != STACK_SCAN_WORDS * 4:
+        return []
+    found: list[str] = []
+    for word in struct.unpack(f"<{STACK_SCAN_WORDS}I", raw):
+        text = _resolve_text(read, word)
+        if text and text not in found:
+            found.append(text)
+            if len(found) >= MAX_STRINGS:
+                break
+    return found
+
+
+# a failed sqlite call leaves its message in a local of some frame far above the abort, so a wider window is read and
+# only text that looks like a database or errno message is kept
+DEEP_SCAN_WORDS = 2048
+SCAN_CHUNK = 0x400
+MAX_DEEP_STRINGS = 8
+ERROR_KEYWORDS = ("unable to open", "disk i/o", "is locked", "readonly database", "read-only", "disk is full",
+                  "no such table", "no such column", "malformed", "constraint failed", "not authorized", "syntax error",
+                  "permission denied", "no space left", "i/o error", "not a database", "database or disk")
+
+
+def scan_error_strings(read: MemoryReader, sp: int, words: int = DEEP_SCAN_WORDS,
+                       keywords: tuple[str, ...] = ERROR_KEYWORDS) -> list[str]:
+    """returns distinct strings pointed to from a wide stack window that contain one of the keywords.
+
+    the window is read in chunks because the top of a stack ends on an unmapped page, which would fail a single read.
+    """
+    found: list[str] = []
+    offset = 0
+    while offset < words * 4 and len(found) < MAX_DEEP_STRINGS:
+        raw = _read_shrinking(read, sp + offset, min(SCAN_CHUNK, words * 4 - offset))
+        if not raw:
+            break
+        for (word,) in struct.iter_unpack("<I", raw):
+            text = _resolve_text(read, word)
+            if text and text not in found and any(key in text.lower() for key in keywords):
+                found.append(text)
+        offset += len(raw)
+    return found
+
+
+def _read_shrinking(read: MemoryReader, addr: int, size: int) -> bytes:
+    """reads up to size bytes (whole words only), halving the request until it fits in mapped memory."""
+    while size >= 4:
+        raw = read(addr, size)
+        if len(raw) >= 4:
+            return raw[:len(raw) & ~3]
+        size //= 2
+    return b""
+
+
+def describe_user_state(kernel_read: MemoryReader, thread_addr: int, user_read: MemoryReader | None = None,
+                        deep: bool = True) -> str:
+    """formats the saved user registers of a thread and walks its r7 frame chain for return addresses.
+
+    kernel_read fetches the thread and its saved state, user_read the user stack and code. they are the same reader
+    for the running thread, a sleeping process needs a page table walking reader for its own address space. deep
+    adds the wide sqlite message scan, which is slow on a reader that costs round trips.
+    """
+    read = user_read or kernel_read
+    ptr = _u32(_read_exact(kernel_read, thread_addr + THREAD_USER_STATE, 4), 0)
+    state = kernel_read(ptr, USER_STATE_WORDS * 4)
     if len(state) != USER_STATE_WORDS * 4:
         return "user state unreadable"
     words = struct.unpack(f"<{USER_STATE_WORDS}I", state)
@@ -233,7 +334,14 @@ def describe_user_state(read: MemoryReader, thread_addr: int) -> str:
         frames.append(f"{ret:08x}")
     # the code bytes around pc show whether the guest sees the same instructions as the file on disk
     code = read((words[15] & ~1) - 8, 24)
-    return f"{regs} bt={','.join(frames)} code@pc-8={code.hex()}"
+    text = f"{regs} bt={','.join(frames)} code@pc-8={code.hex()}"
+    strings = scan_stack_strings(read, words[13])
+    if strings:
+        text += " strings=" + " | ".join(strings)
+    messages = scan_error_strings(read, words[13]) if deep else []
+    if messages:
+        text += " sqlite=" + " | ".join(messages)
+    return text
 
 
 class ExitDecoder:

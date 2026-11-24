@@ -460,3 +460,415 @@ right lpn).
 - Display notes for later: the boot args `Video` struct is empty (`kernelboot.py` `pack_boot_args`), 8 MB of VRAM is reserved at
   `VRAM_BASE`, `displaypipe.c` models an iBoot-style scanout (windows at 0x89000000 + 0x4000/0x5000, 640x960), the logo
   `applelogo@2x.s5l8930x.img3.dec` is an iBootIm (lzss), QuartzCore has a `CA_NO_ACCEL` switch and there is no SGX model.
+
+## Session 18: boot framebuffer and the Apple logo (2026-11-22)
+
+- Plan: milestone 1 boot framebuffer, milestone 2 let the iOS drivers initialise the display hardware, milestone 3 SpringBoard
+  through the software renderer (`CA_NO_ACCEL`).
+- Milestone 1 done. `kernel-prep --logo firmware/decrypted/applelogo@2x.s5l8930x.img3.dec` renders the logo into an xrgb8888
+  640x960 framebuffer (`bootlogo.py`) and adds it to the bundle as a segment at `VRAM_BASE` (0x5f000000). `pack_boot_args` now
+  fills the Video block (base `VRAM_BASE`, display 1, rowbytes 2560, 640, 960, depth 32); `--no-video` restores the empty block.
+- iBootIm format: 8 byte magic `iBootIm\0`, adler32 at 8 (covers bytes 12 to the end), compression `lzss` and colorspace
+  (`grey` is gray plus alpha per pixel, `argb` is four bytes), both byte reversed, then u16 width and height at 0x14, lzss data
+  at 0x40 (same okumura variant as the kernelcache, `lzss.decompress_raw`). The apple logo is grey 132x164 and stores alpha
+  inverted: the visible value over black is `gray * (255 - alpha) / 255`.
+- The board parses the Video block of the bundle's boot_args and calls `s5l8930_displaypipe_set_boot_fb`, which the display pipe
+  stores and reapplies in its own reset hold (programming it from a board reset hook was lost: the device reset ran later).
+  Window a is enabled with xrgb8888 and the clcd scanout bit is set, which is the state iboot leaves behind.
+- Result: a headless boot (`-display none`, monitor `screendump`) shows the logo centered on black from the first second and it
+  was unchanged when checked again after 90 seconds (SpringBoard already running); the kernel does not draw its verbose text on the framebuffer (serial=3 sends it to uart0).
+  The `ppm` to `png` conversion used for checking is a few lines of `zlib` and `struct`.
+- New tests: `tests/tools/test_bootlogo.py`, three video tests in `test_kernelboot.py`, qtest `displaypipe/scanout` (memwrite into
+  dram, program window a, `screendump` through the hmp, compare pixels). 56 qtests pass.
+- Seen in the log during the new boot (input for milestone 2): `AppleRGBOUT verify_swap_gated ... failed mIsDPOut: 0 mDPDriver: 0
+  fTVOUTDelegate: 0` (SpringBoard already submits swaps), `AppleRGBOUT: TVOUT device is detected`,
+  `AppleM2ScalerCSCDriver: Added framebuffer device: AppleRGBOUT`.
+
+### Session 18, milestone 2 findings so far (display drivers)
+
+- `-d unimp` now also logs the display pipe and clcd models (`displaypipe:` and `clcd:` lines with the guest pc).
+- The RGBOUT noise is the TV-out path, not the panel: the log says `isMainDisplay = 0` and `AppleM2ScalerCSCDriver` only
+  registers RGBOUT. RGBOUT uses display pipe 1 at 0x89100000 and the block at 0x89600000 (writes seen from pc 0x80942xxx, reset
+  handshake at 0x89600004 and 0x89600008 expects a status bit the model never gives). The panel is AppleCLCD plus display pipe 0
+  (0x89000000), the clcd block (0x89200000) and the dsim at 0x89500000.
+- AppleCLCD `start_hardware` (kext at 0x808a0000) reads CLCD+0x60 and CLCD+0x50 (pc 0x808a220a and 0x808a223e). If
+  `(reg60 & 0x7ff)` and `(reg60 & 0x7ff0000)` are both non zero and `reg50 & 1` is set it adopts the display iboot left running
+  (sets a flag at +0x61 and keeps going), otherwise it powers everything down. Before this session both read zero, so the panel
+  path never initialised. `displaypipe.c` now sets CLCD+0x60 to `((640 - 1) << 16) | (960 - 1)` (openiboot VIDTCON2) together
+  with the scanout enable, and the driver then writes pipe 0 +0x2064, +0x105c, +0x1054, +0x205c and clcd +0x00 = 4, then reads
+  clcd +0x18 and goes quiet.
+- Open: after that SpringBoard still only calls `IOMobileFramebufferUserClient::set_hotplug_notify` once (probably the RGBOUT
+  client), nothing touches pipe 0 afterwards, so it is not yet known whether AppleCLCD publishes its framebuffer service or what
+  SpringBoard is waiting for. Next: find the end of `AppleCLCD::start`/`start_hardware` (interrupt source creation, lines 41 and
+  42, `Could not create the interrupt source`), then what CoreAnimation needs to open the main framebuffer (a gdb stub walk of
+  SpringBoard threads with `fourscore-tools ps --threads --pid`), then model the RGBOUT reset handshake for the external path.
+
+### Session 18, milestone 2 results (AppleCLCD now starts, vblank irq flows)
+
+- Root cause of the dead panel path: `AppleCLCD::start_hardware` calls `function-lcd_enable` (phandle 0x59, the
+  `/arm-io/mipi-dsim/lcd` node, `lcd,pinot`) and blocks until `ApplePinotLCD` publishes. `ApplePinotLCD::start` (kernel
+  0x808817fc) returned false because the device tree `lcd-panel-id` is zero (iboot fills it from the panel over mipi).
+  `kernelboot.py` now sets it (`LCD_PANEL_ID` 1, bits 5:3 select the panel class, 0 gives class 1). Result: the log shows
+  `ApplePinotLCD: _lcdPanelID: 0x00000001 _lcdPanelClass: 1`, `AppleCLCD::start_hardware` completes (dither table setup,
+  `AppleM2ScalerCSCDriver: Added framebuffer device: AppleCLCD`) and SpringBoard opens the CLCD framebuffer client.
+- How it was found: the `trace` tool on checkpoints inside `start_hardware` (0x808a201c to 0x808a25a6) showed the call at
+  0x808a2352 never returned; the callee is the AppleARMFunction lookup for `function-lcd_enable`.
+- The pipe register file (kernel 0x8089xxxx): the iOS driver programs the windows through a command fifo, `+0x103c` takes a
+  header word (`0xa0360009`) then address and value pairs (addresses like `0x1203c`, `0x14044`), `+0x1034 = 8` commits and
+  `+0x1028 = 1` kicks it. The clcd block gets timing at `+0xa0..0xf4` and a dither/gamma lut through the indexed ports
+  `+0x34` (index), `+0x38` (data), `+0x3c` (readback).
+- Interrupts: the ios isr (0x80893ad0) reads the pipe status `+0x102c`, ands it with the enabled mask kept in the driver
+  (`this+0x30c`, value 1 for the panel) and writes the handled bits back, so the status is write one to clear and bit 0 is
+  the vertical blank. `displaypipe.c` now latches bit 0 at 60 Hz (properties `vblank-hz`, `vblank-lines`, defaults 60 and 3)
+  and drives irq 42 and 41 from `status != 0`. A first pulse based attempt made the isr spin millions of times because it
+  returns "not handled" while the status reads zero. qtest `displaypipe/vblank`, 57 qtests, 161 pytest.
+- Still open: SpringBoard stays idle after the client setup calls (user client method table at 0x8088c034, 0x18 byte
+  entries, selector `(addr - 0x8088c034) / 0x18`; set_hotplug_notify is 0x80884acc and forwards to the framebuffer vtable
+  +0x3c8, which for AppleCLCD is a command gate wrapper at 0x808a4264). No swap method is ever called, nothing calls
+  `IOMobileFramebuffer::hotPlug_notify` (0x80888a24), and `sendAsyncResult` (0x80885674) ran only three times around
+  t=119 s. SpringBoard threads: main thread and workers all sit in mach_msg (user state via
+  `kernelps.describe_user_state`, the dyld cache is not slid at 0x2fe00000). Next: find which event the client waits for
+  (the vsync notify registration, selector 0x808849e0 got a callback address and a port), then deliver vsync messages from
+  the isr path, then model the pipe command fifo so swaps reach the scanout. The RGBOUT reset handshake is still unmodelled.
+
+## Session 19: SpringBoard was blocked in swap_wait (2026-11-22)
+
+- Found with a user and kernel view of one SpringBoard thread. The main thread (tid 0x145) sat in `psynch_mutexwait` (bsd
+  syscall 0x12d, arg r3 is the owner tid), the owner (tid 0x3a4) sat in a `mach_msg` that the kernel serves itself. Its kernel
+  stack (thread +0x4b4 is the kernel stack pointer, scan the stack up to the 16 KB boundary for thumb return addresses
+  and name them with the kernel symtab) showed `IOUserClient::externalMethod` -> `IOMobileFramebufferUserClient` selector 0
+  (0x8088406d) -> `IOCommandGate::runAction` -> `commandSleep`.
+- Selector 0 is the swap wait: it looks the swap id up in the framebuffer's swap list (fb +0x204 current swap, +0x208 queue)
+  and sleeps on `fb + 0x208` until the swap completes. The wait event of the sleeping thread is that address, so
+  `event - 0x208` is the framebuffer object (0xc829a000 for AppleCLCD in every boot so far). Method table note: the
+  user client table at 0x8088c034 has 39 entries of 0x18 bytes, selector 15 (0x808849e0) is `set_hotplug_notify`
+  (the earlier note that named 0x80884acc was off by one). Nothing in the kexts calls `hotPlug_notify` (vtable +0x3dc), it is
+  only for external displays and the panel does not need it.
+- How a swap finishes (AppleCLCD kext): the driver writes a command fifo packet through pipe +0x103c (header word
+  `0xa0` in the top byte, word count in bits 23:16, sequence token in the low half, then address and value pairs), then
+  `+0x1034 = 8` commits it. Completion is seen by the work handler at 0x80897530: it reads the live status `+0x102c`, needs
+  bit 8 (0x100), acknowledges it, compares `+0x1048 & 0xffff` with the token it keeps at `this + 0x1b48` and then calls the
+  completion at vtable +0x348 (0x80888064), which frees the swap and wakes the waiter. The isr (0x80893ad0) acknowledges
+  only the bits in its enabled mask (1), so bit 8 must be set together with the vblank bit to survive until the handler reads it.
+- `displaypipe.c` now models this: header latch, a commit that executes at the next blank, `+0x1048` = token and status bit 8.
+  qtest `displaypipe/fifo` (58 qtests pass), 161 pytest, mypy clean.
+- Result: with `-d unimp` a three minute boot shows 478 committed packets, each followed by a matching token read, and the
+  swap wait no longer blocks. All packets are identical and write zeros to the window and layer registers (27 pairs, three
+  values are 0x00ff0001 to 3), so SpringBoard only sends blank swaps so far and the screen still shows the logo (the
+  model drops the packet words, it does not apply them yet).
+- Open: why the swaps carry no surface. The swap object keeps its layer memory descriptors at swap +0x0c, +0x10, +0x14 and
+  the layer flags in +0xc4 (0x80000007 on the stuck swap). After the first blank swaps SpringBoard goes idle again, so it
+  is waiting for something else before it renders (candidates: other daemons, the lock state, the missing baseband). Next:
+  look for the surface path (swap_set_layer selectors), apply packet words to the window registers, then see what
+  SpringBoard draws.
+- New tool: `fourscore-tools kstack --kernel firmware/kernel-cat-nosleep.macho --pid N [--tid HEX] [--raw]` (qemu with `-s`).
+  It prints a kernel backtrace for every thread of the process that sleeps in the kernel without a continuation, or for one
+  tid. Thread +0x4b4 holds the thread_kernel_state at the top of the 16 KB kernel stack. The saved sp is not known, so the live
+  frames are rebuilt from the r7 frame chain (walking down from the stack top, a record is live when its previous r7 names a
+  record already found) and each return address must follow a call instruction (checked against the kernelcache file), which
+  drops function pointers and stale words. `--raw` lists every word that passes the call check, stale ones included. Names
+  come from the kernel symtab, which is sparse: treat `sym+0xNNNN` with a large offset as "somewhere after sym", and kext
+  addresses print as `kext+0xOFFSET` (the prelink text file offset, add 0x80043000 for the address). Modules:
+  `kernelstack.py`, `MachO.symbols()` in `macho.py`, tests in `tests/tools/test_kernelstack.py` (171 pytest).
+- The framebuffer and swap object dumps used this session were scratch scripts and are not part of the tools. The `trace`
+  tool with many `--addr` flags (39) stalled the guest; four or fewer worked.
+
+## Session 20: the swaps are empty by construction (2026-11-22)
+
+- The framebuffer driver keeps a ring log of every user client call: the log object pointer is at `fb + 0x230` (fb = 0xc829a000),
+  500 entries of 36 bytes from log + 12 (word 0 seconds, word 1 microseconds, word 2 value, byte 0x0c type, name at
+  +0x0d, 23 chars), write index at log + 4, enable flag at log + 8 (already 1). It holds the names of the last calls (swap_start,
+  swap_submit, swap_wait, swap_begin, swap_queue, swap_complete, swap_notify, display_size, set_vbl_notify,
+  request_power_change, set_power_state_gated, ...), so the call history can be read from guest memory with the gdb stub.
+- The user client method table starts at 0x8088bfa0, not 0x8088c034 (last session's numbering was off). Entries are 0x18
+  bytes: object, function (thumb bit set), flags, count0, count1. Index 4 is `swap_start` (0x80883f20), index 5 is
+  `swap_submit` (0x80883fb4, three scalars plus a variable struct), index 6 is `swap_wait` (0x8088406c).
+  Handler calling convention: r0 this, r1 struct pointer (kernel copy), r2 struct size.
+- `swap_submit` struct (0xd8 bytes): word 0 is the swap id. Words 1 to 45 are all zero, so there is no layer, then words
+  46 and 47 (1, 1; the very first swap has 0x80000007) and word 48 `0xff000000` (opaque black background). SpringBoard
+  submits one such empty swap per frame, at up to 60 Hz while its render server animates, and the same content arrives with
+  and without `CA_NO_ACCEL=1`. The kernel side is fine (verify_swap passes, the fifo model completes every swap).
+- So the missing piece is above the kernel: CoreAnimation never produces a layer for the display. Candidates: no GL path
+  (no SGX model), the software renderer (`CA_NO_ACCEL`, cg-renderer.cpp, needs IOSurface create and lock to work),
+  `DisplayPipeStrideRequirements` style IORegistry properties that QuartzCore reads from the LCD and arm-io nodes, or the
+  `Setup` app (running here, the device is not activated) not having a context yet.
+- The display is powered down late: a `request_power_change` then `set_power_state_gated` (state 3) reach the driver at about
+  guest second 207 (also seen at 157 s in another boot), the uart then prints `ApplePinotLCD::_lcdEnable: enable: 0`
+  and swaps stop. Not yet known who asks (SpringBoard lock screen timeout, powerd or backlight).
+- SpringBoard exit: in one boot (no tracer) SpringBoard (pid 16) was gone at 9 min, in two traced boots (15 min with
+  `exits`, nand-k and CA_NO_ACCEL images) it stayed up and `exits` showed no SpringBoard exit, so the disappearance depends on
+  timing and is not explained yet. mediaserverd SIGSEGVs once (pc in the media daemon, fault address 8) and respawns.
+- New tooling: `nand-build --springboard-env NAME=VALUE` (repeatable), `--springboard-console` (stdout and stderr to
+  /dev/console) and `--springboard-root` (debug, run the job as root so it may write the console). They patch the inline
+  binary plist `/System/Library/LaunchDaemons/com.apple.SpringBoard.plist` in the copied system volume
+  (`hfsplus_patch.set_job_keys`, `set_job_environment`; 173 pytest, mypy clean). The patched plist was verified, but
+  even with console redirect and root SpringBoard prints nothing on the uart, so NSLog does not reach the console this way.
+- Tracing tips: a `trace` run killed by `timeout` leaves the stub unusable (restart qemu). Use an alarm that sends 0x03,
+  clears the breakpoints and detaches. Never put `pkill -f` and its pattern in the same command.
+- Next candidates: read SpringBoard and Setup user stacks (needs a software page table walk of the process pmap, the stub only
+  reads the current context), count IOSurfaceRoot user client calls (is a surface ever created), find who requests the
+  display power change, check what CA reads from the IORegistry for the display.
+
+## Session 21: SpringBoard aborts while opening the AddressBook database (2026-11-22)
+
+- New tool `fourscore-tools kcalls [--seconds N] [--out FILE]` (qemu `-s`, `kcalls.py`): breaks on `IOUserClient::externalMethod`
+  (0x80234b50, r0 user client object, r1 selector) and prints a table of calls per process, user client class and selector.
+  The class name is read from the live object: vtable slot `vptr + 28` is `getMetaClass`, a `ldr r0,[pc]; bx lr` stub whose
+  literal is the OSMetaClass; metaclass `+0xc` is the className OSSymbol, laid out in this kernel as vtable, retain count,
+  flags, length (includes the terminating nul), string pointer at `+0x10`. The calling process is the task of the current
+  thread (TPIDRPRW) matched against the proc list. `RspClient` gained `set_timeout` and `stop_and_detach`.
+- Result of a full boot (about 5 minutes, SpringBoard pid 16): SpringBoard opens `IOMobileFramebufferUserClient` (init
+  sequence selectors 7, 15, 22, 8, 33, 27, 17, 19, 3, then the swap calls 4, 5, 6, 8, 9) and `IOSurfaceRootUserClient`, but
+  only selectors 16 and 6 of the latter (3 calls in total). Selector 0 (surface create) is called once, by DataMigrator, and
+  never by SpringBoard. No GPU accelerator user client is ever opened by any process. So the empty swaps of session 20 match a
+  SpringBoard that never creates a drawing surface.
+- SpringBoard does not stay alive: `fourscore-tools exits` shows `SpringBoard SIGABRT` at about 186 s (host time) in one boot
+  and 433 s in another (the tracer slows the guest), a few seconds after DataMigrator exits 0. The earlier boots in which it
+  stayed up for 15 minutes remain unexplained (timing).
+- `kernelps.describe_user_state` now also lists strings that the crashing thread's stack points to (`scan_stack_strings`,
+  direct c strings and constant CFString headers). The exits tracer runs in the dying process's context, so its user memory is
+  readable. For the SpringBoard abort the strings are `/var/mobile/Library/AddressBook/AddressBook.sqlitedb`,
+  `com.apple.AddressBook.ABCDBContextCreateWithPathAndAddressBook`, `has_sort_key_prefix`: SpringBoard aborts while creating
+  the AddressBook database context. The abort frames are libsystem abort, then four frames in the 0x349xxxxx range (probably
+  CoreFoundation) and the run loop, unsymbolicated. The data volume template (`/private/var`) has the directory
+  `/mobile/Library/AddressBook` but no database, so the database is created at first use.
+- Next: find why the AddressBook database creation fails (candidates: sqlite file locking or write path on our data volume,
+  a missing template database in the rootfs, the custom sqlite function `has_sort_key_prefix` registration), for example by
+  tracing the failing syscalls of SpringBoard before the abort or by pre-seeding a valid empty database in the data volume.
+  Then check whether SpringBoard creates surfaces once it survives. The power down request (step 2 of the plan) is not
+  investigated yet.
+- Housekeeping note: `/tmp` is a 16 GB tmpfs and old `pytest-of-*` directories took 12 GB, which made tests fail with
+  `Disk quota exceeded`. Run pytest with `--basetemp=/home/thisishp64/.cache/fourscore-pytest/run` (off the tmpfs).
+
+## Session 22: the AddressBook abort is intermittent and is not what keeps the screen empty (2026-11-22)
+
+- `kernelps.scan_error_strings` (new, 4 pytest) reads a wide window above the crashing thread's sp (2048 words, in
+  chunks that shrink near the top of the stack) and keeps strings, direct or through a CFString header, that contain a
+  sqlite or errno keyword. `describe_user_state` appends them as `sqlite=...` only when found, so the `exits` tool
+  now reports the database error text if the failing frame still holds it. The keyword list is deliberately specific
+  (`is locked`, `disk i/o`, `unable to open` ...): the first version matched `ScreenLocked` in mediaserverd.
+- Static facts: the AddressBook framework creates its database itself. The dyld cache holds the whole schema and the
+  message `error initializing AB database (_createABDatabaseTables): %s`, so the abort follows a failing sqlite call
+  during table creation, not a missing template file. The var template directories are `0700 501:501`
+  (AddressBook) and `0755 501:501` (Library), so permissions are fine.
+- Boot with `boot-video2.fsb` and `nand-k.img` under `exits` for 1170 s: DataMigrator exited 0 at 680 s and
+  SpringBoard (pid 16) did NOT abort, it was still alive at about 20 minutes. So the abort of session 21 is timing
+  dependent (a race with DataMigrator, which also touches the AddressBook files, is the leading guess, unproven) and
+  the error text was not captured this time.
+- More important: with SpringBoard alive, `kcalls` over 60 s still shows only IOMobileFramebufferUserClient selectors
+  4, 5, 6, 8, 9 (a few swaps every few seconds) and no IOSurfaceRoot calls from any process. `ps --threads --pid 16`
+  shows 13 threads, all waiting (twelve in a mach_msg continuation 0x8000f401, one on a kernel event), main thread
+  tid 0x145 idle in its run loop. So the empty swaps of session 20 are not caused by the AddressBook abort:
+  SpringBoard never builds its UI layers even when it survives.
+- Other observations in this boot: mediaserverd SIGSEGV every 160 s (pc 007d6c92 style, r0=63706172, far=8, a known
+  respawn), configd SIGHUP once at 68 s, launchd exit 1 twice for pids 66 and 83 (helper launchd instances).
+- Next: find what SpringBoard waits for before creating its window (candidates: Setup.app first run flow, a missing
+  mach service or notification, CoreTelephony or lockdown state). Needs the main thread user stack or the mach port it
+  blocks on, and SpringBoard disassembly from the rootfs (plain Mach-O, not encrypted).
+
+## Session 23: SpringBoard waits on a chain of daemons that need missing hardware (2026-11-23)
+
+- New tool: `fourscore-tools ps --threads --pid N [--tid HEX] --user` prints the saved user registers, r7 frame chain
+  and stack strings of any thread, including processes that sleep. `userspace.py` walks the ARMv7 short descriptor
+  tables of the process by hand over the stub's physical memory mode (`Qqemu.PhyMemMode:1`, `RspClient.read_physical`):
+  task +0x18 vm_map, vm_map +0x2c pmap, pmap +0x4 physical table base. The user table is a 4 KB table (ttbcr.n = 2,
+  user space is the low 1 GB, so the table base is only 4 KB aligned). `describe_user_state` takes a separate
+  `user_read` and a `deep` flag. A full dump of 13 threads takes about 80 s, use `--tid` for one thread.
+- Symbolizing user addresses: the dyld shared cache is slid per boot. Extract
+  `/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7` from the rootfs, find the slide from the bytes of the
+  `mach_msg_trap` stub (`1ec0e0e3800000ef7001bde81eff2fe1`, live pc minus the cache address of the match) and look up
+  exported symbols in the LC_SYMTAB of the image that holds the address (symoff and stroff are cache file offsets).
+  Files in the rootfs are often HFS+ compressed, so search them with `hfsplus.Volume.walk` and `read_file`, not with
+  a byte search of the raw image.
+- Result 1: the session 22 "idle run loop" reading was wrong. The SpringBoard main thread was blocked in
+  `+[AVSystemController sharedAVSystemController]` -> `FigSharedPlayerCreate` -> `FigSandboxReacquireServer` ->
+  `FigSandboxSupportRemoteClient_Rendezvous` -> `mach_msg`, waiting for `mediaserverd`. `mediaserverd` itself takes a
+  SIGSEGV 11 s after every start inside `/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio` (stripped C++
+  plugin, loaded at 0x642000, crash at file offset 0x40c92): a std::map lookup through a NULL first argument of the
+  function at offset 0x40a2c. The plugin selects a routing database from `hw.model` (`GetRoutingDatabase_N90_N92` and
+  friends) and reads audio IORegistry data that the emulator does not provide. Root cause inside the plugin is not
+  found yet.
+- Result 2: SpringBoard's launch has more sequential waits. After `mediaserverd` is out of the way the main thread
+  sits in `_mach_msg_server_once` while a second thread runs `DMPerformMigration` (SpringBoard waits for
+  `DataMigrator`, which runs for many minutes of guest time), then it aborts with SIGABRT in AppSupport
+  `CPSqliteDatabase _connectAndCheckVersion` -> `_checkResultWithStatement` with sqlite result 26 (SQLITE_NOTADB) on
+  `/var/mobile/Library/AddressBook/AddressBook.sqlitedb`, while `DataMigrator` is still running (a race with the
+  migration, the file is not a valid database at that moment). This is the intermittent abort of sessions 21 and 22.
+- Result 3: with `DataMigrator` out of the way the SpringBoard main thread waits in `lockdown_copy_value`
+  (`ActivationState`). `lockdownd` is blocked in `computeUniqueDeviceID` -> `CTServerConnectionCopyMobileEquipmentInfo`
+  (IMEI from the baseband) waiting for CommCenter. CommCenter's main thread is stuck in
+  `__SCNetworkInterfaceCopyAllWithPreferences` -> `__waitForInterfaces` (waiting for configd's `Plugin:InterfaceNamer`
+  key, configd is idle), and another CommCenter thread waits on `lockdownd` (the single threaded lockdownd cannot
+  answer), a cycle that never ends. Why InterfaceNamer never finishes (IOKit not quiet, or its timeout never fires)
+  is not known yet.
+- Experiment tooling: `nand-build --disable-daemon PLIST` (repeatable, plist name without `.plist`, sets `Disabled`
+  in the job plist of the rootfs copy; `hfsplus_patch.disable_daemon`, 2 pytest). Images (all next to `nand-k.img`):
+  `nand-p.img` (mediaserverd off), `nand-q.img` (plus datamigrator), `nand-r.img` (plus `com.apple.CommCenter` and
+  `com.apple.CommCenterClassic`; p, q, s, t and the old debug nand-n were deleted afterwards, only nand-k and nand-r are kept). Build: `nand-build --out ../firmware/nand-r.img --rootfs ../firmware/rootfs/rootfs.hfs
+  --keystore-seed 1 --keybagd-console --disable-daemon com.apple.mediaserverd --disable-daemon com.apple.datamigrator
+  --disable-daemon com.apple.CommCenter --disable-daemon com.apple.CommCenterClassic`.
+- With `nand-r.img` SpringBoard stays alive and its main thread is for the first time busy in UI code (ImageIO PNG
+  decoding) and then parks in `UIApplicationMain` -> `GSEventRunModal`, a normal application run loop. `Setup`,
+  `MobilePhone`, `MobileMail`, `installd`, `backupd` and about 40 other processes start and idle (Setup is in its own
+  `UIApplicationMain`, WebThread present). `kcalls` shows 60 to 90 IOMobileFramebuffer swaps (selectors 4, 5, 6, 8, 9)
+  per 300 s and still zero IOSurfaceRoot calls from any process, the screen stays on the Apple logo (monitor
+  `screendump`, identical for 10 minutes), and the swap structs at `swap_submit` (0x80883fb4, r1 = struct, 0xd8 bytes)
+  are still empty: only word 0 (a counter), words 46 and 47 (= 1) and the black background word 48 (0xff000000).
+  `nand-t.img` (nand-r plus `--springboard-console --springboard-root` and `CA_PRINT_TREE=1 CA_ALWAYS_RENDER=1
+  CA_NO_ACCEL=1`) prints nothing on the uart, the console redirect still does not work, and `CA_NO_ACCEL=1` alone
+  (`nand-s.img`) changes nothing. The session 20 conclusion that "CoreAnimation produces no layers" was drawn while
+  SpringBoard was still blocked before `UIApplicationMain`, so the question is open again with a launched SpringBoard.
+- Open questions for the display: does the CoreAnimation render server get any commit (its thread 0x151 sits in
+  `mach_msg`, the IOMFBServer thread in a run loop), is the display considered off or blanked on the SpringBoard side
+  (the kernel gets a display power down request around 150 to 200 s), is a GPU accelerator (SGX) required to
+  composite even with `CA_NO_ACCEL`. Other candidates: layers are only included once the first frame of the Setup or
+  lock screen window is committed, the render server may need an IOSurface capable accelerator client first.
+- Not fixed, only worked around for experiments (the disabled jobs are NOT a solution): the VirtualAudio plugin crash
+  in mediaserverd, the DataMigrator race with SpringBoard's AddressBook open, the CommCenter / lockdownd / configd
+  InterfaceNamer wait cycle. Each disabled job removes functionality the real device has.
+- Gotchas: a second gdb client blocks while any tracer is attached, and an interrupted tracer leaves the stub broken
+  (restart qemu); a tracer that must stop cleanly should poll a flag with a socket timeout and call
+  `stop_and_detach`. `kcalls` and the exit tracer need the guest to run, `ps` stops it while attached.
+
+## Session 24: why configd never releases CommCenter (2026-11-23)
+
+- Root cause of the CommCenter wait (blocker 3 of session 23). `__waitForInterfaces` in SystemConfiguration polls the
+  dynamic store key `Plugin:InterfaceNamer` until it holds `*QUIET*` or `*TIMEOUT*`. configd's built in InterfaceNamer
+  (configd file, globals at vm 0x251a0: +0x18 interface list, +0x1c state dictionary, +0x24 IONetworkStack connection,
+  +0x2c stack match iterator, +0x30 quiet timer, +0x34 notification port) does reach IOKit quiet in our boot (live
+  values: connection 0x4103, iterator, quiet notifier and timer all released). Its quiet callback (vm 0x10134) then
+  collects the MAC addresses of built in `Ethernet` type interfaces to set `IODeviceTree:/IOPlatformUUID`. With none it
+  logs "no network interfaces, could not update platform UUID" (0x103f4) and branches to 0x104bc, past the only
+  `updateStore` call of that path (0x104b8), so `*QUIET*` never reaches the store. The only interface we have is `en0`
+  = the USB device mode ethernet (`.../usb-device@0/AppleSynopsysOTGDevice/IOUSBDeviceInterface...`) with
+  `IOBuiltin = false` (checked against `kCFBooleanFalse` of the slid dyld cache). On the real phone `en0` is the
+  BCM4329 Wi-Fi (SDIO through `AppleIOPSDIO`, `AppleBCMWLANCore`), which is built in. So the hang is a missing Wi-Fi
+  device, not a configd timing problem.
+- Experiment: rootfs patch `--patch-file /usr/libexec/configd:f3fa:5fe0:5de0` (the branch at vm 0x103fa goes to
+  0x104b8, so the store is updated without a platform UUID; the configd `__TEXT` file offset is vm - 0x1000).
+  With mediaserverd and datamigrator disabled but CommCenter enabled, CommCenterClassic gets past the configd wait and
+  reaches the baseband: `BasebandSPIIFXProtocolVersion2::handleSRDYTimeoutAction`, `SRDY Timeout`, then
+  `AppleSerialMultiplexer ... kASMFatalErrorSPI`, mux state Bypass -> Error (the unmodelled spi2 baseband of the
+  session 16 list). But configd itself now dies every few minutes with SIGBUS on an instruction fetch at the start of
+  the quiet callback (pc = far = slide + 0x10134), which is in the one 4 KB page the patch changed, while the rest of
+  the same 64 KB compressed block runs fine: code signing page validation rejects the modified page. Guest binary
+  patches need kernel code signing patches first (part of the planned offline jailbreak, none exist yet).
+- New tooling: `hfsplus_patch.patch_file_bytes(image, path, offset, old, new)` patches plain, inline compressed and
+  resource fork compressed files in place (only the touched 64 KB blocks are recompressed into their old stream space,
+  raw storage as fallback, the old bytes must match), `nand-build --patch-file /PATH:OFFSET:OLDHEX:NEWHEX`
+  (repeatable), `hfsplus.Volume.decmpfs_kind`. 3 new pytest (200 pass), mypy --strict clean.
+- Method: `llvm-objdump-21 --macho -d --triple=thumbv7-apple-ios` on the extracted binary plus a script that resolves
+  movw/movt + `add rX, pc` pairs to cfstrings, cstrings and stubs makes stripped daemons readable; user memory of a
+  live process is read with `userspace.make_user_reader` (the scratch `peek` and CFDictionary walker of this session:
+  CFBasicHash values pointer at +0x1c, keys at +0x20). The configd slide shows in the main thread frame chain
+  (the return address after `start` calls `main`).
+- Status of the three session 23 blockers: VirtualAudio crash (mediaserverd) unknown root cause, needs the audio
+  hardware data the plugin reads; DataMigrator race not investigated yet; CommCenter wait = no built in Wi-Fi interface,
+  and behind it lockdownd needs an IMEI from CommCenter, which needs a working baseband on spi2.
+- DataMigrator (blocker 2) is the same chain. Boot with only mediaserverd disabled (`nand-p.img`): DataMigrator runs
+  at priority 4, its main thread waits in `-[NSConditionLock lockWhenCondition:beforeDate:]` and the worker sits in
+  `-[ATClientController _loadClientsForDataclasses:]` (AirTraffic migrator) -> MobileGestalt `copyRealAnswer` ->
+  `computeUniqueDeviceID` -> `copyInternationalMobileEquipmentIdentity` -> `CTServerConnectionCopyMobileEquipmentInfo`
+  -> `mach_msg` to CommCenter, exactly where lockdownd waits. So "DataMigrator runs for minutes" is a wait for the
+  IMEI, and SpringBoard's AddressBook NOTADB abort follows from SpringBoard giving up on `DMPerformMigration` while
+  the migration is still in progress. Fixing the CommCenter chain (Wi-Fi interface, then a baseband that answers the
+  IMEI) should clear blockers 2 and 3 together. dyld cache slide of that boot was 0x5c000 (found from the
+  `__psynch_cvwait` stub bytes `31c08ce3800000ef7001bde8`, any unique syscall stub works).
+- Code signing without kernel patches: AMFI honours the boot-args `cs_enforcement_disable=1 amfi_get_out_of_my_way=1`
+  because the device tree `/chosen` node has `debug-enabled = 1` (uart: `_initializeAppleMobileFileIntegrity():
+  cs_enforcement disabled by boot-arg`). They are now `kernelboot.CODE_SIGNING_ARGS` and part of
+  `DEFAULT_COMMAND_LINE`, so patched guest binaries run and no kernel code signing patch is needed for this.
+  The configd experiment became `nand-build --configd-quiet-without-wifi` (`hfsplus_patch.CONFIGD_QUIET_PATCH`,
+  `patch_configd_quiet_without_wifi`). 202 pytest pass, mypy --strict clean.
+- End to end check with the defaults: `boot-video3.fsb` (default command line) plus `nand-w.img` (the session 23 base
+  flags plus `--disable-daemon com.apple.mediaserverd --configd-quiet-without-wifi`). At 300 s: configd still
+  the first instance (pid 14, no SIGBUS), CommCenterClassic past the configd wait (baseband SPI then fails as above),
+  lockdownd idle past `computeUniqueDeviceID`, DataMigrator finished, SpringBoard, Setup, MobilePhone, wifid,
+  locationd, apsd and the other usual daemons alive. Blockers 2 and 3 of session 23 are cleared by this workaround;
+  the remaining real fixes are hardware models (VirtualAudio data for mediaserverd, BCM4329 Wi-Fi over SDIO, spi2
+  baseband).
+
+## Session 25: audio hardware, mediaserverd runs again (2026-11-24)
+
+- Order agreed for the hardware models: audio, then Wi-Fi (BCM4329 over AppleIOPSDIO), then baseband (scope decided
+  later; it no longer blocks boot, CommCenterClassic answers lockdownd with an error).
+- New debug aid: `-global s5l8930-i2c.debug=on` logs every i2c transfer (`i2c0: read  addr 0x4a reg 0x05 nak`,
+  written or received bytes appended) under plain `-D`, off by default.
+- Finding 1: during boot only Mikey was touched (`write addr 0x39 reg 0x01 nak`, `AppleCD3282Mikey: could not reset
+  Mikey: device error`) and the codec at 0x4a never was, also with mediaserverd running. The codec device tree node
+  (`audio-control,cs42l61`) references Mikey by phandle; Mikey never published, so `AppleCS42L61Audio` never probed.
+  The reset routine of the Mikey kext (0x80a87038) writes reg 0x01 = 0x80 then reg 0x04 = 0x21 and only fails on a
+  nak; status reg 0x0c and button reg 0x0a read zero = no headset. Other naks on the same scan are sensors and are not
+  modelled yet: i2c0 0x0c/0x0d, 0x1e (compass), 0x29 (light), i2c2 0x68 (gyro, `AppleMPU3100`), 0x19 (accelerometer).
+- New models: `i2c-regfile.c` (abstract `fourscore-i2c-regfile`: 256 byte register file, auto incrementing pointer,
+  `-d unimp` access log, class hooks `reset_regs` and `post_write`), `cd3282-mikey` (i2c0 0x39) and `cs42l61-codec`
+  (i2c0 0x4a) as subclasses. Neither the codec kext (0x80ac3000) nor its `AppleEmbeddedAudio` base class compares a
+  chip id; the first access reads reg 0x05 and caches it, then about 170 transfers program the codec.
+- Finding 2: with the codec answering the boot stalled at fsck/mount: the cpu spun in `AppleSamsungI2S` (0x80a56c76),
+  which writes the control register (offset 0) with 0x20/0x30/0x34 (and 0x300 to +0x410) and then polls control bit
+  1 every 10 us forever. The iotrace catch all collapses repeated accesses, so the loop is invisible in `-d unimp`;
+  sampling `info registers` in the monitor found it. New `i2s.c` (three controllers at 0x84500400 + n * 0x1000, size
+  0xc00): a word register file whose control bit 1 reads set while any mode is programmed. No samples are moved.
+- Result: `nand-x.img` = nand-w without the mediaserverd disable (`--keystore-seed 1 --keybagd-console
+  --configd-quiet-without-wifi`). mediaserverd stays up (same pid over 10 minutes, no VirtualAudio SIGSEGV), the
+  SpringBoard main thread is in `UIApplicationMain` -> `GSEventRunModal` -> `CFRunLoopRun` -> `mach_msg_trap` (past
+  `AVSystemController`), DataMigrator finishes, MobilePhone and Setup are up. So the VirtualAudio crash of session 23
+  was a missing codec device, not routing data.
+- Open: SpringBoard died once (of 3 boots) about 95 s into boot with ReportCrash starting in the same poll and
+  launchd did not respawn it; DataMigrator was still running then, so the session 21/22 AddressBook race is the first
+  suspect. Not reproduced under the `exits` tracer. MobileMail SIGABRTs in `MailMessageLibrary setupWriterDB`.
+- Tests: 6 new qtest cases (Mikey reset sequence, Mikey reads no headset, codec burst readback, audio parts only on
+  i2c0, i2s running bit, i2s config readback), 64 pass.
+
+## Session 26: Wi-Fi (SDIO host and BCM4329), configd quiet without the patch (2026-11-24)
+
+- Scope agreed: the built in Wi-Fi interface only (enumeration, firmware download, `en0`), no scan results, no
+  association and no data path (internet stays phase P6).
+- Host: `/arm-io/sdio` at 0x80000000, irq 38, `dma-channels` channel 3 against fifo 0x80000020. The kernel kext
+  `AppleIOPSDIO` only sends messages to the IOP; the IOP firmware (kernelcache 0x433000) has its own `sdiodrv_*`
+  driver that polls a standard SDHCI 2.0 layout (command at 0x0e = index << 8 | 0x1a, cmd5 0x02, cmd53 adds data
+  present 0x20; transfer mode 0x03 plus 0x10 read and 0x20 multi block; write one to clear status at 0x30/0x32; clock
+  stable bit 1 of 0x2c; software reset 0x2f; card interrupt through 0x34/0x38 bit 8). "DMA enable" in the transfer
+  mode means the buffer data port is drained or filled by CDMA channel 3. QEMU's own sdhci/sd code has no SDIO card
+  side, so it is not reused.
+- New models: `sdhci.c` (`s5l8930-sdhci`, synchronous commands, one data phase buffer, CDMA peripheral at the data
+  port, `-global s5l8930-sdhci.debug=on` logs every command), the QOM interface `sdio-card.h` (command, read_data,
+  write_data, gpio `card-irq`) and `bcm4329.c` (`bcm4329-sdio`, high level: the firmware download is stored but never
+  run; `-global bcm4329-sdio.debug=on` logs backplane words, ioctls and the boot; `mac` property).
+- What the Apple stack needs from the card, found by booting:
+  - CIS: manufacturer tuple 0x02d0/0x4329. IOSDIOFamily reads the four VERS_1 strings as Manufacturer, Product,
+    ProductInfo0 and ProductInfo1; the personality "N90 Bachelor - 4329b1 - Murata" wants `s=B1` in ProductInfo0 and
+    `P=N90` plus `V=m` in ProductInfo1, otherwise the default `4329c0/uno.bin` personality matches. Its log line
+    "Function count(1)" is a has-io-functions flag, not a count.
+  - MAC: without `/arm-io/sdio/local-mac-address` (iBoot fills it from syscfg) `AppleBCMWLANProvisioningManager`
+    stops with "unable to obtain MAC address". `kernelboot.BootConfig.wifi_mac` (CLI `kernel-prep --wifi-mac`) now
+    fills it; default 02:46:53:43:00:01, the same as the model's default `mac`.
+  - Chip id word at backplane 0x18000000: 0x4329 | rev << 16 | cores << 24. The Apple chip manager maps rev 2 = B0,
+    3 = B1, 4 = C0 (RAM 0x48000 for B0/B1, 0x60000 for C0).
+  - The driver addresses cores by fixed slot (0x18000000 + slot * 0x1000), not by enumeration: slot 3 is SOCRAM (reset,
+    then core info read at +0), slot 2 is the ARM CM3 (disabled before and reset after the download; its release from
+    reset is the model's boot trigger), slot 0x11 is the SDIO device core (intstatus +0x20, hostintmask +0x24,
+    mailboxes +0x40..+0x4c, as the driver's own `logInterruptReg` dump prints).
+  - After boot: function 2 ready (CCCR IORDY bit 2), HT clock available on request, SDPCM frames on function 2 with
+    BCDC ioctls on channel 0, answered with the same request id; the frame indication (intstatus bit 6) under
+    hostintmask raises the function 1 card interrupt.
+- Boot sequence seen: `wifiFirmwareLoader` pushes `4329b1/bachelor.bin` plus a 509 byte nvram, `downloadFirmware()`
+  finishes, then about 45 ioctls (`ver`, `cap`, `chanspec(s)`, `event_msgs`, `bus:txglom`, `mpc`, `roam_off`, pm2
+  settings, WLC_UP, ...) all answer, `initFirmware(): successful initialization`, `AirPort: Enabled AppleBCMWLANCore`,
+  configd powers `en0`. `cap` answers zeros, so the driver disables apsta ("Firmware does not support ap mode").
+- New images: `firmware/boot-video4.fsb` (the boot-video3 recipe plus the MAC; with a zero MAC the recipe is byte
+  identical to boot-video3) and `firmware/nand-y.img` = `nand-build --rootfs ../firmware/rootfs/rootfs.hfs
+  --keystore-seed 1 --keybagd-console`, i.e. nand-x without `--configd-quiet-without-wifi` (the nand-x recipe was
+  checked to reproduce nand-x byte for byte).
+- Result on the unpatched nand-y: configd stays the first instance, CommCenterClassic passes the configd wait,
+  DataMigrator finishes, lockdownd, wifid, Setup, MobilePhone and SpringBoard come up (checked with `ps` under the
+  `exits` tracer). So the configd rootfs patch is no longer needed; the flag and `CONFIGD_QUIET_PATCH` stay as an
+  option.
+- Open: in 2 of 3 untraced boots of nand-y SpringBoard exits at about 95 s with ReportCrash starting in the same
+  poll while DataMigrator is still running; the third boot kept it alive for 300 s (session 25 saw the exit once in
+  three nand-x boots). It never happens under the
+  slow `exits` tracer, so it is timing dependent; the AddressBook/DataMigrator race of sessions 21 and 22 is still the
+  first suspect. BlueTool respawns about every 19 s (no Bluetooth chip on uart3).
+- Tests: 7 qtests `/fourscore-n90/sdio/*` (reset and clock, cmd5 ocr, cis manufacturer tuple, backplane chip id by
+  pio, the same by cdma channel 3, irq signal enable, a full firmware boot plus one BCDC ioctl round trip with the card
+  interrupt), pytest `test_wifi_mac_must_be_six_bytes` and the device tree assertion.

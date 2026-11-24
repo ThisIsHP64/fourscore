@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import shutil
 import struct
+import zlib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,19 @@ from fourscore_tools import hfsplus, hfsplus_patch as hp
 
 ROOTFS = FIRMWARE / "rootfs" / "rootfs.hfs"
 NODE = 512
+
+
+@pytest.fixture
+def rootfs_copy(tmp_path: Path) -> Iterator[Path]:
+    """a writable copy of the real rootfs, deleted after the test because pytest keeps old tmp dirs in /tmp."""
+    if not ROOTFS.is_file():
+        pytest.skip("firmware/rootfs/rootfs.hfs not present")
+    copy = tmp_path / "rootfs.hfs"
+    shutil.copyfile(ROOTFS, copy)
+    try:
+        yield copy
+    finally:
+        copy.unlink(missing_ok=True)
 
 
 def _attr_record(cnid: int, value: bytes) -> bytes:
@@ -72,11 +88,8 @@ def test_encoded_value_reads_back() -> None:
         assert vol._read_decmpfs(entry, attr, kind, size) == content
 
 
-def test_rewrite_fstab_on_the_real_rootfs(tmp_path: Path) -> None:
-    if not ROOTFS.is_file():
-        pytest.skip("firmware/rootfs/rootfs.hfs not present")
-    copy = tmp_path / "rootfs.hfs"
-    shutil.copyfile(ROOTFS, copy)
+def test_rewrite_fstab_on_the_real_rootfs(rootfs_copy: Path) -> None:
+    copy = rootfs_copy
     with hfsplus.Volume(str(copy)) as vol:
         before_launchd = vol.read_file(vol.resolve("/sbin/launchd"))
         before_hosts = vol.read_file(vol.resolve("/etc/hosts", True))
@@ -91,3 +104,106 @@ def test_rewrite_fstab_on_the_real_rootfs(tmp_path: Path) -> None:
     stamp = copy.read_bytes()[:0x400000]
     assert hp.rewrite_fstab(str(copy)) == text
     assert copy.read_bytes()[:0x400000] == stamp
+
+
+def test_set_job_environment_on_the_real_rootfs(rootfs_copy: Path) -> None:
+    import plistlib
+    copy = rootfs_copy
+    with hfsplus.Volume(str(copy)) as vol:
+        before = plistlib.loads(vol.read_file(vol.resolve(hp.SPRINGBOARD_JOB_PATH, True)))
+        before_launchd = vol.read_file(vol.resolve("/sbin/launchd"))
+    env = hp.set_job_environment(str(copy), hp.SPRINGBOARD_JOB_PATH, {"CA_NO_ACCEL": "1"})
+    assert env["CA_NO_ACCEL"] == "1"
+    with hfsplus.Volume(str(copy)) as vol:
+        after = plistlib.loads(vol.read_file(vol.resolve(hp.SPRINGBOARD_JOB_PATH, True)))
+        assert vol.read_file(vol.resolve("/sbin/launchd")) == before_launchd
+    assert after["EnvironmentVariables"]["CA_NO_ACCEL"] == "1"
+    assert {k: v for k, v in after.items() if k != "EnvironmentVariables"} == \
+        {k: v for k, v in before.items() if k != "EnvironmentVariables"}
+    # an unchanged table leaves the image alone
+    stamp = copy.read_bytes()[:0x400000]
+    hp.set_job_environment(str(copy), hp.SPRINGBOARD_JOB_PATH, {"CA_NO_ACCEL": "1"})
+    assert copy.read_bytes()[:0x400000] == stamp
+    assert hp.set_job_environment(str(copy), hp.SPRINGBOARD_JOB_PATH, {}) == {}
+
+
+def test_set_job_keys_adds_console_paths(rootfs_copy: Path) -> None:
+    import plistlib
+    copy = rootfs_copy
+    keys = {"StandardErrorPath": "/dev/console", "StandardOutPath": "/dev/console"}
+    hp.set_job_keys(str(copy), hp.SPRINGBOARD_JOB_PATH, keys)
+    with hfsplus.Volume(str(copy)) as vol:
+        job = plistlib.loads(vol.read_file(vol.resolve(hp.SPRINGBOARD_JOB_PATH, True)))
+    assert job["StandardErrorPath"] == "/dev/console" and job["Label"] == "com.apple.SpringBoard"
+    # environment and console keys can both be applied to the same job
+    hp.set_job_environment(str(copy), hp.SPRINGBOARD_JOB_PATH, {"CA_NO_ACCEL": "1"})
+    with hfsplus.Volume(str(copy)) as vol:
+        job = plistlib.loads(vol.read_file(vol.resolve(hp.SPRINGBOARD_JOB_PATH, True)))
+    assert job["StandardOutPath"] == "/dev/console" and job["EnvironmentVariables"] == {"CA_NO_ACCEL": "1"}
+
+
+def test_daemon_job_path_rejects_escapes() -> None:
+    assert hp.daemon_job_path("com.apple.mediaserverd") == "/System/Library/LaunchDaemons/com.apple.mediaserverd.plist"
+    for bad in ("", "../etc/passwd", "a/b", ".hidden"):
+        with pytest.raises(ValueError):
+            hp.daemon_job_path(bad)
+
+
+def test_disable_daemon_sets_disabled_and_keeps_the_rest(rootfs_copy: Path) -> None:
+    import plistlib
+    copy = rootfs_copy
+    path = hp.daemon_job_path("com.apple.mediaserverd")
+    with hfsplus.Volume(str(copy)) as vol:
+        before = plistlib.loads(vol.read_file(vol.resolve(path, True)))
+    hp.disable_daemon(str(copy), "com.apple.mediaserverd")
+    with hfsplus.Volume(str(copy)) as vol:
+        after = plistlib.loads(vol.read_file(vol.resolve(path, True)))
+    assert after["Disabled"] is True
+    assert {k: v for k, v in after.items() if k != "Disabled"} == before
+
+
+def test_parse_file_patch() -> None:
+    assert hp.parse_file_patch("/usr/libexec/configd:f3fa:5fe0:5de0") == ("/usr/libexec/configd", 0xF3FA,
+                                                                          b"\x5f\xe0", b"\x5d\xe0")
+    for bad in ("usr/x:0:00:01", "/x:0:00:0102", "/x:0::", "/x:00:01"):
+        with pytest.raises(ValueError):
+            hp.parse_file_patch(bad)
+
+
+def test_recompress_to_fit_falls_back_to_raw() -> None:
+    noise = os.urandom(1000)
+    raw = hp._recompress_to_fit(noise, 1001)
+    assert raw == b"\xff" + noise
+    with pytest.raises(hfsplus.HfsError):
+        hp._recompress_to_fit(noise, 900)
+    text = b"a" * 1000
+    assert zlib.decompress(hp._recompress_to_fit(text, 100)) == text
+
+
+def test_patch_file_bytes_in_a_resource_compressed_file(rootfs_copy: Path) -> None:
+    copy = rootfs_copy
+    path = "/usr/libexec/configd"
+    with hfsplus.Volume(str(copy)) as vol:
+        entry = vol.resolve(path)
+        assert vol.decmpfs_kind(entry) == hfsplus.DECMPFS_ZLIB_RSRC
+        before = vol.read_file(entry)
+    offset = 0xF3FA
+    old = before[offset:offset + 2]
+    hp.patch_file_bytes(str(copy), path, offset, old, b"\x5d\xe0")
+    with hfsplus.Volume(str(copy)) as vol:
+        after = vol.read_file(vol.resolve(path))
+    assert after == before[:offset] + b"\x5d\xe0" + before[offset + 2:]
+    # a patch written for other bytes is refused and leaves the file as it is
+    with pytest.raises(hfsplus.HfsError):
+        hp.patch_file_bytes(str(copy), path, offset, old, b"\x00\x00")
+    hp.patch_file_bytes(str(copy), path, offset, b"\x5d\xe0", old)
+    with hfsplus.Volume(str(copy)) as vol:
+        assert vol.read_file(vol.resolve(path)) == before
+
+
+def test_configd_quiet_patch_matches_the_shipped_binary(rootfs_copy: Path) -> None:
+    copy = rootfs_copy
+    path, offset, old, new = hp.CONFIGD_QUIET_PATCH
+    hp.patch_configd_quiet_without_wifi(str(copy))
+    with hfsplus.Volume(str(copy)) as vol:
+        assert vol.read_file(vol.resolve(path))[offset:offset + len(new)] == new

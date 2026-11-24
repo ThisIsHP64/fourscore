@@ -243,3 +243,78 @@ def test_exit_decoder_appends_user_state_only_for_signal_deaths() -> None:
     decoder = kernelps.ExitDecoder(mem.read, KERNPROC)
     assert "pc=366ad004" in decoder.describe(mem.read, 0x81001000, 11, 0xC0800000)
     assert "pc=" not in decoder.describe(mem.read, 0x81001000, 0, 0xC0800000)
+
+
+def test_user_state_lists_strings_pointed_to_from_the_stack() -> None:
+    words = [0] * 20
+    words[13] = 0x2FF00000
+    mem = _user_state_memory(words)
+    stack = [0] * kernelps.STACK_SCAN_WORDS
+    # a direct c string, a cfstring header pointing at another string, a small integer and a kernel pointer
+    stack[0], stack[1], stack[2], stack[3] = 0x30000000, 0x30000100, 5, 0xC0001000
+    mem.mem[0x2FF00000] = struct.pack(f"<{len(stack)}I", *stack)
+    mem.mem[0x30000000] = b"Terminating app due to uncaught exception\0".ljust(kernelps.STRING_READ, b"\0")
+    mem.mem[0x30000100] = struct.pack("<IIII", 0x1000, 0x7C8, 0x30000200, 20)
+    mem.mem[0x30000200] = b"index 5 beyond bounds\0".ljust(kernelps.STRING_READ, b"\0")
+    text = kernelps.describe_user_state(mem.read, 0xC0800000)
+    assert "strings=Terminating app due to uncaught exception | index 5 beyond bounds" in text
+
+
+def test_scan_stack_strings_ignores_short_text_and_unreadable_stack() -> None:
+    mem = FakeMemory()
+    assert kernelps.scan_stack_strings(mem.read, 0x2FF00000) == []
+    stack = [0x30000000] + [0] * (kernelps.STACK_SCAN_WORDS - 1)
+    mem.mem[0x2FF00000] = struct.pack(f"<{len(stack)}I", *stack)
+    mem.mem[0x30000000] = b"abc\0"
+    assert kernelps.scan_stack_strings(mem.read, 0x2FF00000) == []
+
+
+def _stack_with(mem: FakeMemory, base: int, words: list[int]) -> None:
+    mem.mem[base] = struct.pack(f"<{len(words)}I", *words)
+
+
+def test_scan_error_strings_keeps_only_keyword_text() -> None:
+    mem = FakeMemory()
+    stack = [0] * 600
+    # a direct message, a cfstring pointing at another message, an unrelated string and a small integer
+    stack[300], stack[301], stack[302], stack[3] = 0x30000000, 0x30000100, 0x30000300, 7
+    _stack_with(mem, 0x2FF00000, stack)
+    mem.mem[0x30000000] = b"unable to open database file\0".ljust(kernelps.STRING_READ, b"\0")
+    mem.mem[0x30000100] = struct.pack("<IIII", 0x1000, 0x7C8, 0x30000200, 22)
+    mem.mem[0x30000200] = b"Disk I/O error occurred\0".ljust(kernelps.STRING_READ, b"\0")
+    mem.mem[0x30000300] = b"com.apple.springboard\0".ljust(kernelps.STRING_READ, b"\0")
+    found = kernelps.scan_error_strings(mem.read, 0x2FF00000)
+    assert found == ["unable to open database file", "Disk I/O error occurred"]
+
+
+def test_scan_error_strings_reads_past_a_short_chunk_boundary_and_stops_at_unmapped_memory() -> None:
+    mem = FakeMemory()
+    first = [0] * (kernelps.SCAN_CHUNK // 4)
+    second = [0] * (kernelps.SCAN_CHUNK // 4)
+    second[5] = 0x30000000
+    mem.mem[0x2FF00000] = struct.pack(f"<{len(first)}I", *first)
+    mem.mem[0x2FF00000 + kernelps.SCAN_CHUNK] = struct.pack(f"<{len(second)}I", *second)
+    mem.mem[0x30000000] = b"database is locked\0".ljust(kernelps.STRING_READ, b"\0")
+    # the third chunk is unmapped, which must end the scan without an error
+    assert kernelps.scan_error_strings(mem.read, 0x2FF00000) == ["database is locked"]
+
+
+def test_scan_error_strings_handles_unreadable_stack_and_duplicates() -> None:
+    mem = FakeMemory()
+    assert kernelps.scan_error_strings(mem.read, 0x2FF00000) == []
+    _stack_with(mem, 0x2FF00000, [0x30000000, 0x30000000, 0x30000040] + [0] * 61)
+    mem.mem[0x30000000] = b"database is locked\0".ljust(kernelps.STRING_READ, b"\0")
+    mem.mem[0x30000040] = b"database is locked\0".ljust(kernelps.STRING_READ, b"\0")
+    assert kernelps.scan_error_strings(mem.read, 0x2FF00000) == ["database is locked"]
+
+
+def test_user_state_adds_sqlite_messages_only_when_present() -> None:
+    words = [0] * 20
+    words[13] = 0x2FF00000
+    mem = _user_state_memory(words)
+    assert " sqlite=" not in kernelps.describe_user_state(mem.read, 0xC0800000)
+    stack = [0] * kernelps.STACK_SCAN_WORDS
+    stack[10] = 0x30000000
+    _stack_with(mem, 0x2FF00000, stack)
+    mem.mem[0x30000000] = b"database disk image is malformed\0".ljust(kernelps.STRING_READ, b"\0")
+    assert " sqlite=database disk image is malformed" in kernelps.describe_user_state(mem.read, 0xC0800000)

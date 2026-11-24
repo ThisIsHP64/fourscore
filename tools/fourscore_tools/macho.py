@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 MH_MAGIC = 0xFEEDFACE
 LC_SEGMENT = 0x1
+LC_SYMTAB = 0x2
+NLIST_SIZE = 12
 LC_UNIXTHREAD = 0x5
 ARM_THREAD_STATE = 1
 ARM_PC_INDEX = 15
@@ -72,6 +74,43 @@ class MachO:
                     entry = struct.unpack_from("<I", blob, off + 16 + 4 * ARM_PC_INDEX)[0]
             off += cmdsize
         return cls(cputype, filetype, segments, blob, entry)
+
+    def symbols(self) -> list[tuple[int, str]]:
+        """returns the (address, name) pairs of the symtab with a non zero value, sorted by address.
+
+        thumb function symbols carry the thumb bit in their value, it is cleared so that lookups
+        by instruction address work. a kernelcache without a symtab gives an empty list.
+        """
+        off = 28
+        ncmds, sizeofcmds = struct.unpack_from("<II", self.blob, 16)
+        end = min(off + sizeofcmds, len(self.blob))
+        for _ in range(ncmds):
+            if off + 8 > end:
+                break
+            cmd, cmdsize = struct.unpack_from("<II", self.blob, off)
+            if cmdsize < 8:
+                break
+            if cmd == LC_SYMTAB and off + 24 <= len(self.blob):
+                symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", self.blob, off + 8)
+                return self._read_symtab(symoff, nsyms, stroff, strsize)
+            off += cmdsize
+        return []
+
+    def _read_symtab(self, symoff: int, nsyms: int, stroff: int, strsize: int) -> list[tuple[int, str]]:
+        symbols: list[tuple[int, str]] = []
+        for i in range(nsyms):
+            at = symoff + i * NLIST_SIZE
+            if at + NLIST_SIZE > len(self.blob):
+                break
+            strx, _type, _sect, _desc, value = struct.unpack_from("<IBBHI", self.blob, at)
+            if not value or strx >= strsize:
+                continue
+            name_end = self.blob.find(b"\x00", stroff + strx, stroff + strsize)
+            if name_end < 0:
+                continue
+            symbols.append((value & ~1, self.blob[stroff + strx:name_end].decode("ascii", errors="replace")))
+        symbols.sort()
+        return symbols
 
     def segment(self, name: str) -> Segment | None:
         return next((s for s in self.segments if s.name == name), None)

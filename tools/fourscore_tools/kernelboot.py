@@ -24,6 +24,14 @@ RESERVED_TOP = 0x01000000
 USABLE_SIZE = DRAM_SIZE - RESERVED_TOP
 VRAM_BASE = PHYS_BASE + USABLE_SIZE
 PRAM_BASE = VRAM_BASE + VRAM_SIZE
+# the panel is 640x960 and the boot framebuffer is xrgb8888, the one format both iboot and the
+# emulator's display pipe model support; the boot args describe it so the kernel console can draw
+PANEL_WIDTH = 640
+PANEL_HEIGHT = 960
+PANEL_DEPTH = 32
+PANEL_ROW_BYTES = PANEL_WIDTH * PANEL_DEPTH // 8
+# boot_video display word: 1 selects graphics mode, which is what iboot reports after drawing the logo
+VIDEO_GRAPHICS_MODE = 1
 PAGE = 0x1000
 # the kernel puts its first level translation table at topOfKernelData
 TTB_ALIGN = 0x4000
@@ -34,7 +42,10 @@ BOOT_ARGS_REVISION = 2
 BOOT_ARGS_VERSION = 3
 BOOT_ARGS_BYTES = 320
 COMMAND_LINE_BYTES = 256
-DEFAULT_COMMAND_LINE = "-v serial=3 debug=0x14e rd=disk0s1"
+# amfi honours the two code signing switches only because /chosen debug-enabled is set (PE_i_can_has_debugger),
+# which is what lets patched system binaries run without touching the kernelcache
+CODE_SIGNING_ARGS = "cs_enforcement_disable=1 amfi_get_out_of_my_way=1"
+DEFAULT_COMMAND_LINE = "-v serial=3 debug=0x14e rd=disk0s1 " + CODE_SIGNING_ARGS
 FIRMWARE_VERSION = "iBoot-1219.62.16"
 # partition id 1 is the system volume of the lwvm layout
 ROOT_MATCHING = ("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
@@ -69,6 +80,13 @@ CORTEX_A8_MIDR = 0x410FC080
 # table (docs/nand-a4.md section 3.3); the kernel counts chips from these, so zeros mean "no nand".
 # chips sit on fmi0 ce0, ce1 and fmi1 ce8, ce9. the timing words only matter on silicon.
 NAND_NODE = "/arm-io/flash-controller0/disk"
+# iboot reads the panel id over mipi and stores it here; ApplePinotLCD::start refuses to start (and
+# AppleCLCD then waits forever on function-lcd_enable) while it is zero. bits 5:3 pick the panel class
+LCD_NODE = "/arm-io/mipi-dsim/lcd"
+WIFI_NODE = "/arm-io/sdio"
+# locally administered, so it never collides with a vendor range; the qemu bcm4329-sdio model uses the same default
+DEFAULT_WIFI_MAC = bytes.fromhex("024653430001")
+LCD_PANEL_ID = 0x00000001
 NAND_CHIP_ID = 0x000043547294D7EC
 NAND_CLOCKS = 10
 NAND_U32_PROPS: dict[str, int] = {
@@ -100,8 +118,14 @@ class BootConfig:
     command_line: str = DEFAULT_COMMAND_LINE
     ecid: int = 0x0000001C008EF4C5
     serial_number: str = "FOURSC0RE001"
+    # the wi-fi chip reports its own address too; both must agree (bcm4329-sdio property mac)
+    wifi_mac: bytes = DEFAULT_WIFI_MAC
     # the stub converts only r0 to virtual, so pointers inside boot_args are assumed virtual
     pointers_virtual: bool = True
+    # describe the framebuffer in boot_args so the kernel draws on it; off keeps the console serial only
+    video: bool = True
+    # xrgb8888 contents of the boot framebuffer (see bootlogo.render_framebuffer), black when absent
+    logo: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +246,10 @@ def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     for name, value in NAND_U32_PROPS.items():
         _set(nand, name, _u32(value))
     _set(nand, "device-readid", struct.pack("<Q", NAND_CHIP_ID))
+    _set(_node(root, LCD_NODE), "lcd-panel-id", _u32(LCD_PANEL_ID))
+    if len(cfg.wifi_mac) != 6:
+        raise KernelBootError("the wi-fi mac address must be 6 bytes")
+    _set(_node(root, WIFI_NODE), "local-mac-address", cfg.wifi_mac)
 
     _set(_node(root, "/memory"), "reg", struct.pack("<II", PHYS_BASE, USABLE_SIZE))
     _set(_node(root, "/vram"), "reg", struct.pack("<II", VRAM_BASE, VRAM_SIZE))
@@ -245,15 +273,20 @@ def _set_memory_map(root: DtNode, entries: dict[str, tuple[int, int]]) -> None:
         node.props[name] = struct.pack("<II", addr, size)
 
 
-def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_line: str) -> bytes:
+def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_line: str,
+                   video: bool = False) -> bytes:
     cmdline = command_line.encode("ascii")
     if len(cmdline) >= COMMAND_LINE_BYTES:
         raise KernelBootError("command line too long")
-    # video stays empty until the display is brought up, so the console is serial only
-    video = struct.pack("<6I", 0, 0, 0, 0, 0, 0)
+    # an all zero video block keeps the console serial only; the base is the physical vram address
+    if video:
+        video_block = struct.pack("<6I", VRAM_BASE, VIDEO_GRAPHICS_MODE, PANEL_ROW_BYTES, PANEL_WIDTH,
+                                  PANEL_HEIGHT, PANEL_DEPTH)
+    else:
+        video_block = bytes(24)
     out = struct.pack("<HHIIII", BOOT_ARGS_REVISION, BOOT_ARGS_VERSION, VIRT_BASE, PHYS_BASE,
                       USABLE_SIZE, top_of_kernel_data)
-    out += video + struct.pack("<III", 0, dt_addr, dt_len)
+    out += video_block + struct.pack("<III", 0, dt_addr, dt_len)
     out += cmdline.ljust(COMMAND_LINE_BYTES, b"\x00") + struct.pack("<II", 0, DRAM_SIZE)
     assert len(out) == BOOT_ARGS_BYTES
     return out
@@ -295,7 +328,11 @@ def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig
     assert len(dt_blob) == dt_len
 
     dt_pointer = phys_to_virt(dt_addr) if cfg.pointers_virtual else dt_addr
-    args = pack_boot_args(top, dt_pointer, dt_len, cfg.command_line)
+    args = pack_boot_args(top, dt_pointer, dt_len, cfg.command_line, cfg.video)
     segments.append(BundleSegment(dt_addr, dt_blob))
     segments.append(BundleSegment(args_addr, args))
+    if cfg.logo is not None:
+        if len(cfg.logo) > VRAM_SIZE:
+            raise KernelBootError("boot framebuffer does not fit in vram")
+        segments.append(BundleSegment(VRAM_BASE, cfg.logo))
     return Bundle(virt_to_phys(kernel.entry), args_addr, segments)

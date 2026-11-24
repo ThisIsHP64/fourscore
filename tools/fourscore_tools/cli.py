@@ -13,8 +13,9 @@ import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
-from . import (devicetree, devprefs, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, kernelboot, kernelpatch,
-               kernelps, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, usbip_client, vsvfl, yaftl)
+from . import (bootlogo, devicetree, devprefs, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, kernelboot, kcalls, kernelpatch,
+               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, usbip_client, userspace, vsvfl,
+               yaftl)
 
 
 def _ipsw_members(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -95,11 +96,32 @@ GIB = 1 << 30
 
 def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                          store: keybag.Keystore | None = None, keybagd_console: bool = False,
-                         disable_autolock: bool = True) -> lwvm.LwvmSource:
+                         disable_autolock: bool = True,
+                         springboard_env: dict[str, str] | None = None,
+                         springboard_console: bool = False, springboard_root: bool = False,
+                         disabled_daemons: list[str] | None = None,
+                         file_patches: list[str] | None = None,
+                         configd_quiet: bool = False) -> lwvm.LwvmSource:
     """patches a copy of the root filesystem and formats a data volume from its var template."""
     system = work / "system.hfs"
     shutil.copyfile(rootfs_path, system)
     hfsplus_patch.rewrite_fstab(str(system))
+    for label in disabled_daemons or []:
+        hfsplus_patch.disable_daemon(str(system), label)
+    if configd_quiet:
+        hfsplus_patch.patch_configd_quiet_without_wifi(str(system))
+    for spec in file_patches or []:
+        path, offset, old, new = hfsplus_patch.parse_file_patch(spec)
+        hfsplus_patch.patch_file_bytes(str(system), path, offset, old, new)
+    if springboard_env:
+        hfsplus_patch.set_job_environment(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, springboard_env)
+    if springboard_console:
+        # springboard logs through NSLog to stderr, the uart console is the only log we can read
+        hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH,
+                                   {"StandardErrorPath": "/dev/console", "StandardOutPath": "/dev/console"})
+    if springboard_root:
+        # the console device is not writable by mobile, so logging needs the job to run as root
+        hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, {"UserName": "root"})
     data_image: Path | None = None
     if data_size:
         builder = hfsplus_writer.VolumeBuilder(data_size)
@@ -119,6 +141,17 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
     return lwvm.LwvmSource(system, data_image=data_image)
 
 
+def _parse_env(items: list[str]) -> dict[str, str]:
+    """turns NAME=VALUE arguments into a table, rejecting anything without a name."""
+    table: dict[str, str] = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise ValueError(f"expected NAME=VALUE, got {item!r}")
+        table[name] = value
+    return table
+
+
 def cmd_nand_build(args: argparse.Namespace) -> int:
     with nandimg.NandImage(args.out) as img, tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         nandimg.write_boot_area(img)
@@ -133,7 +166,9 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
         if args.rootfs:
             data_size = 0 if args.no_data_volume else int(args.data_size * GIB)
             source = _build_rootfs_source(args.rootfs, data_size, Path(tmp), store, args.keybagd_console,
-                                          not args.allow_autolock)
+                                          not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
+                                          args.springboard_root, args.disable_daemon, args.patch_file,
+                                          args.configd_quiet_without_wifi)
         else:
             payload = args.payload.read_bytes() if args.payload else b""
             source = yaftl.BytesSource(payload or bytes(nandimg.PAGE_BYTES))
@@ -202,12 +237,28 @@ def cmd_rootfs_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mac_address(text: str) -> bytes:
+    """parses aa:bb:cc:dd:ee:ff for argparse."""
+    parts = text.split(":")
+    try:
+        raw = bytes(int(p, 16) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"bad mac address {text!r}") from exc
+    if len(parts) != 6 or any(len(p) != 2 for p in parts):
+        raise argparse.ArgumentTypeError(f"bad mac address {text!r}")
+    return raw
+
+
 def cmd_kernel_prep(args: argparse.Namespace) -> int:
     """writes the boot bundle the emulator loads to start the kernel without iboot."""
     kernel = macho.MachO.parse(args.kernel.read_bytes())
     tree = devicetree.parse(args.devicetree.read_bytes())
+    logo = None
+    if args.logo is not None:
+        image = bootlogo.parse_ibootim(args.logo.read_bytes())
+        logo = bootlogo.render_framebuffer(image, kernelboot.PANEL_WIDTH, kernelboot.PANEL_HEIGHT)
     cfg = kernelboot.BootConfig(command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
-                                pointers_virtual=not args.physical_dt_pointer)
+                                wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo)
     bundle = kernelboot.build_bundle(kernel, tree, cfg)
     args.out.write_bytes(bundle.serialize())
     print(f"entry 0x{bundle.entry:08x} r0 0x{bundle.r0:08x}, {len(bundle.segments)} segments, wrote {args.out}")
@@ -249,6 +300,19 @@ def cmd_ps(args: argparse.Namespace) -> int:
         if args.pid is not None:
             procs = [p for p in procs if p.pid == args.pid]
         threads = {p.pid: kernelps.walk_threads(client.read_memory, p) for p in procs} if args.threads else {}
+        if args.tid is not None:
+            threads = {pid: [t for t in ts if t.tid == args.tid] for pid, ts in threads.items()}
+        user_states: dict[int, list[str]] = {}
+        if args.user:
+            # the page table walk needs the process's own table, so this only makes sense for a chosen process
+            if args.pid is None or len(procs) != 1:
+                print("error: --user needs --pid of an existing process", file=sys.stderr)
+                return 1
+            task = int.from_bytes(client.read_memory(procs[0].addr + kernelps.PROC_TASK, 4), "little")
+            ttb = userspace.task_ttb(client.read_memory, client.read_physical, task)
+            user_read = userspace.make_user_reader(client.read_physical, ttb)
+            user_states[procs[0].pid] = [kernelps.describe_user_state(client.read_memory, t.addr, user_read, deep=False)
+                                         for t in threads[procs[0].pid]]
     finally:
         client.detach()
     if not args.threads:
@@ -256,9 +320,41 @@ def cmd_ps(args: argparse.Namespace) -> int:
         return 0
     for p in procs:
         print(kernelps.format_procs([p]))
-        listing = kernelps.format_threads(threads[p.pid])
-        if listing:
-            print(listing)
+        for i, t in enumerate(threads[p.pid]):
+            print(kernelps.format_threads([t]))
+            if p.pid in user_states:
+                print(f"         user: {user_states[p.pid][i]}")
+    return 0
+
+
+def cmd_kstack(args: argparse.Namespace) -> int:
+    """prints kernel backtraces of the threads of one process that sleep inside the kernel."""
+    symbols = kernelstack.KernelSymbols(macho.MachO.parse(args.kernel.read_bytes()))
+    client = gdbtrace.RspClient.connect(args.port)
+    try:
+        procs = [p for p in kernelps.walk_procs(client.read_memory, args.kernproc) if p.pid == args.pid]
+        if not procs:
+            print(f"error: no process with pid {args.pid}", file=sys.stderr)
+            return 1
+        threads = kernelps.walk_threads(client.read_memory, procs[0])
+        if args.tid is not None:
+            threads = [t for t in threads if t.tid == args.tid]
+        else:
+            # a thread parked on a continuation has given its stack up, so only the others have one to show
+            threads = [t for t in threads if t.waiting and not t.continuation]
+        listings = []
+        for t in threads:
+            header = f"   tid 0x{t.tid:x}  wait event 0x{t.wait_event:x}"
+            try:
+                base, stack = kernelstack.read_stack(client.read_memory, client.read_memory(t.addr, kernelps.THREAD_SIZE))
+            except kernelstack.StackError as exc:
+                listings.append(f"{header}\n      ({exc})")
+                continue
+            frames = kernelstack.raw_returns(base, stack, symbols) if args.raw else kernelstack.frame_chain(base, stack, symbols)
+            listings.append(f"{header}\n{kernelstack.format_frames(frames, symbols)}")
+    finally:
+        client.detach()
+    print("\n".join(listings) if listings else "no matching threads")
     return 0
 
 
@@ -275,6 +371,18 @@ def cmd_exits(args: argparse.Namespace) -> int:
     with args.out.open("w") as out:
         hits = gdbtrace.trace(client, [args.exit1], out, max_hits=args.max_hits, annotate=annotate)
     print(f"logged {hits} exits to {args.out}")
+    return 0
+
+
+def cmd_kcalls(args: argparse.Namespace) -> int:
+    """counts iokit user client calls per process, class and selector for a fixed time."""
+    client = gdbtrace.RspClient.connect(args.port)
+    if args.out is not None:
+        with args.out.open("w") as out:
+            table = kcalls.run(client, args.kernproc, args.seconds, out, args.addr)
+    else:
+        table = kcalls.run(client, args.kernproc, args.seconds, None, args.addr)
+    print(table.format())
     return 0
 
 
@@ -329,6 +437,21 @@ def main(argv: list[str] | None = None) -> int:
                    help="debug: make /var/logs/keybagd.log a symlink to /dev/console")
     p.add_argument("--allow-autolock", action="store_true",
                    help="keep springboard's default autolock (the idle sleep that follows panics for now)")
+    p.add_argument("--springboard-env", action="append", default=[], metavar="NAME=VALUE",
+                   help="add an environment variable to the SpringBoard launchd job (repeatable)")
+    p.add_argument("--springboard-console", action="store_true",
+                   help="debug: send springboard's stdout and stderr to /dev/console")
+    p.add_argument("--springboard-root", action="store_true",
+                   help="debug: run the springboard job as root (needed to write /dev/console)")
+    p.add_argument("--disable-daemon", action="append", default=[], metavar="PLIST",
+                   help="debug: disable a launchd daemon job by its plist name without .plist, such as "
+                        "com.apple.mediaserverd (repeatable)")
+    p.add_argument("--configd-quiet-without-wifi", action="store_true",
+                   help="patch configd so it announces iokit quiet without a built in network interface, which "
+                        "otherwise blocks commcenter, lockdownd and datamigrator (needs the code signing boot-args)")
+    p.add_argument("--patch-file", action="append", default=[], metavar="/PATH:OFFSET:OLDHEX:NEWHEX",
+                   help="replace bytes of a root filesystem file at a hex file offset, old bytes must match "
+                        "(compressed files are recompressed in place, repeatable)")
     p.add_argument("--keystore-seed", type=int, default=None,
                    help="seed for the keybag and locker random material (default: os.urandom)")
     p.add_argument("--uid-selector", type=int, default=keybag.DEFAULT_UID_SELECTOR, choices=range(4),
@@ -360,8 +483,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bootargs", default=kernelboot.DEFAULT_COMMAND_LINE)
     p.add_argument("--ecid", type=lambda s: int(s, 0), default=kernelboot.BootConfig.ecid)
     p.add_argument("--serial", default=kernelboot.BootConfig.serial_number)
+    p.add_argument("--wifi-mac", type=_mac_address, default=kernelboot.DEFAULT_WIFI_MAC,
+                   help="wi-fi mac address as aa:bb:cc:dd:ee:ff (must match qemu's bcm4329-sdio.mac)")
     p.add_argument("--physical-dt-pointer", action="store_true",
                    help="store the device tree pointer in boot_args as a physical address")
+    p.add_argument("--logo", type=Path, default=None,
+                   help="decrypted ibootim image (the apple logo) drawn into the boot framebuffer")
+    p.add_argument("--no-video", action="store_true",
+                   help="leave the boot_args video block empty so the kernel console stays serial only")
     p.set_defaults(func=cmd_kernel_prep)
     p = sub.add_parser("kernel-patch", help="apply offset preserving static patches to a decompressed kernelcache")
     p.add_argument("--kernel", type=Path, required=True, help="decompressed kernelcache mach-o")
@@ -383,7 +512,18 @@ def main(argv: list[str] | None = None) -> int:
                    help="hex address of the kernproc pointer (default: 9b208 n90 kernelcache)")
     p.add_argument("--threads", action="store_true", help="also list the mach threads of each process with their wait state")
     p.add_argument("--pid", type=int, default=None, help="only this pid (a full thread dump of kernel_task is slow)")
+    p.add_argument("--tid", type=lambda v: int(v, 16), default=None, help="with --threads: only this thread (hex)")
+    p.add_argument("--user", action="store_true",
+                   help="with --threads and --pid: saved user registers, frame chain and stack strings of each thread")
     p.set_defaults(func=cmd_ps)
+    p = sub.add_parser("kstack", help="kernel backtraces of one process's threads that sleep inside the kernel (qemu -s)")
+    p.add_argument("--port", type=int, default=1234)
+    p.add_argument("--kernel", type=Path, required=True, help="decompressed kernelcache mach-o, the symbol source")
+    p.add_argument("--pid", type=int, required=True)
+    p.add_argument("--tid", type=lambda v: int(v, 16), default=None, help="hex tid, default: every thread without a continuation")
+    p.add_argument("--raw", action="store_true", help="list every stack word that looks like code, stale ones included")
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.set_defaults(func=cmd_kstack)
     p = sub.add_parser("exits", help="log process exits and their wait status (qemu -s, the guest keeps running)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--out", type=Path, required=True)
@@ -392,6 +532,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="hex address of the P_LEXIT store in exit1 (default: 9b208 n90 kernelcache)")
     p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
     p.set_defaults(func=cmd_exits)
+    p = sub.add_parser("kcalls", help="count iokit user client calls per process, class and selector (qemu -s)")
+    p.add_argument("--port", type=int, default=1234)
+    p.add_argument("--seconds", type=float, default=60.0)
+    p.add_argument("--out", type=Path, default=None, help="also log every call to this file")
+    p.add_argument("--addr", type=lambda v: int(v, 16), default=kcalls.EXTERNAL_METHOD_ADDR,
+                   help="hex address of IOUserClient::externalMethod (default: 9b208 n90 kernelcache)")
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.set_defaults(func=cmd_kcalls)
     p = sub.add_parser("watch", help="print process starts and exits seen through the gdb stub (-s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)
@@ -405,7 +553,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, zipfile.BadZipFile, img3.Img3Error, keys.KeyDatabaseError,
             usbip_client.UsbipError, gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
-            lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError) as exc:
+            lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
+            bootlogo.BootLogoError, kernelstack.StackError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

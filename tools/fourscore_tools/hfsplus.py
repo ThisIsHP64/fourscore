@@ -261,6 +261,14 @@ class Volume:
         size = struct.unpack_from(">I", rec, 12)[0]
         return rec[16:16 + size]
 
+    def decmpfs_kind(self, entry: Entry) -> int | None:
+        """returns the decmpfs compression type of a file, None for a plain file."""
+        attr = self._decmpfs_header(entry)
+        if attr is None or len(attr) < 16:
+            return None
+        magic, kind = struct.unpack_from("<II", attr, 0)
+        return int(kind) if magic == DECMPFS_MAGIC else None
+
     def attr_leaf(self, cnid: int, name: str) -> tuple[int, int, int] | None:
         """locates an attribute record: (node index, node size, record index inside the node)."""
         if self._attrs is None:

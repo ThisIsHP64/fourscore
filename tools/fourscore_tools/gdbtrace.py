@@ -86,6 +86,36 @@ class RspClient:
             return b""
         return bytes.fromhex(reply)
 
+    def read_physical(self, addr: int, size: int) -> bytes:
+        """returns bytes at a guest physical address through qemu's physical memory mode, empty when not backed."""
+        self.command("Qqemu.PhyMemMode:1")
+        try:
+            return self.read_memory(addr, size)
+        finally:
+            # a stub left in physical mode would break every later virtual read
+            self.command("Qqemu.PhyMemMode:0")
+
+    def set_timeout(self, seconds: float | None) -> None:
+        """bounds the next receive, None waits forever."""
+        self._sock.settimeout(seconds)
+
+    def stop_and_detach(self, *breakpoints: int) -> None:
+        """halts a running guest, removes the breakpoints and lets it run on.
+
+        a guest that is already stopped (a breakpoint was just reported) answers the interrupt byte
+        with nothing, so the reply is only awaited when the guest was running.
+        """
+        self._sock.settimeout(5.0)
+        self._sock.sendall(b"\x03")
+        try:
+            self.recv()
+        except (socket.timeout, RspError):
+            pass
+        self._sock.settimeout(None)
+        for addr in breakpoints:
+            self.clear_breakpoint(addr)
+        self.detach()
+
     def detach(self) -> None:
         """detaches from the stub, which lets the guest run on (qemu stops it when a client connects)."""
         self.command("D")
