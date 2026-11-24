@@ -906,3 +906,42 @@ right lpn).
   the data phase and one with it started after, and requires identical ciphertext (fails on the old code).
 - Next candidates: baseband on spi2 (IMEI for lockdownd/DataMigrator), BlueTool respawn (uart3 Bluetooth), then the
   display work once the user calls the boot done.
+
+## Session 28: first SpringBoard frame on the panel (software rendering, dart2) (2026-11-24)
+
+- New tools: `fourscore-tools ioreg` (walks the IORegistry over the gdb stub; slow, about 3 min) and
+  `fourscore-tools dyld --cache C [--rootfs R] sym|dis|slide|find` (dyld cache symbolization, disassembly with string
+  resolution, slide finding from a stub byte pattern). For a thread blocked in a mach trap use the `mach_msg_trap`
+  stub `1ec0e0e3800000ef` with `--pc-offset 4`.
+- Display pipe fifo: swap packets (header `0xa0` top byte, word count, token) carry pairs of `0x0001RRRR` and a
+  value; the model now stores them at commit and applies them at the next vertical blank. `clcd-handoff` (default on)
+  leaves the clcd scanning out as iBoot does; with it off AppleCLCD `start_hardware` hangs.
+- Why the swaps were empty: CoreAnimation's display bounds came from `IOMobileFramebufferGetDisplaySize`
+  (user client selector 8, AppleCLCD fb +0x64/+0x68), which was 0x0, so every update region was empty. AppleCLCD sets
+  the size only when it adopts a running display (kernel 0x808980a0): it needs fb+0x2ea and pipe register 0x1038
+  (layer enables: bit 8 window a at 0x4000, bit 9 window b at 0x5000), then reads that window's start (+0x50) and end
+  (+0x60) corners, 11 bit `x << 16 | y` fields, size = end - start. The handoff now puts the boot framebuffer in
+  window b with start 0 and end 640x960 and sets bit 9. Every later swap rewrites 0x1038 (0x100 or 0x300), so scanout
+  draws a window only while its layer bit is set.
+- With a real size CoreAnimation renders with OpenGL (`CA::WindowServer::EAGLServer`, always chosen by
+  `H3Display::new_server`) and the kernel panics `SGX Hang - Poll Failure` from SpringBoard's vsync callback.
+  `CA_NO_ACCEL` is not the switch (only `CA::CG::IOSurfaceQueue` reads it). The EAGLServer constructor reads
+  `CA_ENABLE_OGL`; with 0 `EAGLServer::renderer()` returns null and `render_update` falls back to the CPU renderer
+  (`Server::sw_renderer`). Image: `firmware/nand-z.img` = `nand-build --out ../firmware/nand-z.img --rootfs
+  ../firmware/rootfs/rootfs.hfs --keystore-seed 1 --keybagd-console --springboard-env CA_ENABLE_OGL=0`.
+- Swap addresses (triple buffers 0x1000, 0x25a000, 0x4b3000) are device addresses of dart2 stream 0
+  (`/arm-io/dart2/mapper-clcd`). New model `qemu/hw/arm/s5l8930/dart.c` for dart1 (0x88d00000) and dart2
+  (0x89d00000), from the driver's register writes (0x808ab000 region): +0x00 command (`dva[27:22] | sid << 8 | op`,
+  op 5 stores +0x08 as the first level entry of that 4 MB slot, op 2 flushes; the busy poll reads 0), +0x08 data
+  (second level table physical address | 1), +0x0c one enable byte per stream (bit 7; stream 0 stays in bypass while
+  iBoot's framebuffer scans out, then 0x80808080). A second level table is 1024 words in dram holding the physical page
+  (0 = unmapped). The boot framebuffer at 0x5f000000 is mapped at device address 0x0f000000. The display pipe has a
+  `dart` link and reads each row page by page through it.
+- Result: on nand-z the kernel Apple logo shows, then at about 88 s SpringBoard's Setup lock screen ("iPhone", slide to
+  "configurer", status bar "Searching..."). About 6 s later the layers are switched off (0x1038 = 0, fb+0x2fe = 0) and
+  the panel stays black. Watch it with `-display sdl` (this build has no gtk).
+- Tests: qtests `displaypipe/scanout` (start/end corners, layer enable), `displaypipe/fifo-applies-window`,
+  `displaypipe/fifo-bad-packets`, `dart/scanout-translates` (two pages mapped in reverse order, bypass first),
+  `dart/unmapped-is-black`; 76 pass. pytest for the ioreg and dyldcache decoders.
+- Next: why the display powers off about 6 s after the first frame (SpringBoard idle/backlight or the power state
+  AppleCLCD reports), then touch input, then the activation check now that Setup is visible.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -13,7 +14,7 @@ import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
-from . import (bootlogo, devicetree, devprefs, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, kernelboot, kcalls, kernelpatch,
+from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
                kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, usbip_client, userspace, vsvfl,
                yaftl)
 
@@ -386,6 +387,41 @@ def cmd_kcalls(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ioreg(args: argparse.Namespace) -> int:
+    """prints the guest's IORegistry, the guest is stopped while the walk runs."""
+    client = gdbtrace.RspClient.connect(args.port)
+    try:
+        read = ioreg.CachedReader(client.read_memory)
+        tree = ioreg.walk(read, ioreg.registry_root(read, args.root_ptr), args.plane, args.properties)
+    finally:
+        client.detach()
+    print(ioreg.format_tree(tree, args.match, args.properties))
+    return 0
+
+
+def cmd_dyld(args: argparse.Namespace) -> int:
+    """symbolizes, disassembles or finds the slide in the guest's armv7 dyld shared cache."""
+    try:
+        cache = dyldcache.DyldCache.load(args.cache, args.rootfs)
+        if args.dyld_cmd == "sym":
+            for addr in args.addr:
+                print(f"{addr:08x} {cache.symbolize(addr - args.slide)}")
+        elif args.dyld_cmd == "dis":
+            start = int(args.target, 16) - args.slide if re.fullmatch(r"(0x)?[0-9a-fA-F]+", args.target) \
+                else cache.symbol_address(args.target)
+            print("\n".join(cache.disassemble(start, args.bytes)))
+        elif args.dyld_cmd == "slide":
+            stub = bytes.fromhex(args.stub) if args.stub else dyldcache.PTHREAD_KILL_STUB
+            print(f"0x{cache.slide_from(args.pc, stub, args.pc_offset) & 0xffffffff:x}")
+        elif args.dyld_cmd == "find":
+            for name in args.names:
+                print(f"{cache.symbol_address(name) + args.slide:08x} {name}")
+    except (dyldcache.DyldCacheError, OSError) as exc:
+        print(f"dyld: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     """polls the process list and prints starts and exits, which shows crash looping jobs by name."""
     deadline = time.monotonic() + args.seconds
@@ -540,6 +576,34 @@ def main(argv: list[str] | None = None) -> int:
                    help="hex address of IOUserClient::externalMethod (default: 9b208 n90 kernelcache)")
     p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
     p.set_defaults(func=cmd_kcalls)
+    p = sub.add_parser("dyld", help="symbols, disassembly and slide of the guest armv7 dyld shared cache")
+    p.add_argument("--cache", type=Path, required=True, help="dyld_shared_cache_armv7 (extracted when missing)")
+    p.add_argument("--rootfs", type=Path, default=None, help="rootfs hfs image to extract the cache from")
+    hexarg = lambda v: int(v, 16)  # noqa: E731
+    dsub = p.add_subparsers(dest="dyld_cmd", required=True)
+    q = dsub.add_parser("sym", help="name slid user addresses")
+    q.add_argument("--slide", type=hexarg, default=0)
+    q.add_argument("addr", type=hexarg, nargs="+")
+    q = dsub.add_parser("dis", help="annotated thumb disassembly of a symbol or a slid address")
+    q.add_argument("--slide", type=hexarg, default=0)
+    q.add_argument("--bytes", type=lambda v: int(v, 0), default=0x200)
+    q.add_argument("target")
+    q = dsub.add_parser("slide", help="slide from a live pc inside a unique stub")
+    q.add_argument("--pc", type=hexarg, required=True)
+    q.add_argument("--stub", default=None, help="stub bytes in hex (default: __pthread_kill)")
+    q.add_argument("--pc-offset", type=lambda v: int(v, 0), default=8)
+    q = dsub.add_parser("find", help="slid addresses of symbols by exact name")
+    q.add_argument("--slide", type=hexarg, default=0)
+    q.add_argument("names", nargs="+")
+    p.set_defaults(func=cmd_dyld)
+    p = sub.add_parser("ioreg", help="print the guest IORegistry through the gdb stub (qemu -s)")
+    p.add_argument("--port", type=int, default=1234)
+    p.add_argument("--plane", default="IOService", help="registry plane (IOService, IODeviceTree, IOPower)")
+    p.add_argument("--match", default=None, help="only entries whose class or name contains this, with subtrees")
+    p.add_argument("-l", "--properties", action="store_true", help="also print properties")
+    p.add_argument("--root-ptr", type=lambda v: int(v, 16), default=ioreg.REGISTRY_ROOT_PTR,
+                   help="hex address of the gRegistryRoot pointer (default: 9b208 n90 kernelcache)")
+    p.set_defaults(func=cmd_ioreg)
     p = sub.add_parser("watch", help="print process starts and exits seen through the gdb stub (-s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)
