@@ -872,3 +872,37 @@ right lpn).
 - Tests: 7 qtests `/fourscore-n90/sdio/*` (reset and clock, cmd5 ocr, cis manufacturer tuple, backplane chip id by
   pio, the same by cdma channel 3, irq signal enable, a full firmware boot plus one BCDC ioctl round trip with the card
   interrupt), pytest `test_wifi_mac_must_be_six_bytes` and the device tree assertion.
+
+## Session 27: the intermittent SpringBoard abort was a CDMA AES bug, not a race (2026-11-24)
+
+- New tool: the QEMU plugin `tools/plugins/exitlog.c` logs every process exit from inside QEMU (a callback on the
+  instruction at `kernelps.EXIT1_ADDR`), with the same decoding as `fourscore-tools exits` (pid, name, wait status;
+  for a signal death the saved user registers, the r7 frame chain and the strings the stack points to, now including
+  heap CFStrings with inline characters). It never stops the VM, so boot timing stays close to an untraced boot. Build:
+  `gcc -O2 -Wall -Wextra -shared -fPIC $(pkg-config --cflags glib-2.0) -Iqemu/include/plugins tools/plugins/exitlog.c
+  -o libexitlog.so`; run: `-plugin ./libexitlog.so,out=exits.txt[,stack=2048]`. Times are host seconds since start.
+- Symbolizing with the dyld cache slide: the `__pthread_kill` stub (`mov r12, #0x148; svc 0x80`, bytes
+  `52cfa0e3800000ef`) is unique and the abort pc is the svc address plus 8, so slide = pc - (stub address + 8).
+- Findings across the 7 nand-y boots that ran past DataMigrator: every one had a sqlite abort about 1 to 7 s
+  before DataMigrator exits.
+  Either SpringBoard (`ABAddressBookCreate` -> `ABCDBContextCreateWithPathAndAddressBook` -> AppSupport
+  `_connectAndCheckVersion` -> `_checkResultWithStatement` -> `_runIntegrityCheckAndAbort` -> abort) or, when SpringBoard
+  survived, MobileMail (`-[MFMailMessageLibrary attachProtectedDatabase:]`, assertion
+  `error %d attaching protected index: %s`). `DMPerformMigration` in SpringBoard has no timeout (a
+  `CFRunLoopRunInMode(20 s)` loop until a done or error flag), and AppleKeyStore reported unlocked, so neither the
+  migration wait nor data protection explained it.
+- Root cause: `cdma_run_channel` encrypted a chunk (advancing the channel's CBC IV) before asking the peripheral
+  to take it. When the kernel starts an encrypting NAND write before the FMI data phase is open, `push` returns 0, the
+  ciphertext is dropped, and the retry encrypts the same plaintext from the advanced IV. With CBC only the first 16
+  bytes of the chunk come out wrong on read back, which is exactly a sqlite file header (`SQLite format 3\0`), hence
+  SQLITE_NOTADB / failed integrity checks. Whether the stall happens depends on timing, which is why the abort
+  came and went (and why the gdb tracers changed how often it happened). Fix: rewind the CBC state to the last block
+  the peripheral accepted (or to the IV before the chunk when it took nothing); a split inside a block is logged as a
+  guest error.
+- Result: 6 of 6 boots after the fix (3 with a gdb stub attached, 3 without, 200 s each) have no SpringBoard and no
+  MobileMail abort; DataMigrator exits 0 at about 100 s. Remaining signal deaths are only BlueTool (SIGKILL every
+  about 13 s, no Bluetooth chip).
+- Test: qtest `/fourscore-n90/fmi/encrypted-write-survives-stall` programs one page with the channel started before
+  the data phase and one with it started after, and requires identical ciphertext (fails on the old code).
+- Next candidates: baseband on spi2 (IMEI for lockdownd/DataMigrator), BlueTool respawn (uart3 Bluetooth), then the
+  display work once the user calls the boot done.
