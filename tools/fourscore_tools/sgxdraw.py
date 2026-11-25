@@ -346,7 +346,7 @@ def format_render_draws(rec: Record) -> str:
                 + (" ..." if len(idx) > 12 else "")
             lines.append(f"+{entry.offset:04x} draw {entry.primitive} x{entry.count} "
                          f"{entry.index_size * 8}-bit at {entry.index_addr:#010x}{shown}")
-            streams = " ".join(f"{a:#010x}/{(c & 0xFF) + 1}dw->pa{c >> 8 & 0x3FFF}" for a, c in entry.streams)
+            streams = " ".join(f"{a:#010x}/{(c & 0xFF) + 1}dw->pa{c >> 8 & 0x1FFF}" for a, c in entry.streams)
             lines.append(f"  vertex pds {entry.vertex_pds:#010x} x{entry.vertices_per_task} per task, "
                          f"{entry.output_dwords} output dwords, streams {streams}")
             for task in entry.vertex_tasks:
