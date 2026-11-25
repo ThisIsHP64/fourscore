@@ -89,3 +89,12 @@ def test_real_firmware_decrypts(real_firmware: tuple[Path, Path], tmp_path: Path
     assert "| 0xbf200000 | 0x40000 | /arm-io/vic | vic,pl192 |" in (tmp_path / "peripheral-map.md").read_text()
     assert "com.apple.IMGSGX535" in (tmp_path / "kexts.txt").read_text()
     assert len(json.loads((tmp_path / "gid_kbag_table.json").read_text())) == 17
+
+
+def test_parse_data_file() -> None:
+    from fourscore_tools.cli import parse_data_file
+    assert parse_data_file("a/b:/var/root/x:755") == (Path("a/b"), "/root/x", 0o755)
+    assert parse_data_file("b:/private/var/mobile/y") == (Path("b"), "/mobile/y", 0o644)
+    for bad in ("b", "b:/etc/x", ":/var/x", "b:/var/../etc/x", "b:/var/x:9", "b:/var/x:17777"):
+        with pytest.raises(ValueError):
+            parse_data_file(bad)

@@ -29,6 +29,12 @@ LC_SYMTAB = 2
 # a symbol is defined in a section (n_type & N_TYPE == N_SECT)
 N_TYPE_MASK = 0x0E
 N_SECT = 0x0E
+N_ABS = 0x02
+N_INDR = 0x0A
+N_EXT = 0x01
+N_PEXT = 0x10
+LC_ID_DYLIB = 0x0D
+LC_REEXPORT_DYLIB = 0x8000001F
 MAX_CSTRING = 300
 # the __pthread_kill stub (mov r12, #0x148; svc 0x80), unique in the cache; the abort pc is its svc + 8
 PTHREAD_KILL_STUB = bytes.fromhex("52cfa0e3800000ef")
@@ -129,6 +135,83 @@ class DyldCache:
                         out.append((value & ~1, name, image.short_name))
             pos += size
         return out
+
+    def _load_commands(self, image: Image) -> list[tuple[int, int]]:
+        """(cmd, file offset) of every load command of an image."""
+        header = self.offset_of(image.address)
+        if header is None:
+            raise DyldCacheError(f"image {image.path} is outside the cache mappings")
+        ncmds = struct.unpack_from("<I", self.blob, header + 16)[0]
+        pos = header + 28
+        out = []
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from("<II", self.blob, pos)
+            out.append((cmd, pos))
+            pos += size
+        return out
+
+    def _dylib_command(self, pos: int) -> tuple[str, int, int]:
+        name_off, _, current, compat = struct.unpack_from("<4I", self.blob, pos + 8)
+        end = self.blob.index(b"\0", pos + name_off)
+        return self.blob[pos + name_off:end].decode("utf-8", "replace"), current, compat
+
+    def dylib_id(self, image: Image) -> tuple[str, int, int]:
+        """install name, current and compatibility version from LC_ID_DYLIB (the path and 1.0.0 without one)."""
+        for cmd, pos in self._load_commands(image):
+            if cmd == LC_ID_DYLIB:
+                return self._dylib_command(pos)
+        return image.path, 0x10000, 0x10000
+
+    def reexports(self, image: Image) -> list[str]:
+        """install names of the libraries an umbrella such as libSystem re-exports."""
+        return [self._dylib_command(pos)[0] for cmd, pos in self._load_commands(image) if cmd == LC_REEXPORT_DYLIB]
+
+    def exports(self, image: Image) -> list[str]:
+        """sorted names of the image's external, non private symbols (what a client can bind to)."""
+        names: set[str] = set()
+        for cmd, pos in self._load_commands(image):
+            if cmd != LC_SYMTAB:
+                continue
+            symoff, nsyms, stroff, _ = struct.unpack_from("<4I", self.blob, pos + 8)
+            for j in range(nsyms):
+                strx, ntype = struct.unpack_from("<IB", self.blob, symoff + 12 * j)
+                if not ntype & N_EXT or ntype & N_PEXT or ntype & N_TYPE_MASK not in (N_SECT, N_ABS, N_INDR):
+                    continue
+                end = self.blob.index(b"\0", stroff + strx)
+                names.add(self.blob[stroff + strx:end].decode("utf-8", "replace"))
+        return sorted(names)
+
+    def tbd(self, name: str) -> str:
+        """a tapi v2 text stub for an image so a host linker can link against it.
+
+        re-exported libraries are folded into the stub's own export list: dyld follows the umbrella's
+        LC_REEXPORT_DYLIB at bind time, so the client only needs to know the umbrella has the name.
+        """
+        image = self.image_named(name)
+        install, current, compat = self.dylib_id(image)
+        symbols: set[str] = set()
+        seen: set[str] = set()
+        pending = [image.path]
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                part = self.image_named(path)
+            except DyldCacheError:
+                continue
+            symbols.update(self.exports(part))
+            pending.extend(self.reexports(part))
+        lines = ["--- !tapi-tbd-v2", "archs: [ armv7 ]", "platform: ios", f"install-name: '{install}'",
+                 f"current-version: {format_version(current)}",
+                 f"compatibility-version: {format_version(compat)}", "exports:", "  - archs: [ armv7 ]",
+                 "    symbols: ["]
+        lines += [f"      '{sym}'," for sym in sorted(symbols)]
+        if symbols:
+            lines[-1] = lines[-1].rstrip(",")
+        lines += ["    ]", "..."]
+        return "\n".join(lines) + "\n"
 
     def symbols(self) -> list[tuple[int, str, str]]:
         """every defined symbol as (address, name, image), sorted; built on first use (a few seconds)."""
@@ -239,6 +322,11 @@ class DyldCache:
             out = subprocess.run([OBJDUMP, "-d", "--triple=thumbv7-apple-ios", "--no-show-raw-insn", elf],
                                  check=True, capture_output=True, text=True).stdout
         return annotate(self, out, address & ~1)
+
+
+def format_version(packed: int) -> str:
+    """a mach-o xxxx.yy.zz packed dylib version as text."""
+    return f"{packed >> 16}.{packed >> 8 & 0xff}.{packed & 0xff}"
 
 
 def annotate(cache: DyldCache, objdump_text: str, start: int) -> list[str]:

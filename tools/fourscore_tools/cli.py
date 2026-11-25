@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -102,7 +103,8 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                          springboard_console: bool = False, springboard_root: bool = False,
                          disabled_daemons: list[str] | None = None,
                          file_patches: list[str] | None = None,
-                         configd_quiet: bool = False) -> lwvm.LwvmSource:
+                         configd_quiet: bool = False, data_files: list[str] | None = None,
+                         boot_job: list[str] | None = None) -> lwvm.LwvmSource:
     """patches a copy of the root filesystem and formats a data volume from its var template."""
     system = work / "system.hfs"
     shutil.copyfile(rootfs_path, system)
@@ -120,6 +122,8 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
         # springboard logs through NSLog to stderr, the uart console is the only log we can read
         hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH,
                                    {"StandardErrorPath": "/dev/console", "StandardOutPath": "/dev/console"})
+    if boot_job:
+        hfsplus_patch.set_boot_job(str(system), boot_job)
     if springboard_root:
         # the console device is not writable by mobile, so logging needs the job to run as root
         hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, {"UserName": "root"})
@@ -137,9 +141,32 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
         if disable_autolock:
             builder.add_file(devprefs.SPRINGBOARD_PREFS_PATH, devprefs.springboard_prefs(), 0o600,
                              devprefs.MOBILE_UID, devprefs.MOBILE_GID)
+        for spec in data_files or []:
+            host, guest, mode = parse_data_file(spec)
+            builder.add_file(guest, host.read_bytes(), mode, 0, 0)
         data_image = work / "data.hfs"
         builder.build().write(data_image)
     return lwvm.LwvmSource(system, data_image=data_image)
+
+
+def parse_data_file(spec: str) -> tuple[Path, str, int]:
+    """splits HOST:GUEST[:MODE] where GUEST is a path under /private/var and MODE is octal (default 644)."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        raise ValueError(f"expected HOST:GUEST[:MODE], got {spec!r}")
+    guest = parts[1]
+    for prefix in ("/private/var/", "/var/"):
+        if guest.startswith(prefix):
+            guest = "/" + guest[len(prefix):]
+            break
+    else:
+        raise ValueError(f"data volume files live under /var, got {parts[1]!r}")
+    if ".." in guest.split("/"):
+        raise ValueError(f"guest path must not climb out of /var: {parts[1]!r}")
+    mode = int(parts[2], 8) if len(parts) == 3 else 0o644
+    if not 0 <= mode <= 0o7777:
+        raise ValueError(f"bad file mode {parts[2]!r}")
+    return Path(parts[0]), guest, mode
 
 
 def _parse_env(items: list[str]) -> dict[str, str]:
@@ -169,7 +196,8 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
             source = _build_rootfs_source(args.rootfs, data_size, Path(tmp), store, args.keybagd_console,
                                           not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
                                           args.springboard_root, args.disable_daemon, args.patch_file,
-                                          args.configd_quiet_without_wifi)
+                                          args.configd_quiet_without_wifi, args.data_file,
+                                          shlex.split(args.boot_job) if args.boot_job else None)
         else:
             payload = args.payload.read_bytes() if args.payload else b""
             source = yaftl.BytesSource(payload or bytes(nandimg.PAGE_BYTES))
@@ -541,6 +569,13 @@ def cmd_dyld(args: argparse.Namespace) -> int:
         elif args.dyld_cmd == "find":
             for name in args.names:
                 print(f"{cache.symbol_address(name) + args.slide:08x} {name}")
+        elif args.dyld_cmd == "tbd":
+            args.out.mkdir(parents=True, exist_ok=True)
+            for name in args.images:
+                tbd_text = cache.tbd(name)
+                target = args.out / (cache.image_named(name).short_name + ".tbd")
+                target.write_text(tbd_text)
+                print(f"{target} {tbd_text.count(chr(10)) - 10} symbols")
     except (dyldcache.DyldCacheError, OSError) as exc:
         print(f"dyld: {exc}", file=sys.stderr)
         return 1
@@ -613,6 +648,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--patch-file", action="append", default=[], metavar="/PATH:OFFSET:OLDHEX:NEWHEX",
                    help="replace bytes of a root filesystem file at a hex file offset, old bytes must match "
                         "(compressed files are recompressed in place, repeatable)")
+    p.add_argument("--data-file", action="append", default=[], metavar="HOST:GUEST[:MODE]",
+                   help="add a host file to the data volume at a /var path, root owned, octal mode (repeatable)")
+    p.add_argument("--boot-job", default=None, metavar="ARGV",
+                   help="run this command line as root at boot, output on the uart console (reuses the unused "
+                        "sharktrace launchd job), such as '/var/root/glprobe --delay 200'")
     p.add_argument("--keystore-seed", type=int, default=None,
                    help="seed for the keybag and locker random material (default: os.urandom)")
     p.add_argument("--uid-selector", type=int, default=keybag.DEFAULT_UID_SELECTOR, choices=range(4),
@@ -720,6 +760,9 @@ def main(argv: list[str] | None = None) -> int:
     q = dsub.add_parser("find", help="slid addresses of symbols by exact name")
     q.add_argument("--slide", type=hexarg, default=0)
     q.add_argument("names", nargs="+")
+    q = dsub.add_parser("tbd", help="write tapi text stubs for images so a host ld64 can link guest programs")
+    q.add_argument("--out", type=Path, required=True, help="directory for the .tbd files")
+    q.add_argument("images", nargs="+", help="image short names or install paths, such as libSystem.B.dylib")
     p.set_defaults(func=cmd_dyld)
     p = sub.add_parser("ioreg", help="print the guest IORegistry through the gdb stub (qemu -s)")
     p.add_argument("--port", type=int, default=1234)

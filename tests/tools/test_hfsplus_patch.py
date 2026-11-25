@@ -207,3 +207,20 @@ def test_configd_quiet_patch_matches_the_shipped_binary(rootfs_copy: Path) -> No
     hp.patch_configd_quiet_without_wifi(str(copy))
     with hfsplus.Volume(str(copy)) as vol:
         assert vol.read_file(vol.resolve(path))[offset:offset + len(new)] == new
+
+
+def test_set_boot_job_replaces_the_sharktrace_job(rootfs_copy: Path) -> None:
+    import plistlib
+    copy = rootfs_copy
+    hp.set_boot_job(str(copy), ["/var/root/glprobe", "--delay", "120"])
+    with hfsplus.Volume(str(copy)) as vol:
+        job = plistlib.loads(vol.read_file(vol.resolve(hp.daemon_job_path(hp.BOOT_JOB_LABEL), True)))
+    assert job == {"Label": "com.apple.sharktrace", "ProgramArguments": ["/var/root/glprobe", "--delay", "120"],
+                   "RunAtLoad": True, "UserName": "root", "StandardOutPath": "/dev/console",
+                   "StandardErrorPath": "/dev/console"}
+
+
+def test_set_boot_job_needs_an_absolute_program() -> None:
+    for bad in ([], ["glprobe"]):
+        with pytest.raises(ValueError):
+            hp.set_boot_job("/nonexistent", bad)

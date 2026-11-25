@@ -9,6 +9,7 @@ firmware/
 
 # build outputs
 build/
+tools/guestprobe/glprobe
 __pycache__/
 *.egg-info/
 .pytest_cache/

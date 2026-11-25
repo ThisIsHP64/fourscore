@@ -233,6 +233,30 @@ def disable_daemon(image_path: str, label: str) -> None:
     set_job_keys(image_path, daemon_job_path(label), {"Disabled": True})
 
 
+# a profiling daemon whose program (/Developer/usr/bin/shark) is not on the retail rootfs, so the job is free to reuse
+BOOT_JOB_LABEL = "com.apple.sharktrace"
+
+
+def set_boot_job(image_path: str, argv: list[str]) -> dict[str, object]:
+    """turns the unused sharktrace launchd job into a one shot root job that runs argv at boot.
+
+    the rootfs is full, so a new plist cannot be added; this job's plist is replaced whole (its keepalive
+    path state and spawn type would otherwise linger). output goes to the uart console.
+    """
+    if not argv or not argv[0].startswith("/"):
+        raise ValueError(f"the boot job needs an absolute program path, got {argv!r}")
+    job: dict[str, object] = {
+        "Label": BOOT_JOB_LABEL,
+        "ProgramArguments": list(argv),
+        "RunAtLoad": True,
+        "UserName": "root",
+        "StandardOutPath": "/dev/console",
+        "StandardErrorPath": "/dev/console",
+    }
+    replace_inline_decmpfs(image_path, daemon_job_path(BOOT_JOB_LABEL), plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+    return job
+
+
 def set_job_environment(image_path: str, job_path: str, variables: dict[str, str]) -> dict[str, str]:
     """merges variables into the EnvironmentVariables of a launchd job plist, returns the resulting table."""
     if not variables:

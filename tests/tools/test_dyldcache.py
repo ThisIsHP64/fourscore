@@ -114,3 +114,60 @@ def test_import_stub_names_its_target() -> None:
     assert cache.stub_target(IMPORT_STUB) == FUNC + 0x40 | 1
     assert cache.name_call(IMPORT_STUB) == "stub -> Fake:_second+0x0"
     assert cache.stub_target(FUNC) is None
+
+
+def build_dylib_cache() -> bytes:
+    """two images: an umbrella with LC_ID_DYLIB and LC_REEXPORT_DYLIB, and the library it re-exports."""
+    blob = bytearray(0x3000)
+    blob[0:16] = b"dyld_v1   armv7\0"
+    map_off, img_off = 0x100, 0x140
+    struct.pack_into("<4I", blob, 0x10, map_off, 1, img_off, 2)
+    struct.pack_into("<QQQII", blob, map_off, BASE, len(blob), 0, 5, 5)
+    paths = {0x180: b"/usr/lib/libUmbrella.dylib\0", 0x1c0: b"/usr/lib/system/libpart.dylib\0"}
+    for off, path in paths.items():
+        blob[off:off + len(path)] = path
+    struct.pack_into("<QQQI", blob, img_off, BASE + 0x400, 0, 0, 0x180)
+    struct.pack_into("<QQQI", blob, img_off + 32, BASE + 0x800, 0, 0, 0x1c0)
+
+    def symtab(pos: int, symoff: int, stroff: int, syms: list[tuple[bytes, int]]) -> None:
+        struct.pack_into("<6I", blob, pos, dyldcache.LC_SYMTAB, 24, symoff, len(syms), stroff, 0x80)
+        cursor = 1
+        for j, (name, ntype) in enumerate(syms):
+            blob[stroff + cursor:stroff + cursor + len(name) + 1] = name + b"\0"
+            struct.pack_into("<IBBHI", blob, symoff + 12 * j, cursor, ntype, 1, 0, 0x100 + j)
+            cursor += len(name) + 1
+
+    # umbrella: id dylib (current 1.2.3, compat 1.0.0), re-export of libpart, one export and one local symbol
+    umbrella = 0x400
+    struct.pack_into("<I", blob, umbrella + 16, 3)
+    pos = umbrella + 28
+    struct.pack_into("<6I", blob, pos, dyldcache.LC_ID_DYLIB, 56, 24, 0, 0x10203, 0x10000)
+    blob[pos + 24:pos + 24 + 27] = paths[0x180]
+    pos += 56
+    struct.pack_into("<6I", blob, pos, dyldcache.LC_REEXPORT_DYLIB, 56, 24, 0, 0x10000, 0x10000)
+    blob[pos + 24:pos + 24 + 30] = paths[0x1c0]
+    pos += 56
+    symtab(pos, 0x1000, 0x1100, [(b"_umbrella_fn", 0x0F), (b"_local_fn", 0x0E)])
+    # part: one exported, one private extern
+    part = 0x800
+    struct.pack_into("<I", blob, part + 16, 1)
+    symtab(part + 28, 0x1200, 0x1300, [(b"_part_fn", 0x0F), (b"_hidden_fn", 0x1F)])
+    return bytes(blob)
+
+
+def test_exports_skip_local_and_private_symbols() -> None:
+    cache = dyldcache.DyldCache(build_dylib_cache())
+    assert cache.exports(cache.image_named("libUmbrella.dylib")) == ["_umbrella_fn"]
+    assert cache.exports(cache.image_named("libpart.dylib")) == ["_part_fn"]
+    assert cache.dylib_id(cache.image_named("libUmbrella.dylib")) == ("/usr/lib/libUmbrella.dylib", 0x10203, 0x10000)
+    assert cache.reexports(cache.image_named("libUmbrella.dylib")) == ["/usr/lib/system/libpart.dylib"]
+
+
+def test_tbd_folds_reexported_symbols() -> None:
+    text = dyldcache.DyldCache(build_dylib_cache()).tbd("libUmbrella.dylib")
+    assert text.startswith("--- !tapi-tbd-v2\n") and text.endswith("...\n")
+    assert "install-name: '/usr/lib/libUmbrella.dylib'" in text
+    assert "current-version: 1.2.3" in text and "compatibility-version: 1.0.0" in text
+    assert "'_part_fn',\n      '_umbrella_fn'\n    ]" in text
+    assert "_hidden_fn" not in text and "_local_fn" not in text
+    assert dyldcache.format_version(0x00A10203) == "161.2.3"
