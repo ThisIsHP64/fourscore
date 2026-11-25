@@ -443,6 +443,22 @@ def cmd_sgx_draws(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sgx_export(args: argparse.Namespace) -> int:
+    """writes one captured render as a job file for the C replay tool."""
+    records = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render" and r.index == args.index]
+    if not records:
+        print("error: no render packet with that number", file=sys.stderr)
+        return 1
+    try:
+        blob = sgxdraw.export_job(records[0])
+    except sgxdraw.JobError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    Path(args.output).write_bytes(blob)
+    print(f"wrote {len(blob)} bytes to {args.output}")
+    return 0
+
+
 def cmd_sgx_disasm(args: argparse.Namespace) -> int:
     """disassembles sgx535 programs: the microkernel from a kernelcache, or what a captured render runs."""
     if args.ukernel:
@@ -694,6 +710,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--surface", action="append", default=[], metavar="NAME=PA:SIZE", type=sgxdump.Surface.parse,
                    help="label pointers into this physical range (repeatable)")
     p.set_defaults(func=cmd_sgx_dump)
+    p = sub.add_parser("sgx-export", help="write one captured render as a job file for the C replay tool")
+    p.add_argument("file", help="an sgx-dump capture taken with dump-full")
+    p.add_argument("--index", type=int, required=True, help="render packet number")
+    p.add_argument("output", help="job file to write")
+    p.set_defaults(func=cmd_sgx_export)
+
     p = sub.add_parser("sgx-disasm", help="disassemble the pds / usse programs of a captured render, or the microkernel")
     p.add_argument("file", help="an sgx-dump capture, or with --ukernel a decrypted n90 9b208 kernelcache")
     p.add_argument("--index", type=int, action="append", help="render packet number (repeatable, default the last)")

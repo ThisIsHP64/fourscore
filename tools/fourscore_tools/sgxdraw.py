@@ -12,8 +12,9 @@ import struct
 from dataclasses import dataclass, field
 
 from . import pds
-from .sgxdump import Record
-from .sgxprog import DOUTU, VDM_DATA_WORDS, VDM_STREAM_WORD, Reader, UsseTask, doutu_tasks, read_pds
+from .sgxdump import PAGE, Record
+from .sgxprog import (DOUTU, VDM_DATA_WORDS, VDM_STREAM_WORD, Reader, UsseTask, doutu_tasks, read_pds,
+                      render_programs)
 
 # EUR_CR_PDS_EXEC_BASE as the gl driver's pixel programs need it; the hle never sees the register
 PIXEL_PDS_BASE = 0x8C000000
@@ -78,9 +79,11 @@ class TextureState:
     @property
     def pitch(self) -> int:
         """texels per row of a linear texture: t0 b0-7 and b17-20 hold pitch - 1 (sgx535, capture:
-        639, 191, 55 and 3 for 640, 192, 54 and 2 texel wide textures)."""
+        639, 191, 55 and 3 for 640, 192, 54 and 2 texel wide textures). bit 8 adds 256 (284 texels wide,
+        t0 83e0011f, pitch 288) and b17-20 add 256 each (520 wide, 83e4000f, pitch 528); a word with both
+        has not been seen."""
         t0 = self.words[0]
-        return ((t0 & 0xFF) | (t0 >> 17 & 0xF) << 8) + 1
+        return (t0 & 0xFF) + ((t0 >> 8 & 1) << 8) + ((t0 >> 17 & 0xF) << 8) + 1
 
     @property
     def min_linear(self) -> bool:
@@ -368,3 +371,39 @@ def _describe_pixel(pix: PixelProgram) -> list[str]:
         else:
             out += [f"  usse {task.addr:#010x}: " + "; ".join(i.text for i in task.code)]
     return out
+
+
+JOB_MAGIC = 0x4A584753  # "SGXJ"
+JOB_VERSION = 1
+
+
+class JobError(ValueError):
+    """raised when a render cannot be exported for the offline replay tool."""
+
+
+def export_job(rec: Record) -> bytes:
+    """a self contained render job for sgx-replay: the vdm stream address, the pixel event's end of tile
+    state, the usse code bases and every page the capture holds at this render. layout, little endian:
+    magic, version, vdm start, pbe word 0-3, 16 code bases (device addresses), page count, then per page
+    the device address and 4096 bytes."""
+    if not rec.full.pages:
+        raise JobError("the render has no full memory snapshot (capture with dump-full)")
+    progs = render_programs(rec)
+    start = rec.body.word(VDM_STREAM_WORD)
+    if progs is None or not start or len(progs.pbe) < 4 or any(w is None for w in progs.pbe[:4]):
+        raise JobError("the render's vdm stream or end of tile state cannot be found")
+    pages = {dva: bytearray(data) for dva, (_, data) in rec.full.pages.items()}
+    for block in rec.blocks:
+        for off in range(0, len(block.data)):
+            addr = block.dva + off
+            page = pages.get(addr & ~(PAGE - 1))
+            if page is not None:
+                page[addr & (PAGE - 1)] = block.data[off]
+    out = bytearray(struct.pack("<II", JOB_MAGIC, JOB_VERSION))
+    out += struct.pack("<I", start)
+    out += struct.pack("<4I", *[w or 0 for w in progs.pbe[:4]])
+    out += struct.pack("<16I", *[rec.code_base(i) for i in range(16)])
+    out += struct.pack("<I", len(pages))
+    for dva in sorted(pages):
+        out += struct.pack("<I", dva) + bytes(pages[dva])
+    return bytes(out)

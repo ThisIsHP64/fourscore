@@ -110,7 +110,8 @@ def test_pixel_program_texture_words() -> None:
     assert not tex.min_linear and not tex.mag_linear
 
 
-@pytest.mark.parametrize(("t0", "pitch"), [(0x83E000BF, 192), (0x83E01437, 56), (0x83E01403, 4), (0x83E4007F, 640)])
+@pytest.mark.parametrize(("t0", "pitch"), [(0x83E000BF, 192), (0x83E01437, 56), (0x83E01403, 4), (0x83E4007F, 640),
+                                         (0x83E0011F, 288), (0x83E4000F, 528)])
 def test_texture_pitch_field(t0: int, pitch: int) -> None:
     assert sgxdraw.TextureState((t0, 0x6C000000, 0, 0)).pitch == pitch
 
