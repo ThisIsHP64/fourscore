@@ -127,3 +127,9 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["sgx-draws", str(path), "--full"]) == 0
     out = capsys.readouterr().out
     assert "1 draws" in out and "640x960 bgra8888 linear pitch 640" in out and "indices 0 1 2 3 4 5" in out
+
+
+def test_twiddled_texture_size_is_log2() -> None:
+    tex = sgxdraw.TextureState((0x03FE1400, 0x0C0A0001, 0x980DE000, 0))
+    assert (tex.width, tex.height, tex.layout, tex.format) == (1024, 2, 0, 0x0C)
+    assert "bgra8888 twiddled" in tex.describe()

@@ -28,7 +28,9 @@ DEPTH_COMPARE = ("never", "less", "equal", "lequal", "greater", "notequal", "geq
 PASS_TYPES = {0: "opaque", 1: "translucent", 2: "translucent+discard", 3: "viewport",
               4: "punch-through", 5: "depth-only"}
 TEX_LAYOUTS = {0: "twiddled", 2: "cube", 3: "linear", 6: "strided"}
-TEX_FORMATS = {0x02: "argb4444", 0x04: "argb1555", 0x05: "rgb565", 0x0C: "bgra8888", 0x0D: "rgba8888",
+# 0x07 is not in the sgx545 notes: the home screen icon labels are a two channel texture (byte 0 luminance, byte 1
+# alpha, rows of 4 * pitch bytes) with that code
+TEX_FORMATS = {0x02: "argb4444", 0x04: "argb1555", 0x05: "rgb565", 0x07: "la88x", 0x0C: "bgra8888", 0x0D: "rgba8888",
                0x19: "a8", 0x1A: "l8", 0x1B: "la88"}
 # ta state block header bits in block order, with their word counts (STATE.md section 3)
 HEADER_GROUPS = (
@@ -58,10 +60,14 @@ class TextureState:
 
     @property
     def width(self) -> int:
+        if self.layout == 0:  # twiddled: log2 of the size, the settings pinstripe is T1 0c0a0001 (1024 x 2)
+            return 1 << (self.words[1] >> 16 & 0xF)
         return (self.words[1] >> 12 & 0xFFF) + 1
 
     @property
     def height(self) -> int:
+        if self.layout == 0:
+            return 1 << (self.words[1] & 0xF)
         return (self.words[1] & 0xFFF) + 1
 
     @property
