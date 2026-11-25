@@ -15,7 +15,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, usbip_client, userspace, vsvfl,
+               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, sgxdump, usbip_client, userspace, vsvfl,
                yaftl)
 
 
@@ -399,6 +399,33 @@ def cmd_ioreg(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sgx_dump(args: argparse.Namespace) -> int:
+    """prints packets from an sgx535 capture, one by one or as a per word summary."""
+    records = sgxdump.parse(Path(args.file).read_bytes())
+    if args.kind:
+        records = [r for r in records if r.kind_name == args.kind]
+    if args.index is not None:
+        records = [r for r in records if r.index in args.index]
+    surfaces: list[sgxdump.Surface] = args.surface
+    if args.search:
+        if not surfaces:
+            print("error: --search needs at least one --surface", file=sys.stderr)
+            return 1
+        print(sgxdump.format_hits(sgxdump.search(records, surfaces)))
+        return 0
+    if args.diff:
+        for kind in sorted({r.kind for r in records}):
+            print(sgxdump.format_diff([r for r in records if r.kind == kind], limit=args.limit))
+        return 0
+    for rec in records:
+        print(sgxdump.format_record(rec, surfaces, zeros=args.zeros))
+        if args.blocks:
+            for block in rec.blocks[1:]:
+                if block.depth <= args.blocks:
+                    print(sgxdump.format_block(block))
+    return 0
+
+
 def cmd_dyld(args: argparse.Namespace) -> int:
     """symbolizes, disassembles or finds the slide in the guest's armv7 dyld shared cache."""
     try:
@@ -604,6 +631,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--root-ptr", type=lambda v: int(v, 16), default=ioreg.REGISTRY_ROOT_PTR,
                    help="hex address of the gRegistryRoot pointer (default: 9b208 n90 kernelcache)")
     p.set_defaults(func=cmd_ioreg)
+    p = sub.add_parser("sgx-dump", help="decode an sgx535 packet capture (-global s5l8930-sgx535.dump=FILE)")
+    p.add_argument("file")
+    p.add_argument("--kind", choices=sorted(sgxdump.KIND_NAMES.values()))
+    p.add_argument("--index", type=int, action="append", help="only this packet number (repeatable)")
+    p.add_argument("--diff", action="store_true", help="per word summary of values across packets")
+    p.add_argument("--limit", type=int, default=6, help="values shown per word in --diff")
+    p.add_argument("--blocks", type=int, default=0, metavar="DEPTH", help="also dump pointed-at blocks to this depth")
+    p.add_argument("--zeros", action="store_true", help="also print zero words")
+    p.add_argument("--search", action="store_true",
+                   help="list every captured word that maps into a --surface (through the captured mmu)")
+    p.add_argument("--surface", action="append", default=[], metavar="NAME=PA:SIZE", type=sgxdump.Surface.parse,
+                   help="label pointers into this physical range (repeatable)")
+    p.set_defaults(func=cmd_sgx_dump)
     p = sub.add_parser("watch", help="print process starts and exits seen through the gdb stub (-s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)
@@ -618,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
             usbip_client.UsbipError, gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
-            bootlogo.BootLogoError, kernelstack.StackError) as exc:
+            bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
