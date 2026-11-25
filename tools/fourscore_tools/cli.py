@@ -15,8 +15,8 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, rootfs, sgxdump, usbip_client, userspace, vsvfl,
-               yaftl)
+               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdump, sgxprog, usbip_client, userspace,
+               usse, vsvfl, yaftl)
 
 
 def _ipsw_members(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -426,6 +426,39 @@ def cmd_sgx_dump(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sgx_disasm(args: argparse.Namespace) -> int:
+    """disassembles sgx535 programs: the microkernel from a kernelcache, or what a captured render runs."""
+    if args.ukernel:
+        programs = sgxprog.kext_programs(Path(args.file).read_bytes())
+        if args.program:
+            programs = [p for p in programs if p[0] == args.program]
+            if not programs:
+                print(f"error: no microkernel program named {args.program}", file=sys.stderr)
+                return 1
+        for name, va, code in programs:
+            insns = usse.decode_program(code)
+            if args.stats:
+                print(f"{name} {va:#010x}: " + usse.Stats.collect(insns).format())
+            else:
+                print(f"{name} {va:#010x}:")
+                print(usse.disassemble(code))
+        return 0
+    records = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render"]
+    if not records:
+        print("error: the capture holds no render packets", file=sys.stderr)
+        return 1
+    if args.targets:
+        print(sgxprog.format_targets(records))
+        return 0
+    chosen = [r for r in records if r.index in args.index] if args.index else records[-1:]
+    if not chosen:
+        print("error: no render packet with that number", file=sys.stderr)
+        return 1
+    for rec in chosen:
+        print(sgxprog.format_render(rec))
+    return 0
+
+
 def cmd_dyld(args: argparse.Namespace) -> int:
     """symbolizes, disassembles or finds the slide in the guest's armv7 dyld shared cache."""
     try:
@@ -644,6 +677,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--surface", action="append", default=[], metavar="NAME=PA:SIZE", type=sgxdump.Surface.parse,
                    help="label pointers into this physical range (repeatable)")
     p.set_defaults(func=cmd_sgx_dump)
+    p = sub.add_parser("sgx-disasm", help="disassemble the pds / usse programs of a captured render, or the microkernel")
+    p.add_argument("file", help="an sgx-dump capture, or with --ukernel a decrypted n90 9b208 kernelcache")
+    p.add_argument("--index", type=int, action="append", help="render packet number (repeatable, default the last)")
+    p.add_argument("--targets", action="store_true", help="one line per render: the surface its end of tile program writes")
+    p.add_argument("--ukernel", action="store_true", help="file is a kernelcache; list the microkernel programs")
+    p.add_argument("--program", help="with --ukernel, only this program (ukernel0 to ukernel4)")
+    p.add_argument("--stats", action="store_true", help="with --ukernel, decoder coverage instead of listings")
+    p.set_defaults(func=cmd_sgx_disasm)
     p = sub.add_parser("watch", help="print process starts and exits seen through the gdb stub (-s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)
@@ -658,7 +699,8 @@ def main(argv: list[str] | None = None) -> int:
             usbip_client.UsbipError, gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
-            bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError) as exc:
+            bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError, sgxprog.ProgError,
+            pds.PdsError, usse.UsseError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

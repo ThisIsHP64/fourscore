@@ -2,7 +2,9 @@
 
 the layout is documented in qemu/hw/arm/s5l8930/sgx535-dump.c. a record is one job packet the hle
 microkernel drained plus the memory its words point at (blocks), followed through the sgx mmu to a
-fixed depth, so device addresses inside a packet can be resolved offline.
+fixed depth, so device addresses inside a packet can be resolved offline. page records carry the usse
+code pages behind the code base registers, written once and again only when they change, so each
+record sees the code as it was when its packet ran.
 """
 
 from __future__ import annotations
@@ -14,6 +16,9 @@ from dataclasses import dataclass, field
 FILE_MAGIC = b"SGXDUMP1"
 RECORD_MAGIC = 0x50584753
 MAP_MAGIC = 0x4D584753
+PAGE_MAGIC = 0x47584753
+BASE_MAGIC = 0x42584753
+USE_CODE_BASES = 16
 PAGE = 0x1000
 KIND_RENDER = 1
 KIND_TRANSFER = 2
@@ -81,6 +86,25 @@ EMPTY_MAPPING = Mapping(0, {})
 
 
 @dataclass(frozen=True)
+class CodePages:
+    """usse code pages as of one record: device page -> (physical page, 4 kb of content)."""
+    pages: dict[int, tuple[int, bytes]]
+
+    def read(self, dva: int, n: int) -> bytes | None:
+        out = bytearray()
+        while len(out) < n:
+            page = self.pages.get((dva + len(out)) & ~(PAGE - 1))
+            if page is None:
+                return None
+            start = (dva + len(out)) & (PAGE - 1)
+            out += page[1][start:start + n - len(out)]
+        return bytes(out)
+
+
+EMPTY_CODE = CodePages({})
+
+
+@dataclass(frozen=True)
 class Record:
     kind: int
     kick: int
@@ -88,6 +112,8 @@ class Record:
     blocks: tuple[Block, ...]
     index: int = 0
     mapping: Mapping = EMPTY_MAPPING
+    code: CodePages = EMPTY_CODE
+    code_bases: tuple[int, ...] = (0,) * USE_CODE_BASES
 
     @property
     def kind_name(self) -> str:
@@ -109,6 +135,17 @@ class Record:
             if b.dva <= dva < b.dva + len(b.data):
                 return b.pa + dva - b.dva
         return self.mapping.translate(dva)
+
+    def code_base(self, index: int) -> int:
+        """device address of USE_CODE_BASE[index]: bits 0-24 in 128 byte units."""
+        return (self.code_bases[index] & 0x01FFFFFF) << 7
+
+    def read(self, dva: int, n: int) -> bytes | None:
+        """n bytes at a device address, from one captured block or else the code pages."""
+        for b in self.blocks:
+            if b.dva <= dva and dva + n <= b.dva + len(b.data):
+                return b.data[dva - b.dva:dva - b.dva + n]
+        return self.code.read(dva, n)
 
     def words(self) -> list[int]:
         data = self.body.data
@@ -141,8 +178,24 @@ def parse(blob: bytes) -> list[Record]:
         raise DumpError("not an sgx dump (bad file magic)")
     records: list[Record] = []
     mapping = EMPTY_MAPPING
+    code = EMPTY_CODE
+    bases: tuple[int, ...] = (0,) * USE_CODE_BASES
     off = len(FILE_MAGIC)
     while off + 12 <= len(blob):
+        if struct.unpack_from("<I", blob, off)[0] == BASE_MAGIC:
+            if off + 8 + USE_CODE_BASES * 4 > len(blob):
+                return records
+            bases = struct.unpack_from(f"<{USE_CODE_BASES}I", blob, off + 8)
+            off += 8 + USE_CODE_BASES * 4
+            continue
+        if struct.unpack_from("<I", blob, off)[0] == PAGE_MAGIC:
+            if off + 20 + PAGE > len(blob):
+                return records
+            _, _, dva, pa_lo, pa_hi = struct.unpack_from("<5I", blob, off)
+            # a new snapshot per change keeps earlier records' view of the code intact
+            code = CodePages({**code.pages, dva: (pa_lo | pa_hi << 32, blob[off + 20:off + 20 + PAGE])})
+            off += 20 + PAGE
+            continue
         if struct.unpack_from("<I", blob, off)[0] == MAP_MAGIC:
             _, kick, count = struct.unpack_from("<3I", blob, off)
             if off + 12 + count * 8 > len(blob):
@@ -169,7 +222,7 @@ def parse(blob: bytes) -> list[Record]:
             pos += length
         if not blocks or blocks[0].dva != packet:
             raise DumpError(f"record at file offset 0x{off:x} does not start with its packet")
-        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping))
+        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping, code, bases))
         off = pos
     return records
 
