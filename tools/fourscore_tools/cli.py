@@ -15,7 +15,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, usbip_client, userspace,
+               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -444,8 +444,29 @@ def cmd_sgx_draws(args: argparse.Namespace) -> int:
 
 
 def cmd_sgx_export(args: argparse.Namespace) -> int:
-    """writes one captured render as a job file for the C replay tool."""
-    records = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render" and r.index == args.index]
+    """writes captured renders as job files for the C replay tool: one by --index, or every render with a
+    full memory snapshot into the output directory with --all."""
+    renders = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render"]
+    if args.all:
+        out_dir = Path(args.output)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written = 0
+        for rec in renders:
+            if not rec.full.pages:
+                continue
+            try:
+                blob = sgxdraw.export_job(rec)
+            except sgxdraw.JobError as exc:
+                print(f"render {rec.index}: skipped, {exc}", file=sys.stderr)
+                continue
+            (out_dir / f"{rec.index:05d}.job").write_bytes(blob)
+            written += 1
+        print(f"wrote {written} jobs to {out_dir}")
+        return 0 if written else 1
+    if args.index is None:
+        print("error: give --index N or --all", file=sys.stderr)
+        return 1
+    records = [r for r in renders if r.index == args.index]
     if not records:
         print("error: no render packet with that number", file=sys.stderr)
         return 1
@@ -457,6 +478,17 @@ def cmd_sgx_export(args: argparse.Namespace) -> int:
     Path(args.output).write_bytes(blob)
     print(f"wrote {len(blob)} bytes to {args.output}")
     return 0
+
+
+def cmd_sgx_regress(args: argparse.Namespace) -> int:
+    """replays every job in a directory and compares each frame with the golden hashes kept beside them."""
+    try:
+        report = sgxregress.run(Path(args.jobs), Path(args.replay), update=args.update, workers=args.workers)
+    except sgxregress.RegressError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(report.format())
+    return 0 if report.ok else 1
 
 
 def cmd_sgx_disasm(args: argparse.Namespace) -> int:
@@ -710,11 +742,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--surface", action="append", default=[], metavar="NAME=PA:SIZE", type=sgxdump.Surface.parse,
                    help="label pointers into this physical range (repeatable)")
     p.set_defaults(func=cmd_sgx_dump)
-    p = sub.add_parser("sgx-export", help="write one captured render as a job file for the C replay tool")
+    p = sub.add_parser("sgx-export", help="write captured renders as job files for the C replay tool")
     p.add_argument("file", help="an sgx-dump capture taken with dump-full")
-    p.add_argument("--index", type=int, required=True, help="render packet number")
-    p.add_argument("output", help="job file to write")
+    p.add_argument("--index", type=int, help="render packet number")
+    p.add_argument("--all", action="store_true", help="every full render, output is a directory")
+    p.add_argument("output", help="job file to write (a directory with --all)")
     p.set_defaults(func=cmd_sgx_export)
+    p = sub.add_parser("sgx-regress", help="replay every job in a directory and compare frames with golden.json")
+    p.add_argument("jobs", help="directory of .job files from sgx-export --all (searched recursively)")
+    p.add_argument("--replay", default=str(sgxregress.DEFAULT_REPLAY), help="the sgx-replay binary")
+    p.add_argument("--update", action="store_true", help="write the current frames as the golden hashes")
+    p.add_argument("--workers", type=int, default=0, help="parallel replays, 0 = cpu count")
+    p.set_defaults(func=cmd_sgx_regress)
 
     p = sub.add_parser("sgx-disasm", help="disassemble the pds / usse programs of a captured render, or the microkernel")
     p.add_argument("file", help="an sgx-dump capture, or with --ukernel a decrypted n90 9b208 kernelcache")
