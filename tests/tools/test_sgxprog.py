@@ -82,6 +82,9 @@ def test_usse_address() -> None:
     bases = {2: CODE_BASE, 3: 0x84000000}
     assert sgxprog.usse_address(bases.__getitem__, 0x5602) == CODE_BASE + 0x560
     assert sgxprog.usse_address(bases.__getitem__, 0x00206003) == 0x84000600
+    # bit 16 is the top offset bit, bit 17 a flag (vertex programs past 4 KB of the window)
+    assert sgxprog.usse_address(bases.__getitem__, 0x00010D02) == CODE_BASE + 0x10D0
+    assert sgxprog.usse_address(bases.__getitem__, 0x00022102) == CODE_BASE + 0x210
 
 
 def test_render_programs_find_the_target() -> None:
