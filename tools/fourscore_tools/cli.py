@@ -15,7 +15,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdump, sgxprog, usbip_client, userspace,
+               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, usbip_client, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -426,6 +426,23 @@ def cmd_sgx_dump(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sgx_draws(args: argparse.Namespace) -> int:
+    """decodes the draws of captured renders: vdm stream, ta state blocks, pixel programs, textures."""
+    records = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render"]
+    if args.full:
+        records = [r for r in records if r.full.pages]
+    if not records:
+        print("error: the capture holds no matching render packets", file=sys.stderr)
+        return 1
+    chosen = [r for r in records if r.index in args.index] if args.index else records[-1:]
+    if not chosen:
+        print("error: no render packet with that number", file=sys.stderr)
+        return 1
+    for rec in chosen:
+        print(sgxdraw.format_render_draws(rec))
+    return 0
+
+
 def cmd_sgx_disasm(args: argparse.Namespace) -> int:
     """disassembles sgx535 programs: the microkernel from a kernelcache, or what a captured render runs."""
     if args.ukernel:
@@ -685,6 +702,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--program", help="with --ukernel, only this program (ukernel0 to ukernel4)")
     p.add_argument("--stats", action="store_true", help="with --ukernel, decoder coverage instead of listings")
     p.set_defaults(func=cmd_sgx_disasm)
+    p = sub.add_parser("sgx-draws", help="decode the draws, ta state and textures of a captured render")
+    p.add_argument("file", help="an sgx-dump capture (best taken with dump-full)")
+    p.add_argument("--index", type=int, action="append", help="render packet number (repeatable, default the last)")
+    p.add_argument("--full", action="store_true", help="only renders with a full memory snapshot")
+    p.set_defaults(func=cmd_sgx_draws)
     p = sub.add_parser("watch", help="print process starts and exits seen through the gdb stub (-s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)

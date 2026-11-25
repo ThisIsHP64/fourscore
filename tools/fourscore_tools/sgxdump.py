@@ -4,7 +4,8 @@ the layout is documented in qemu/hw/arm/s5l8930/sgx535-dump.c. a record is one j
 microkernel drained plus the memory its words point at (blocks), followed through the sgx mmu to a
 fixed depth, so device addresses inside a packet can be resolved offline. page records carry the usse
 code pages behind the code base registers, written once and again only when they change, so each
-record sees the code as it was when its packet ran.
+record sees the code as it was when its packet ran. a full record (dump-full) snapshots every mapped
+page right before one render packet, and belongs to that record only.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ RECORD_MAGIC = 0x50584753
 MAP_MAGIC = 0x4D584753
 PAGE_MAGIC = 0x47584753
 BASE_MAGIC = 0x42584753
+FULL_MAGIC = 0x46584753
 USE_CODE_BASES = 16
 PAGE = 0x1000
 KIND_RENDER = 1
@@ -102,6 +104,7 @@ class CodePages:
 
 
 EMPTY_CODE = CodePages({})
+EMPTY_FULL = CodePages({})
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,8 @@ class Record:
     mapping: Mapping = EMPTY_MAPPING
     code: CodePages = EMPTY_CODE
     code_bases: tuple[int, ...] = (0,) * USE_CODE_BASES
+    # every mapped page as of this packet, when the capture took a full snapshot here
+    full: CodePages = EMPTY_FULL
 
     @property
     def kind_name(self) -> str:
@@ -141,10 +146,14 @@ class Record:
         return (self.code_bases[index] & 0x01FFFFFF) << 7
 
     def read(self, dva: int, n: int) -> bytes | None:
-        """n bytes at a device address, from one captured block or else the code pages."""
+        """n bytes at a device address, from one captured block, the full snapshot or the code pages."""
         for b in self.blocks:
             if b.dva <= dva and dva + n <= b.dva + len(b.data):
                 return b.data[dva - b.dva:dva - b.dva + n]
+        if self.full.pages:
+            data = self.full.read(dva, n)
+            if data is not None:
+                return data
         return self.code.read(dva, n)
 
     def words(self) -> list[int]:
@@ -180,6 +189,7 @@ def parse(blob: bytes) -> list[Record]:
     mapping = EMPTY_MAPPING
     code = EMPTY_CODE
     bases: tuple[int, ...] = (0,) * USE_CODE_BASES
+    full = EMPTY_FULL
     off = len(FILE_MAGIC)
     while off + 12 <= len(blob):
         if struct.unpack_from("<I", blob, off)[0] == BASE_MAGIC:
@@ -195,6 +205,19 @@ def parse(blob: bytes) -> list[Record]:
             # a new snapshot per change keeps earlier records' view of the code intact
             code = CodePages({**code.pages, dva: (pa_lo | pa_hi << 32, blob[off + 20:off + 20 + PAGE])})
             off += 20 + PAGE
+            continue
+        if struct.unpack_from("<I", blob, off)[0] == FULL_MAGIC:
+            _, _, count = struct.unpack_from("<3I", blob, off)
+            if off + 12 + count * (12 + PAGE) > len(blob):
+                return records
+            pages: dict[int, tuple[int, bytes]] = {}
+            pos = off + 12
+            for _ in range(count):
+                dva, pa_lo, pa_hi = struct.unpack_from("<3I", blob, pos)
+                pages[dva] = (pa_lo | pa_hi << 32, blob[pos + 12:pos + 12 + PAGE])
+                pos += 12 + PAGE
+            full = CodePages(pages)
+            off = pos
             continue
         if struct.unpack_from("<I", blob, off)[0] == MAP_MAGIC:
             _, kick, count = struct.unpack_from("<3I", blob, off)
@@ -222,7 +245,8 @@ def parse(blob: bytes) -> list[Record]:
             pos += length
         if not blocks or blocks[0].dva != packet:
             raise DumpError(f"record at file offset 0x{off:x} does not start with its packet")
-        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping, code, bases))
+        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping, code, bases, full))
+        full = EMPTY_FULL
         off = pos
     return records
 

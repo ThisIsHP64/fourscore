@@ -142,3 +142,30 @@ def test_search_finds_words_into_a_surface(tmp_path: Path, capsys: pytest.Captur
     assert cli.main(["sgx-dump", str(path), "--search"]) == 1
     assert cli.main(["sgx-dump", str(path), "--search", "--surface", f"fb=0x{SURFACE_PA:x}:0x1000"]) == 0
     assert "[fb]" in capsys.readouterr().out
+
+
+def full(pages: list[tuple[int, int, bytes]]) -> bytes:
+    out = struct.pack("<3I", sgxdump.FULL_MAGIC, 9, len(pages))
+    for dva, pa, data in pages:
+        out += struct.pack("<3I", dva, pa & 0xFFFFFFFF, pa >> 32) + data.ljust(sgxdump.PAGE, b"\0")
+    return out
+
+
+def test_full_snapshot_belongs_to_the_next_record_only() -> None:
+    texture = 0x9D000000
+    blob = (sgxdump.FILE_MAGIC
+            + full([(texture, 0x4C000000, words(4, o8=0x11223344)), (texture + 0x1000, 0x4C001000, words(1, o0=7))])
+            + record(1, 9, PACKET, [block(PACKET, 0, 0x48010000, words(0x10, o0=0x40))])
+            + record(1, 10, PACKET + 0x40, [block(PACKET + 0x40, 0, 0x48010040, words(0x10, o0=0x40))]))
+    first, second = sgxdump.parse(blob)
+    assert first.read(texture + 8, 4) == struct.pack("<I", 0x11223344)
+    # a read across the page boundary joins the two snapshot pages
+    assert first.read(texture + 0xFFC, 8) == bytes(4) + struct.pack("<I", 7)
+    # captured blocks still win over the snapshot
+    assert first.read(PACKET, 4) == struct.pack("<I", 0x40)
+    assert second.read(texture + 8, 4) is None
+
+
+def test_truncated_full_snapshot_ends_the_list() -> None:
+    blob = sgxdump.FILE_MAGIC + full([(0x9D000000, 0x4C000000, b"")])[:-16]
+    assert sgxdump.parse(blob) == []

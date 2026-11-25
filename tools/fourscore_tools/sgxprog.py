@@ -101,8 +101,10 @@ _EMIT_T0 = re.compile(r"emit\.t0 (\S+), (\S+),")
 
 def usse_address(code_base: Callable[[int], int], w0: int) -> int:
     """device address of the usse code a doutu starts: the low nibble picks a USE_CODE_BASE register
-    and bits 4-19 are a byte offset from it (every captured offset is a multiple of 16)."""
-    return code_base(w0 & 0xF) + (w0 >> 4 & 0xFFFF)
+    and bits 4-15 are a byte offset from it (every captured offset is a multiple of 16). bits 16 and up
+    are something else: pixel programs set 0x0010xxxx or 0x0018xxxx (0x00186b02 names 0x940006b0, a
+    valid program, while 0x940086b0 is unmapped), state programs 0x0020xxxx."""
+    return code_base(w0 & 0xF) + (w0 >> 4 & 0xFFF)
 
 
 def read_pds(read: Reader, addr: int, data_words: int) -> pds.PdsProgram | None:
