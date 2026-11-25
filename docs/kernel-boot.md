@@ -974,3 +974,52 @@ right lpn).
   `Could not detect HBPP. Response: 0xFF x16` because spi1 has no slave. Needs a new SSI slave that answers the HBPP
   handshake as "already bootloaded", then N1 finger frames (layout not in any reference; needs kernelcache
   disassembly), plus an absolute pointer input handler. Then the activation check.
+
+## Session 30: touch input from the host mouse (2026-11-24)
+
+- Result on nand-z: the multitouch driver starts, downloads firmware, and finger frames reach MultitouchSupport. A
+  mouse drag across the Setup lock screen slider moves the knob and unlocks to the language list. Drive it headless
+  with QMP `input-send-event` (absolute `x` and `y` over 0..32767 plus a `btn` left event); `-display sdl` works with
+  the real mouse because the touch handler asks for absolute pointer events.
+- `/arm-io/spi1/multi-touch` (`AppleMultitouchN1SPI`, class derived from the Z2 driver) needs a chip on spi1. New
+  `qemu/hw/arm/s5l8930/multitouch-n1.c` is an SSI peripheral. The chip answers command N during transfer N+1 from a
+  one slot latch, and a transfer is framed by chip select gpio 49 (the controller's own pin register stays low, so it
+  is ignored). Reset is gpio 20: the driver pulls it low and releases it by making the pin a high z input, which the
+  gpio block does not report as a level, so every low drive resets the chip to rom mode. Interrupt is gpio 21, an edge
+  pin (config 0x20a); the model pulses it for every queued frame.
+- Rom (HBPP) mode: probe `1a a1` plus `18 e1` fill reads back as the fill, data packets (`18 e1 30 01 ...`) and the
+  attention ack `1a a1` give 0x4bc1, register writes `1e 33` give 0x4ad1, register reads `1c 73` give zero,
+  `1d 53` (execute) switches to firmware mode. The firmware blob (53196 bytes) and a 272 byte calibration packet are
+  accepted and dropped. `mtmergeprops` supplies the firmware ("Constructed Firmware Version" 0x0079.bin) and the driver
+  re-bootloads after every lock/unlock (`ResetWhenExitingUILock`), so the chip must come back from reset in rom mode.
+- Firmware mode (16 byte E packets with a byte sum at [14..15]): `e2` device info and `e3` report info are each asked
+  twice and the second transfer collects the answer, `e6` is a two stage control read (`tx[2]` 0 then 1), `e4`/`e5`
+  writes are answered by `e1`. Reports served: `d1` family id (0x50), `d3` rows 16 columns 11, `d9` surface 5000 x 7500,
+  `d7` buttons, `d0`/`a1`/`bf` four zero bytes. `d0` and `a1` must read successfully or the driver kills the device
+  ("Caching device properties failed"). Userspace later sets report `bf` (`e4 bf 04 9d 01 09`), accepted.
+- Frames: `eb seq 00` returns a length packet (`ea`, LE16 L, sum), `eb seq 01` reads L + 5 bytes (`ea 00 L5 L5 chk`, L - 2
+  payload bytes, LE16 payload sum). A stale answer left in the latch makes the driver's first read fail and it then
+  polls for ever in its twice-per-read retry mode, so the latch must return to the length packet after every answer.
+  Payload is a type 0x44 path report (MultitouchSupport `_MTParse_BinaryPathOrImage`): 0x18 byte header (type, frame
+  counter, headerLen 0x18, version 2, ms timestamp, numFingers at 0x10, fingerDataLen 0x1c at 0x11), then a 0x1c byte
+  record per finger (id, stage, x s16 at +4, y s16 at +6, axes, size and density). Stages 3 (make), 4 (touch), 5
+  (break), then a frame without fingers. x and y are in 0.01 mm units and user space normalises them with bounds from
+  the grid (x -83 to (cols-1)*5600/11+83, y -84 to (rows-1)*3600/7+84); y starts at the bottom edge of the screen, so
+  the model flips it (without the flip touches landed on the wrong place, which looked like no response).
+- `spi.c`: the driver writes the receive count (0x34) and the length (0x4c) before its tx bytes, so the model now
+  captures the byte clocked in with every byte sent (duplex) when a slave is on the bus, stalls the shifter while the
+  rx fifo is full, and clocks dummy bytes lazily (on status, rx data or count reads) only for transfers that sent
+  nothing. Transfers over 255 bytes use dma: `s5l8930_spi_connect_cdma` registers a tx peripheral at base + 0x10 that
+  is ready once setup bit 6 is set and counts bytes against the length register.
+- `cdma.c`: the spi driver starts channels with control value 0x19 (no bits 20:18); it is accepted as a start with the
+  done interrupt enabled, and the finished channel reports the stop entry in its chain register (`report_end`), as
+  the driver reads it back after the interrupt.
+- `gpio.c`: new `pin-out` outputs (ports 0 to 7) carry the level of pins in output mode; used for chip select and reset.
+- Debugging recipe that found the userspace side: `fourscore-tools ps --threads --pid <SpringBoard> --user` gives a
+  mach_msg_trap pc, `dyld slide --stub 1ec0e0e3800000ef --pc-offset 4` gives the slide (it changes every boot, mask to
+  a page), then `fourscore-tools trace --addr <slid address>` on `_mt_HandleMultitouchFrame` (0x30055098),
+  `_mt_ProcessPathFrame` (0x30059c4c) and `_mt_issuePathCallbacks` (0x30057b94) shows how far a frame gets.
+- Tests: 6 new qtests (`multitouch/hbpp-detect`, `rom-download-acks`, `firmware-properties`, `touch-frames`,
+  `reset-returns-to-rom`, `spi/duplex-longer-than-fifo`); 90 pass.
+- Not done: multi finger, the real report ids 0xd0/0xa1/0xbf contents, edge cases at the screen border; activation
+  check (does Setup reach the home screen) is next.
