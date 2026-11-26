@@ -555,7 +555,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
                                   ephemeral=args.ephemeral, display=args.display,
                                   qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                  hostfwd=list(args.hostfwd), renderer=args.renderer, extra=extra)
+                                  hostfwd=list(args.hostfwd), renderer=args.renderer,
+                                  render_cache=Path(args.render_cache) if args.render_cache else None,
+                                  extra=extra)
         status = launch.run(cfg)
     except launch.LaunchError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -900,6 +902,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--renderer", default="cpu", choices=launch.RENDERERS,
                    help="cpu draws with the software renderer (default), vulkan runs the pixel stage on the "
                         "host gpu and falls back to the cpu when no device is usable")
+    p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
+                   help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
+                        "an empty value turns it off")
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)

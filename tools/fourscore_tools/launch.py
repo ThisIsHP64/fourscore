@@ -31,6 +31,12 @@ WIFI_NIC_MODEL = "bcm4329-sdio"
 NET_MODES = ("user", "none")
 # cpu = software renderer, vulkan = pixel stage on the host gpu (falls back to the cpu without one)
 RENDERERS = ("cpu", "vulkan")
+
+
+def default_render_cache() -> Path:
+    """where the vulkan renderer keeps compiled pipelines between runs, so a boot does not compile them again."""
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "fourscore" / "sgx-vk"
 # slirp's hostfwd syntax: [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport
 _HOSTFWD_RE = re.compile(r"(tcp|udp)?:([0-9.]*):(\d{1,5})-([0-9.]*):(\d{1,5})")
 
@@ -142,6 +148,8 @@ class LaunchConfig:
     net: str = "user"
     hostfwd: list[str] = field(default_factory=list)
     renderer: str = "cpu"
+    # pipeline cache file of the vulkan renderer; its spir-v sits next to it in <path>-spv
+    render_cache: Path | None = None
     extra: list[str] = field(default_factory=list)
 
 
@@ -210,6 +218,11 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         raise LaunchError(f"renderer {cfg.renderer!r} is not one of {', '.join(RENDERERS)}")
     if cfg.renderer != "cpu":
         argv += ["-global", f"s5l8930-sgx535.renderer={cfg.renderer}"]
+        if cfg.render_cache is not None:
+            # qemu splits option values at commas, so such a path would silently set the wrong property
+            if "," in str(cfg.render_cache):
+                raise LaunchError(f"render cache path {cfg.render_cache} must not contain a comma")
+            argv += ["-global", f"s5l8930-sgx535.render-cache={cfg.render_cache}"]
     return argv + cfg.extra
 
 
@@ -230,6 +243,8 @@ def run(cfg: LaunchConfig) -> int:
     closing the window or ctrl+c ends qemu normally, which flushes the image."""
     check_inputs(cfg)
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.renderer != "cpu" and cfg.render_cache is not None:
+        cfg.render_cache.parent.mkdir(parents=True, exist_ok=True)
     if cfg.qmp is not None:
         cfg.qmp.unlink(missing_ok=True)
     proc = subprocess.Popen(build_argv(cfg))

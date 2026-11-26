@@ -235,3 +235,33 @@ def test_cli_run_renderer_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert captured[0].renderer == "vulkan"
     with pytest.raises(SystemExit):
         cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "opengl"])
+
+
+def test_build_argv_render_cache(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, render_cache=tmp_path / "c" / "sgx-vk")
+    # the cpu renderer has no pipelines, so the cache is not passed
+    assert not any("render-cache" in a for a in launch.build_argv(cfg))
+    cfg.renderer = "vulkan"
+    argv = launch.build_argv(cfg)
+    assert f"s5l8930-sgx535.render-cache={tmp_path / 'c' / 'sgx-vk'}" in argv
+    cfg.render_cache = tmp_path / "a,b"
+    with pytest.raises(launch.LaunchError):
+        launch.build_argv(cfg)
+
+
+def test_default_render_cache_follows_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert launch.default_render_cache() == tmp_path / "fourscore" / "sgx-vk"
+
+
+def test_cli_run_render_cache_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
+    common = ["run", "--base", str(base), "--ephemeral", "--renderer", "vulkan"]
+    assert cli.main(common + ["--render-cache", str(tmp_path / "rc")]) == 0
+    assert captured[0].render_cache == tmp_path / "rc"
+    assert cli.main(common + ["--render-cache", ""]) == 0
+    assert captured[1].render_cache is None
