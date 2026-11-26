@@ -11,13 +11,14 @@ import pytest
 from fourscore_tools import cli, macho, sgxdump, sgxprog
 
 from conftest import FIRMWARE
-from test_pds import PIXEL_EVENT, VERTEX_FETCH
+from test_pds import PIXEL_EVENT, VERTEX_FETCH, VERTEX_FETCH4
 
 PACKET = 0x84819340
 CMD = 0x84834000
 VDM = 0x90000000
 PIXEL_EVENT_DVA = 0x9808C000
 VERTEX_DVA = 0x9808C2E0
+VERTEX4_DVA = 0x98092460
 CODE_BASE = 0x94000000
 TARGET = 0xE03C0000
 TARGET_PA = 0x5F258000
@@ -50,7 +51,7 @@ def code_page() -> bytes:
     return bytes(page)
 
 
-def capture(with_page: bool = True) -> bytes:
+def capture(with_page: bool = True, vdm: list[int] | None = None) -> bytes:
     bases = [0] * sgxdump.USE_CODE_BASES
     bases[2] = CODE_BASE >> 7
     out = sgxdump.FILE_MAGIC
@@ -61,9 +62,10 @@ def capture(with_page: bool = True) -> bytes:
     blocks = [
         block(PACKET, 0, words(0x2C0 // 4, {sgxprog.RENDER_CMD_WORD: CMD, sgxprog.VDM_STREAM_WORD: VDM})),
         block(CMD, 1, words(0x80, {sgxprog.PIXEL_EVENT_ADDR: PIXEL_EVENT_DVA, sgxprog.PIXEL_EVENT_ROWS: 4})),
-        block(VDM, 1, words(0x80, head=[0x79808C2E, 0x05800703, 0x79808C2E, 0x05800703])),
+        block(VDM, 1, words(0x80, head=vdm or [0x79808C2E, 0x05800703, 0x79808C2E, 0x05800703])),
         block(PIXEL_EVENT_DVA, 2, words(0x80, head=PIXEL_EVENT)),
         block(VERTEX_DVA, 2, words(0x80, head=VERTEX_FETCH)),
+        block(VERTEX4_DVA, 2, words(0x80, head=VERTEX_FETCH4)),
     ]
     out += struct.pack("<5I", sgxdump.RECORD_MAGIC, 1, 3, PACKET, len(blocks)) + b"".join(blocks)
     return out
@@ -82,9 +84,15 @@ def test_usse_address() -> None:
     bases = {2: CODE_BASE, 3: 0x84000000}
     assert sgxprog.usse_address(bases.__getitem__, 0x5602) == CODE_BASE + 0x560
     assert sgxprog.usse_address(bases.__getitem__, 0x00206003) == 0x84000600
-    # bit 16 is the top offset bit, bit 17 a flag (vertex programs past 4 KB of the window)
+    # bits 8 to 18 are offset units 0-10 (code past 4, 8 and 16 KB of the window), bits 4-7 units 11-14, bit 19
+    # and up flags
     assert sgxprog.usse_address(bases.__getitem__, 0x00010D02) == CODE_BASE + 0x10D0
-    assert sgxprog.usse_address(bases.__getitem__, 0x00022102) == CODE_BASE + 0x210
+    assert sgxprog.usse_address(bases.__getitem__, 0x00026502) == CODE_BASE + 0x2650
+    assert sgxprog.usse_address(bases.__getitem__, 0x00065102) == CODE_BASE + 0x6510
+    assert sgxprog.usse_address(bases.__getitem__, 0x00186B02) == CODE_BASE + 0x6B0
+    assert sgxprog.usse_address(bases.__getitem__, 0x0007EC02) == CODE_BASE + 0x7EC0
+    assert sgxprog.usse_address(bases.__getitem__, 0x00006312) == CODE_BASE + 0x8630
+    assert sgxprog.usse_address(bases.__getitem__, 0x0000DA32) == CODE_BASE + 0x18DA0
 
 
 def test_render_programs_find_the_target() -> None:
@@ -115,6 +123,24 @@ def test_vdm_programs() -> None:
     assert "doutu 0x00005902 -> usse 0x94000590" in text
     # a repeated program is listed once
     assert text.count("mul16 ds1[0x32], in0, ds1[0]") == 1
+
+
+def test_vdm_info_words_size_the_data() -> None:
+    assert sgxprog.vdm_vertex_data_words(0x07800705) == 20
+    assert sgxprog.vdm_vertex_data_words(0x03800103) == 12
+    assert sgxprog.vdm_state_data_words(0x0C014108) == 12
+    assert sgxprog.vdm_state_data_words(0) == sgxprog.VDM_DATA_WORDS
+
+
+def test_vdm_programs_size_a_draw_vertex_fetch_by_its_info_word() -> None:
+    # a draw (three pairs) whose vertex pointer has top nibble 4 (five vertices per task), then a state entry
+    draw = [0x81C00018, 0x9809E000, 0xA0000000, 0x003FFFFF, 0x49809246, 0x07800705]
+    rec = sgxdump.parse(capture(vdm=draw + [0x49808C2E, 0x0C014108]))[0]
+    progs = sgxprog.vdm_programs(rec)
+    assert [e.program for e, _ in progs] == [VERTEX4_DVA, VERTEX_DVA]
+    fetch = progs[0][1]
+    assert fetch is not None and fetch.ds1[0] == 0x24 and fetch.ds0[8:10] == [0x00018002, 0x00000305]
+    assert "doutu 0x00018002 -> usse 0x94001800" in sgxprog.format_render(rec)
 
 
 def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

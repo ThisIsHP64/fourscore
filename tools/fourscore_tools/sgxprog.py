@@ -91,7 +91,8 @@ def format_vdm(entries: list[VdmEntry]) -> str:
 RENDER_CMD_WORD = 0x4C
 PIXEL_EVENT_ADDR = 0x54
 PIXEL_EVENT_ROWS = 0x58
-# every vdm state and vertex fetch program the gl driver writes has 12 data words: ds0 8, ds1 4
+# the vdm info word after a program pointer sizes its data segment in 16 byte rows: bits 0-6 for a vertex
+# fetch, bits 26-31 for a state program. 3 rows (ds0 8, ds1 4) is the common size and stands in for zero
 VDM_DATA_WORDS = 12
 PDS_CODE_BYTES = 0x100
 USSE_MAX_INSNS = 32
@@ -100,12 +101,25 @@ _EMIT_T0 = re.compile(r"emit\.t0 (\S+), (\S+),")
 
 
 def usse_address(code_base: Callable[[int], int], w0: int) -> int:
-    """device address of the usse code a doutu starts: the low nibble picks a USE_CODE_BASE register
-    and bits 4-16 are a byte offset from it (every captured offset is a multiple of 16). bits 17 and up
-    are flags: pixel programs set 0x0010xxxx or 0x0018xxxx (0x00186b02 names 0x940006b0, a valid
-    program, while 0x940086b0 is unmapped), vertex programs 0x0002xxxx, state programs 0x0020xxxx. vertex
-    programs past 4 KB of the code window (0x00010d02 names 0x940040d0) need bit 16."""
-    return code_base(w0 & 0xF) + (w0 >> 4 & 0x1FFF)
+    """device address of the usse code a doutu starts: the low nibble picks a USE_CODE_BASE register and the
+    offset from it counts 16 byte units, bits 0-10 in word bits 8-18 and bits 11-14 in word bits 4-7 (clear for
+    an offset under 32 KB). bits 19 and up are flags: pixel programs set 0x0010xxxx or 0x0018xxxx (0x00186b02
+    names 0x940006b0, a valid program, while 0x940086b0 is unmapped), state programs 0x0020xxxx. the offset
+    grows with the guest's code heap: 0x00026502 names base + 0x2650, 0x00006313 base + 0x8630 (a pbe emit;
+    consecutive pixel events count 0x00074203, 0x0007ec03, 0x00006313)."""
+    return code_base(w0 & 0xF) + ((w0 >> 8 & 0x7FF) << 4 | (w0 >> 4 & 0xF) << 15)
+
+
+def vdm_vertex_data_words(info: int) -> int:
+    """data words of the vertex fetch program a draw's word 5 describes (5 rows once it has four streams)."""
+    rows = info & 0x7F
+    return rows * 4 if rows else VDM_DATA_WORDS
+
+
+def vdm_state_data_words(info: int) -> int:
+    """data words of the state program a vdm state entry's info word describes."""
+    rows = info >> 26 & 0x3F
+    return rows * 4 if rows else VDM_DATA_WORDS
 
 
 def read_pds(read: Reader, addr: int, data_words: int) -> pds.PdsProgram | None:
@@ -210,8 +224,23 @@ def vdm_programs(rec: Record) -> list[tuple[VdmEntry, pds.PdsProgram | None]]:
     start = rec.body.word(VDM_STREAM_WORD)
     if not start:
         return []
-    return [(e, read_pds(rec.read, e.program, VDM_DATA_WORDS))
-            for e in walk_vdm(rec.read, start) if e.program is not None]
+    out: list[tuple[VdmEntry, pds.PdsProgram | None]] = []
+    # a draw is three pairs and its vertex pointer the third; its top nibble counts vertices per task, so a
+    # 4 there is a vertex fetch, not a state entry
+    draw_pairs_left = 0
+    for e in walk_vdm(rec.read, start):
+        vertex = e.kind == 7
+        if draw_pairs_left:
+            draw_pairs_left -= 1
+            vertex = vertex or draw_pairs_left == 0
+        elif e.word >> 31:
+            draw_pairs_left = 2
+            continue
+        if e.program is None:
+            continue
+        words = vdm_vertex_data_words(e.info) if vertex else vdm_state_data_words(e.info)
+        out.append((e, read_pds(rec.read, e.program, words)))
+    return out
 
 
 def _read_word(read: Reader, addr: int) -> int | None:

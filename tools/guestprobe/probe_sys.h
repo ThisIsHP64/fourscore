@@ -211,6 +211,7 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name);
 void glUniform1i(GLint loc, GLint v);
 void glUniform4f(GLint loc, GLfloat a, GLfloat b, GLfloat c, GLfloat d);
 void glEnableVertexAttribArray(GLuint index);
+void glDisableVertexAttribArray(GLuint index);
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void *p);
 void glDrawArrays(GLenum mode, GLint first, GLsizei count);
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices);

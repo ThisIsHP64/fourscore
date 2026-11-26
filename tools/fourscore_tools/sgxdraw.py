@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 
 from . import pds
 from .sgxdump import PAGE, Record
-from .sgxprog import (DOUTU, VDM_DATA_WORDS, VDM_STREAM_WORD, Reader, UsseTask, doutu_tasks, read_pds,
-                      render_programs)
+from .sgxprog import (DOUTU, VDM_STREAM_WORD, Reader, UsseTask, doutu_tasks, read_pds, render_programs,
+                      vdm_state_data_words, vdm_vertex_data_words)
 
 # EUR_CR_PDS_EXEC_BASE as the gl driver's pixel programs need it; the hle never sees the register
 PIXEL_PDS_BASE = 0x8C000000
@@ -304,7 +304,7 @@ def walk_render(rec: Record) -> RenderDraws:
         kind = word >> 28
         if kind in (4, 6):
             info = _u32(rec.read, pos + 4) or 0
-            prog = read_pds(rec.read, (word & 0x0FFFFFFF) << 4, VDM_DATA_WORDS)
+            prog = read_pds(rec.read, (word & 0x0FFFFFFF) << 4, vdm_state_data_words(info))
             dmas = _dmas(prog) if prog else []
             ta = read_ta_state(rec.read, dmas[0][0]) if kind == 4 and dmas else None
             out.entries.append(StateEntry(pos - start, word, info, prog, dmas, ta))
@@ -314,7 +314,7 @@ def walk_render(rec: Record) -> RenderDraws:
             if raw is None:
                 break
             words = struct.unpack("<6I", raw)
-            vprog = read_pds(rec.read, (words[4] & 0x0FFFFFFF) << 4, VDM_DATA_WORDS)
+            vprog = read_pds(rec.read, (words[4] & 0x0FFFFFFF) << 4, vdm_vertex_data_words(words[5]))
             tasks = doutu_tasks(vprog, rec.read, rec.code_base) if vprog else []
             out.entries.append(Draw(pos - start, words, vprog, tasks, _dmas(vprog) if vprog else []))
             pos += 24

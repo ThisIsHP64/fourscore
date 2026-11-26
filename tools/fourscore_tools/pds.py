@@ -1,8 +1,8 @@
 """pds (programmable data sequencer) instruction decoder for the sgx535.
 
 follows the sgx545 description in reference/powervr_sgx-docs/PDS.md (mit licensed) for the
-instruction set. the data segment differs: on the sgx535 (captured ios 5 gl programs) it is eight ds0
-words followed by the ds1 words, not the sgx545's two-at-a-time interleave, and the code follows at
+instruction set. the data segment differs: on the sgx535 (captured ios 5 gl programs) it alternates
+eight ds0 words and eight ds1 words, not the sgx545's two-at-a-time interleave, and the code follows at
 the next 16 byte boundary as a run of 32 bit instructions ending in halt (af000000). the text
 notation is the reference's, so listings can be compared with it line by line.
 """
@@ -17,7 +17,8 @@ DOUT_NAMES = {2: "douti", 3: "doutd", 4: "doutt", 5: "doutu", 6: "douta"}
 ALU_NAMES = {(4, 0): "add", (6, 0): "mul16", (0xC, 1): "and", (0xC, 0): "or", (0xD, 0): "xor"}
 # bits each form never sets on the sgx545; a set one is reported as unexplained
 RESERVED = {"tst": 0x080000FF, "bra": 0x08000000, "alu": 0x00000180}
-# ds0 size in every captured sgx535 program (vdm state and vertex programs, the pixel event)
+# the interleave chunk of the sgx535 data segment, and the ds0 words of a segment of 12 or 16 words
+DS_CHUNK_WORDS = 8
 DS0_WORDS = 8
 
 
@@ -130,9 +131,15 @@ class PdsProgram:
         return [(i, [self.value(s) for s in i.sources]) for i in self.code if i.dest == dest]
 
 
-def split_data(words: list[int], ds0_words: int = DS0_WORDS) -> tuple[list[int], list[int]]:
-    """the sgx535 data segment: ds0 first, then ds1."""
-    return words[:ds0_words], words[ds0_words:]
+def split_data(words: list[int]) -> tuple[list[int], list[int]]:
+    """the sgx535 data segment: eight ds0 words, eight ds1 words, then the next eight of each. a 12 word
+    segment is ds0[0..7] and ds1[0..3]; a four stream vertex fetch has 20, with its doutu words in ds0[8..9]
+    after ds1[0..7]."""
+    ds0: list[int] = []
+    ds1: list[int] = []
+    for i in range(0, len(words), DS_CHUNK_WORDS):
+        (ds1 if i // DS_CHUNK_WORDS % 2 else ds0).extend(words[i:i + DS_CHUNK_WORDS])
+    return ds0, ds1
 
 
 def decode_code(data: bytes, max_words: int | None = None) -> list[PdsInsn]:

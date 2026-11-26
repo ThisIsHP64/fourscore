@@ -158,14 +158,15 @@ static GLuint compile(GLenum type, const char *src)
     return sh;
 }
 
-static GLuint link_prog(const char *vs, const char *fs, int textured)
+/* links vs and fs with pos at attribute 0 and, when attr1 is set, that attribute at 1 */
+static GLuint link_named(const char *vs, const char *fs, const char *attr1)
 {
     GLuint prog = glCreateProgram();
     glAttachShader(prog, compile(GL_VERTEX_SHADER, vs));
     glAttachShader(prog, compile(GL_FRAGMENT_SHADER, fs));
     glBindAttribLocation(prog, 0, "pos");
-    if (textured) {
-        glBindAttribLocation(prog, 1, "uv");
+    if (attr1) {
+        glBindAttribLocation(prog, 1, attr1);
     }
     glLinkProgram(prog);
     GLint ok = 0;
@@ -175,6 +176,11 @@ static GLuint link_prog(const char *vs, const char *fs, int textured)
         failures++;
     }
     return prog;
+}
+
+static GLuint link_prog(const char *vs, const char *fs, int textured)
+{
+    return link_named(vs, fs, textured ? "uv" : 0);
 }
 
 static GLuint flat_prog;
@@ -1340,6 +1346,150 @@ static void case_binary_formats(void)
     expect_int("program bins", n, 0);
 }
 
+/* a quad whose four vertices all carry the colour attribute at location 1 in the given type */
+static void colour_quad(float x0, float x1, GLenum type, const void *one_colour)
+{
+    static GL_DATA unsigned char ub[16];
+    static GL_DATA GLfloat fl[16];
+    const void *ptr = ub;
+    for (int i = 0; i < 4; i++) {
+        if (type == GL_FLOAT) {
+            for (int c = 0; c < 4; c++) {
+                fl[i * 4 + c] = ((const GLfloat *)one_colour)[c];
+            }
+            ptr = fl;
+        } else {
+            for (int c = 0; c < 4; c++) {
+                ub[i * 4 + c] = ((const unsigned char *)one_colour)[c];
+            }
+        }
+    }
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, type, type != GL_FLOAT, 0, ptr);
+    quad(x0, -1, x1, 1, 0);
+    glDisableVertexAttribArray(1);
+}
+
+/*
+ * case 43: a vertex colour in its gl order (r g b a) through a lowp or mediump varying straight to the output,
+ * as webkit's text colour arrives: each channel distinct, so a renderer that swaps r and b anywhere on the way
+ * (attribute fetch, iteration, output pack) fails
+ */
+static void case_vertex_colour(void)
+{
+    static const char *const vs_fmt =
+        "attribute vec4 pos;\nattribute vec4 col;\nvarying %s vec4 v;\n"
+        "void main() { gl_Position = pos; v = col; }\n";
+    static const char *const fs_fmt =
+        "precision %s float;\nvarying %s vec4 v;\nvoid main() { gl_FragColor = v; }\n";
+    static const unsigned char ub_a[4] = {0x20, 0x60, 0xc0, 0xff};
+    static const unsigned char ub_b[4] = {0xc0, 0x40, 0x10, 0x80};
+    static const GLfloat fl[4] = {0.125f, 0.375f, 0.875f, 1.0f};
+    static const struct {
+        const char *precision;
+        GLenum type;
+        const void *colour;
+        unsigned want;
+        const char *label;
+    } strips[] = {
+        {"lowp", GL_UNSIGNED_BYTE, ub_a, 0x2060c0ffu, "lowp ubyte"},
+        {"mediump", GL_UNSIGNED_BYTE, ub_a, 0x2060c0ffu, "mediump ubyte"},
+        {"lowp", GL_FLOAT, fl, 0x2060dfffu, "lowp float"},
+        {"lowp", GL_UNSIGNED_BYTE, ub_b, 0xc0401080u, "lowp alpha"},
+    };
+    static char vs[200], fs[160];
+    make_fbo(0, 1);
+    begin(43, "vertex-colour", 0);
+    for (unsigned k = 0; k < sizeof strips / sizeof strips[0]; k++) {
+        snprintf(vs, sizeof vs, vs_fmt, strips[k].precision);
+        snprintf(fs, sizeof fs, fs_fmt, strips[k].precision, strips[k].precision);
+        glUseProgram(link_named(vs, fs, "col"));
+        colour_quad(-1.0f + (float)k / 2, -1.0f + (float)(k + 1) / 2, strips[k].type, strips[k].colour);
+    }
+    read_back();
+    for (unsigned k = 0; k < sizeof strips / sizeof strips[0]; k++) {
+        expect(strips[k].label, (int)(16 * k + 8), 32, strips[k].want, 3);
+    }
+}
+
+#define HEAP_PROGRAMS 256
+#define HEAP_STEPS 24
+
+/* the per program constants of case 44: distinct, in [0, 0.3] so every step stays inside [0, 1) */
+static float heap_k(unsigned prog, unsigned step, unsigned chan)
+{
+    return (float)((prog * 7 + step * 13 + chan * 29) % 61) / 200.0f;
+}
+
+/*
+ * case 44: enough linked programs that the guest's usse code heap passes 64 kb, so doutu task words need the
+ * offset's top bits (w0 b4-7) and the vertex tasks' second phase (the colour attribute's conversion) sits past
+ * 32 kb. each program has its own vertex shader (a per program offset on the colour) and a 24 step fragment
+ * chain, keeps its code alive and draws one 4 x 4 cell; the cpu evaluates the same arithmetic
+ */
+static void case_code_heap(void)
+{
+    static const unsigned char col[4] = {0x40, 0x80, 0xc0, 0xff};
+    static char vs[256], fs[2048];
+    static GL_DATA unsigned char ub[16];
+    int bad = 0;
+    make_fbo(0, 1);
+    begin(44, "code-heap", 0);
+    for (int i = 0; i < 4; i++) {
+        for (int c = 0; c < 4; c++) {
+            ub[i * 4 + c] = col[c];
+        }
+    }
+    for (unsigned p = 0; p < HEAP_PROGRAMS; p++) {
+        snprintf(vs, sizeof vs,
+                 "attribute vec4 pos;\nattribute vec4 col;\nvarying mediump vec4 v;\n"
+                 "void main() { gl_Position = pos; v = col * 0.5 + vec4(%d.0, %d.0, %d.0, 0.0) / 200.0; }\n",
+                 (int)(heap_k(p, HEAP_STEPS, 0) * 200.0f + 0.5f), (int)(heap_k(p, HEAP_STEPS, 1) * 200.0f + 0.5f),
+                 (int)(heap_k(p, HEAP_STEPS, 2) * 200.0f + 0.5f));
+        int n = snprintf(fs, sizeof fs, "precision mediump float;\nvarying vec4 v;\nvoid main() {\n vec4 t = v;\n");
+        for (unsigned s = 0; s < HEAP_STEPS && n > 0 && (size_t)n < sizeof fs; s++) {
+            n += snprintf(fs + n, sizeof fs - (size_t)n, " t = t * t * 0.5 + vec4(%d.0, %d.0, %d.0, 0.0) / 200.0;\n",
+                          (int)(heap_k(p, s, 0) * 200.0f + 0.5f), (int)(heap_k(p, s, 1) * 200.0f + 0.5f),
+                          (int)(heap_k(p, s, 2) * 200.0f + 0.5f));
+        }
+        if (n > 0 && (size_t)n < sizeof fs) {
+            snprintf(fs + n, sizeof fs - (size_t)n, " gl_FragColor = vec4(t.rgb, 1.0);\n}\n");
+        }
+        glUseProgram(link_named(vs, fs, "col"));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, 0, ub);
+        float x0 = -1.0f + (float)(p % 16) / 8, y0 = -1.0f + (float)(p / 16) / 8;
+        quad(x0, y0, x0 + 0.125f, y0 + 0.125f, 0);
+        glDisableVertexAttribArray(1);
+    }
+    read_back();
+    for (unsigned p = 0; p < HEAP_PROGRAMS; p++) {
+        float t[3];
+        unsigned want = 0xff;
+        for (int c = 0; c < 3; c++) {
+            t[c] = (float)col[c] / 255.0f * 0.5f + heap_k(p, HEAP_STEPS, (unsigned)c);
+            for (unsigned s = 0; s < HEAP_STEPS; s++) {
+                t[c] = t[c] * t[c] * 0.5f + heap_k(p, s, (unsigned)c);
+            }
+            want |= (unsigned)(t[c] * 255.0f + 0.5f) << (24 - 8 * c);
+        }
+        int x = (int)(p % 16) * 4 + 2, y = (int)(p / 16) * 4 + 2;
+        unsigned got = pixel(x, y);
+        int off = 0;
+        for (int sft = 0; sft < 32; sft += 8) {
+            int a = (int)(got >> sft & 0xff), b = (int)(want >> sft & 0xff);
+            off |= a - b > 3 || b - a > 3;
+        }
+        if (off && bad < 8) {
+            plog("glprobe:   program %3u      (%2d,%2d) got %08x want %08x FAIL\n", p, x, y, got, want);
+        }
+        bad += off;
+    }
+    plog("glprobe:   %-14s %d of %d cells match %s\n", "programs", HEAP_PROGRAMS - bad, HEAP_PROGRAMS,
+         bad ? "FAIL" : "ok");
+    failures += bad != 0;
+}
+
 struct probe_case {
     const char *name;
     void (*run)(void);
@@ -1384,6 +1534,8 @@ static const struct probe_case CASES[] = {
     {"half-swizzle", case_half_swizzle},
     {"fpma-forms", case_fpma_forms},
     {"binary-formats", case_binary_formats},
+    {"vertex-colour", case_vertex_colour},
+    {"code-heap", case_code_heap},
 };
 
 int main(int argc, char **argv)
