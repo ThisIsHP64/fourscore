@@ -523,6 +523,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     extra = list(args.qemu_args)
     if extra[:1] == ["--"]:
         extra = extra[1:]
+    if args.hostfwd and args.net == "none":
+        print("error: --hostfwd needs a network, it cannot go with --net none", file=sys.stderr)
+        return 1
+    try:
+        # checked before the state image is touched, so a typo costs nothing
+        launch.nic_option(launch.LaunchConfig(net=args.net, hostfwd=list(args.hostfwd)))
+    except launch.LaunchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     shown = [-1]
 
@@ -545,7 +554,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"using persistent nand image {nand}", file=sys.stderr)
         cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
                                   ephemeral=args.ephemeral, display=args.display,
-                                  qmp=Path(args.qmp) if args.qmp else None, extra=extra)
+                                  qmp=Path(args.qmp) if args.qmp else None, net=args.net,
+                                  hostfwd=list(args.hostfwd), extra=extra)
         status = launch.run(cfg)
     except launch.LaunchError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -881,6 +891,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="sdl opens a window (default), none runs headless")
     p.add_argument("--qmp", default=None, metavar="SOCKET",
                    help="also serve qmp on this unix socket path (at most 107 bytes) for scripted input")
+    p.add_argument("--net", default="user", choices=launch.NET_MODES,
+                   help="user bridges the emulated wi-fi access point to the host's connection through slirp "
+                        "(default), none leaves the phone offline")
+    p.add_argument("--hostfwd", action="append", default=[], metavar="RULE",
+                   help="forward a host port to the phone, as [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport "
+                        "(e.g. tcp::2222-:22); binds to 127.0.0.1 unless hostaddr is given; repeatable")
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)

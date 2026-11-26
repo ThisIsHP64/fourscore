@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -29,6 +30,23 @@ def test_sparse_copy_keeps_content_and_holes(tmp_path: Path) -> None:
     assert os.stat(dst).st_blocks * 512 < size // 4
     assert seen and seen[-1][0] == seen[-1][1]
     assert not (tmp_path / "copy.img.partial").exists()
+
+
+def test_sparse_copy_falls_back_when_kernel_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "src.img"
+    _sparse_file(src, 4 << 20, {0: b"head", 3 << 20: b"tail"})
+    calls: list[int] = []
+
+    def refuse(*args: object) -> int:
+        calls.append(1)
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "copy_file_range", refuse)
+    dst = tmp_path / "dst.img"
+    launch.sparse_copy(src, dst)
+    assert dst.read_bytes() == src.read_bytes()
+    # the kernel path is tried once, not once per chunk
+    assert len(calls) == 1
 
 
 def test_sparse_copy_all_hole(tmp_path: Path) -> None:
@@ -127,3 +145,70 @@ def test_cli_run_passes_extra_args_and_persists(tmp_path: Path, monkeypatch: pyt
 
 def test_cli_run_rejects_reset_with_ephemeral(tmp_path: Path) -> None:
     assert cli.main(["run", "--reset", "--ephemeral", "--state-dir", str(tmp_path)]) == 1
+
+
+def test_build_argv_attaches_slirp_to_wifi_by_default(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, extra=["-d", "unimp"])
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-nic") + 1] == "user,model=bcm4329-sdio"
+    # extra arguments still come last so they can override anything before them
+    assert argv[-2:] == ["-d", "unimp"]
+
+
+def test_build_argv_net_none_disables_default_nic(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, net="none")
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-nic") + 1] == "none"
+
+
+def test_build_argv_hostfwd_defaults_to_loopback(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, hostfwd=["tcp::2222-:22", "udp:0.0.0.0:5353-10.0.2.15:53"])
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-nic") + 1] == ("user,model=bcm4329-sdio,hostfwd=tcp:127.0.0.1:2222-:22,"
+                                           "hostfwd=udp:0.0.0.0:5353-10.0.2.15:53")
+
+
+@pytest.mark.parametrize("rule", [
+    "tcp::2222-:22,smb=/",       # option injection through a comma
+    "tcp::0-:22",                # port out of range
+    "tcp::2222-:70000",
+    "sctp::1-:2",                # unknown protocol
+    "tcp:host.example:22-:22",   # host names are not addresses
+    "tcp:300.1.1.1:22-:22",
+    "2222:22",
+])
+def test_normalize_hostfwd_rejects(rule: str) -> None:
+    with pytest.raises(launch.LaunchError):
+        launch.normalize_hostfwd(rule)
+
+
+def test_nic_option_rejects_unknown_mode() -> None:
+    with pytest.raises(launch.LaunchError, match="network mode"):
+        launch.nic_option(launch.LaunchConfig(net="tap"))
+
+
+def test_cli_run_net_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+
+    def fake_run(cfg: launch.LaunchConfig) -> int:
+        captured.append(cfg)
+        return 0
+
+    monkeypatch.setattr(launch, "run", fake_run)
+    state = tmp_path / "state"
+    common = ["run", "--base", str(base), "--state-dir", str(state)]
+    assert cli.main(common + ["--hostfwd", "tcp::2222-:22"]) == 0
+    assert captured[0].net == "user" and captured[0].hostfwd == ["tcp::2222-:22"]
+    assert cli.main(common + ["--net", "none"]) == 0
+    assert captured[1].net == "none"
+    # bad rules and contradictions fail before the state image is created
+    other = tmp_path / "other"
+    assert cli.main(["run", "--base", str(base), "--state-dir", str(other), "--hostfwd", "nope"]) == 1
+    assert cli.main(["run", "--base", str(base), "--state-dir", str(other), "--net", "none",
+                     "--hostfwd", "tcp::1-:2"]) == 1
+    assert not (other / launch.STATE_IMAGE_NAME).exists()

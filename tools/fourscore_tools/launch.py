@@ -7,7 +7,9 @@ image: the base image stays pristine and can be rebuilt or reused for resets.
 from __future__ import annotations
 
 import errno
+import ipaddress
 import os
+import re
 import signal
 import subprocess
 from dataclasses import dataclass, field
@@ -23,6 +25,12 @@ STATE_IMAGE_NAME = "nand.img"
 
 # copy in large slices so progress reports stay cheap on multi gigabyte images
 _COPY_CHUNK = 64 << 20
+
+# the wi-fi chip model; the -nic option names it so the backend attaches to that device
+WIFI_NIC_MODEL = "bcm4329-sdio"
+NET_MODES = ("user", "none")
+# slirp's hostfwd syntax: [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport
+_HOSTFWD_RE = re.compile(r"(tcp|udp)?:([0-9.]*):(\d{1,5})-([0-9.]*):(\d{1,5})")
 
 
 class LaunchError(Exception):
@@ -47,6 +55,26 @@ def _data_extents(fd: int, size: int) -> list[tuple[int, int]]:
     return extents
 
 
+# copy_file_range refuses these (cross filesystem copies, filesystems without support)
+_NO_COPY_RANGE = (errno.EXDEV, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL)
+
+
+def _copy_range(fin: int, fout: int, n: int, off: int, kernel: list[bool]) -> int:
+    """copies up to n bytes at off between the same offsets, in kernel when it can.
+
+    kernel holds one flag that drops to False the first time the kernel refuses,
+    so later chunks go straight to the read and write fallback."""
+    if kernel[0]:
+        try:
+            return os.copy_file_range(fin, fout, n, off, off)
+        except OSError as exc:
+            if exc.errno not in _NO_COPY_RANGE:
+                raise
+            kernel[0] = False
+    data = os.pread(fin, n, off)
+    return os.pwrite(fout, data, off) if data else 0
+
+
 def sparse_copy(src: Path, dst: Path,
                 progress: Callable[[int, int], None] | None = None) -> None:
     """copy src to dst keeping holes, written to a temporary name and renamed
@@ -57,6 +85,7 @@ def sparse_copy(src: Path, dst: Path,
         extents = _data_extents(fin.fileno(), size)
         total = sum(n for _, n in extents)
         done = 0
+        kernel = [True]
         try:
             with open(tmp, "wb") as fout:
                 fout.truncate(size)
@@ -64,7 +93,7 @@ def sparse_copy(src: Path, dst: Path,
                     end = off + length
                     while off < end:
                         n = min(_COPY_CHUNK, end - off)
-                        copied = os.copy_file_range(fin.fileno(), fout.fileno(), n, off, off)
+                        copied = _copy_range(fin.fileno(), fout.fileno(), n, off, kernel)
                         if copied <= 0:
                             raise LaunchError(f"short copy from {src} at offset {off:#x}")
                         off += copied
@@ -107,7 +136,46 @@ class LaunchConfig:
     ephemeral: bool = False
     display: str = "sdl"
     qmp: Path | None = None
+    # user = slirp nat behind the emulated access point, none = no network backend
+    net: str = "user"
+    hostfwd: list[str] = field(default_factory=list)
     extra: list[str] = field(default_factory=list)
+
+
+def normalize_hostfwd(rule: str) -> str:
+    """checks one port forward and binds it to loopback unless a host address is given.
+
+    the rule is spliced into a comma separated qemu option, so anything outside the
+    strict syntax is refused rather than passed on; an empty host address would make
+    slirp listen on every interface and expose the phone to the local network.
+    """
+    m = _HOSTFWD_RE.fullmatch(rule)
+    if m is None:
+        raise LaunchError(f"port forward {rule!r} is not [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport")
+    proto, host, hport, guest, gport = m.groups()
+    for addr in (host, guest):
+        if addr:
+            try:
+                ipaddress.IPv4Address(addr)
+            except ValueError:
+                raise LaunchError(f"port forward {rule!r} has a bad address {addr!r}") from None
+    for port in (hport, gport):
+        if not 1 <= int(port) <= 65535:
+            raise LaunchError(f"port forward {rule!r} has a port outside 1 to 65535")
+    return f"{proto or 'tcp'}:{host or '127.0.0.1'}:{int(hport)}-{guest}:{int(gport)}"
+
+
+def nic_option(cfg: LaunchConfig) -> list[str]:
+    """qemu arguments that put a network behind the wi-fi chip's access point."""
+    if cfg.net == "none":
+        # without any network option qemu would add its default user mode nic
+        return ["-nic", "none"]
+    if cfg.net != "user":
+        raise LaunchError(f"network mode {cfg.net!r} is not one of {', '.join(NET_MODES)}")
+    opt = f"user,model={WIFI_NIC_MODEL}"
+    for rule in cfg.hostfwd:
+        opt += f",hostfwd={normalize_hostfwd(rule)}"
+    return ["-nic", opt]
 
 
 def build_argv(cfg: LaunchConfig) -> list[str]:
@@ -134,6 +202,7 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
     ]
     if cfg.qmp is not None:
         argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
+    argv += nic_option(cfg)
     return argv + cfg.extra
 
 

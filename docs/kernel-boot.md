@@ -1093,3 +1093,52 @@ right lpn).
 - Live: ephemeral boot of the state image, guest log `Wed Nov 25 18:54:50 2026` at host 02:54:50 UTC (guest time zone
   is the default US Pacific); the user confirmed the clock on screen.
 
+
+## Session 58: Internet through an emulated access point and slirp (2026-11-25)
+
+- Goal: the phone reaches the Internet over the host's connection. The only path is Wi-Fi, so the BCM4329 high level
+  model now plays the dongle firmware for one open access point ("Fourscore", BSSID 02:46:53:43:00:fe, channel 6) and
+  bridges its data channel to a qemu netdev; `./fourscore` attaches slirp user mode networking to it by default.
+- Driver facts (AppleBCMWLANCore 91.25 at 0x80560000 in the kernelcache; the `_PrelinkExecutableLoadAddr` records in
+  `__PRELINK_INFO` pair with the following bundle, so kexts were cut out by walking back to their mach-o header):
+  - scan: `iscan` set_var (910 bytes), then it waits for event 26 (`WLC_E_SCAN_COMPLETE`) before one `iscanresults`
+    get of 2048 bytes. The result handler (0x8057f77e) wants the bcdc length > 0x8b, `buflen` <= length - 4,
+    `count * 124` <= length - 4, length - 4 > 0x87, and status 0 done, 1 partial (reissue), 2 pending, 3 aborted.
+    Each bss (checks at 0x8057f230): >= 124 bytes, its `length` within the rest, `ie_offset` (u16 at +116) > 123,
+    `ie_offset + ie_length` (+120) within `length`. Layout is wl_bss_info version 109, little endian.
+  - events (parser at 0x8056fd9c): bdc header (data offset in words at byte 3), ethernet header, bcmeth header with
+    OUI 00:10:18 at +5 and usr subtype 1 (big endian) at +8, then the 48 byte wl_event_msg, all big endian.
+  - join of an open network: ioctls 45 x4, infra (20), auth (22), wpa_auth (165), wsec (134), then `WLC_SET_SSID` (26,
+    wlc_ssid). Answered with events auth (3), assoc (7), link (16, flags 1), set_ssid (0), all status 0; the driver
+    then reads `wme_ac_sta`, bss info (136), `counters`, programs `pfn_*`, `keep_alive`, multicast lists, and
+    configd runs DHCP over the data channel.
+  - data: channel 2 frames are bdc header plus ethernet; the host sends data offset 0 (no proptxstatus tlvs seen).
+- Model: `bcm4329-fw.c` (new) holds the firmware: bcdc ioctl and iovar dispatch, scan and join state machines on
+  virtual timers (150 ms, 50 ms), event builder honouring `event_msgs`, stored infra/auth/wsec/wpa_auth/pm, gets for
+  bssid, ssid, channel, rssi (-45), rate, bss info, band list, `chanspec(s)` (channels 1 to 11), `iscanresults` and
+  `WLC_SCAN_RESULTS`. A disassoc, empty ssid, `WLC_DOWN` or netdev link down drops the link with a link event.
+  `bcm4329.c` keeps the sdio and sdpcm transport; `bcm4329-fw.h` is the interface between the two. Props `netdev`,
+  `ap-ssid`, `ap-channel`. The nic exists only with a backend (no "has no peer" warning) and keeps the chip's `mac`,
+  because the device tree already gave the driver that address. Receive is held back (`can_receive` false) while
+  unlinked or with 64 frames queued; draining a frame schedules a bottom half that flushes the backend's queue.
+  Backend frames over 2048 bytes are dropped (sdpcm lengths are 16 bit).
+  vmstate version 2.
+- `s5l8930.c` picks the `-nic` / `-net nic` configuration for `bcm4329-sdio` (or a model-less default) and passes
+  only its netdev. Note: with no network option at all qemu adds its default `-net nic -net user`, so the chip gets
+  slirp even without `-nic`; `-nic none` turns it off.
+- Launcher: `--net user` (default, `-nic user,model=bcm4329-sdio`) or `--net none` (`-nic none`); `--hostfwd RULE`
+  (repeatable, strict `[tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport`, empty host address becomes 127.0.0.1 so
+  nothing is exposed to the LAN, commas rejected so nothing can be injected into the option). Also fixed: the state
+  image copy fell over with EXDEV when the state dir is on another filesystem; `copy_file_range` refusals now fall
+  back to pread/pwrite.
+- Tests: qtests `sdio/bcm-scan-without-backend`, `sdio/bcm-scan-finds-ap`, `sdio/bcm-join-wrong-ssid`,
+  `sdio/bcm-join-and-data` (socketpair netdev, both directions). 107 pass, `sgx/render-empty-scene` still fails as
+  before. pytest 319, mypy strict clean.
+- Live (ephemeral boot of the state image): Settings > Wi-Fi lists Fourscore (full signal, no lock), tap joins
+  (check mark, status bar icon), details show DHCP 10.0.2.15 / 255.255.255.0 / router 10.0.2.2 / DNS 10.0.2.3, Safari
+  loads http://example.com and http://www.google.com. Persistent run on a copy of the state image: join, quit,
+  relaunch with no input, and wifid rejoins by itself (iscan, `WLC_SET_SSID`, link up).
+- Open: some page elements do not draw (example.com's heading, Google's search box) while the GPU logs
+  `no vdm stream or end of tile state` render errors, a renderer issue rather than a network one. `system_reset` does
+  not reboot the guest (UART goes quiet); reboots are tested by quitting and relaunching. Modern https sites will
+  likely fail on iOS 5's TLS stack.
