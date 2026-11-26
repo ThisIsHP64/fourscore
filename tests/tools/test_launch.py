@@ -92,7 +92,7 @@ def test_build_argv_window_shows_cursor(tmp_path: Path) -> None:
     argv = launch.build_argv(cfg)
     assert argv[argv.index("-display") + 1] == "sdl,show-cursor=on"
     drive = argv[argv.index("-drive") + 1]
-    assert drive == f"if=mtd,file={tmp_path / 'n.img'},format=raw"
+    assert drive == f"if=mtd,file={tmp_path / 'n.img'},format=raw,discard=unmap"
     assert "-qmp" not in argv
 
 

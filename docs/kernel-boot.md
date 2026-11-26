@@ -1169,4 +1169,25 @@ boot bundle, so existing phone images need no change.
   lines, no "Restore Needed" (`DEAD_RADIO`) alert in 9 minutes, status bar "No Service", Wi-Fi scans and joins
   "Fourscore", Safari loads example.com. BTServer still starts but has no chip to bring up.
 - The IOP runs only ~8.6 M guest instructions/s during recovery: its idle task reads the PMGR timebase by MMIO on
-  every scheduler pass, and each read costs the BQL and a TB unwind (`cpu_io_recompile`). Next.
+  every scheduler pass, and each read costs the BQL and a TB unwind (`cpu_io_recompile`). That turned out not to
+  be what made recovery slow (next section).
+
+## Session 65: flash recovery after an unclean stop takes 3 s, not 21 s (2026-11-26)
+
+The recovery ("CXT is not valid . Performing full NAND R/O restore", until `FTL_Open [OK]`) was not bound by the
+IOP: both vcpu threads were mostly asleep (app core 10%, IOP 32% of the 21 to 26 s span). QEMU's lock profiler
+(HMP `sync-profile on`, `info sync-profile`) showed about 90,000 thread pool jobs a second, and counters in the
+flash model showed why: after its read pass the FTL erases every free block, about 14,000 of them at roughly 600 a
+second, and the model wrote each erase as 128 one byte flag writes. Every synchronous block request is a thread
+pool round trip that the IOP's vcpu waits on while holding the BQL.
+
+- An erase is now one `blk_pwrite_zeroes(..., BDRV_REQ_MAY_UNMAP)` over the block's 128 contiguous records (a zero
+  flag reads as erased). A page load is one read of the whole 8208 byte record instead of three (flag, data, meta).
+- The launcher adds `discard=unmap` to the nand drive, so an erased block becomes a hole. Without it QEMU writes
+  real zeros and the sparse state image grows by about 1 MiB per erase (2.1 GB to 15 GB in one boot); with it the
+  profile copy shrank from 2.1 GB to 1.2 GB.
+- Persistent image copy, same frozen unclean state each run: recovery 26.2 s (old) -> 21.4 s (one read per page)
+  -> 3.2 s (one request per erase), UI 56.6 -> 33.2 s. During the 3.2 s both vcpus are now busy (66% and 79%), so
+  the timebase read cost is at most a second or two of the remaining boot. A second boot from the recovered image
+  passes fsck and mounts both volumes.
+- qtest `fmi/block-erase` checks that an erase clears exactly the 128 flags of its block.

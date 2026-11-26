@@ -191,7 +191,8 @@ def nic_option(cfg: LaunchConfig) -> list[str]:
 
 def build_argv(cfg: LaunchConfig) -> list[str]:
     """qemu command line for an interactive run."""
-    drive = f"if=mtd,file={cfg.nand},format=raw"
+    # erases become holes, so the sparse state image only holds live flash pages
+    drive = f"if=mtd,file={cfg.nand},format=raw,discard=unmap"
     if cfg.ephemeral:
         drive += ",snapshot=on"
     if cfg.display == "none":
