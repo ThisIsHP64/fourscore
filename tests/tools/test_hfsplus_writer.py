@@ -193,3 +193,88 @@ def test_var_template_copy(tmp_path: Path) -> None:
         assert vol.resolve("/mobile").uid == 501
         root = vol.lookup(hw.ROOT_PARENT_CNID, "Data")
         assert root is not None and root.mode == var_mode
+
+
+# the journal header of the 5.1.1 root filesystem, copied so the checksum is checked against apple's
+APPLE_JOURNAL_HEADER = bytes.fromhex(
+    "784c4e4a7856341200125b000000000000125b0000000000000080000000000000800000b3d10d0f00020000")
+
+
+def test_journal_checksum_matches_apple() -> None:
+    stored = struct.unpack_from("<I", APPLE_JOURNAL_HEADER, 36)[0]
+    zeroed = APPLE_JOURNAL_HEADER[:36] + bytes(4) + APPLE_JOURNAL_HEADER[40:]
+    assert hw.journal_checksum(zeroed) == stored
+
+
+def test_journaled_volume_layout(tmp_path: Path) -> None:
+    journaled = hw.VolumeBuilder(64 * MIB, "Data", journal_bytes=hw.DEFAULT_JOURNAL_BYTES)
+    for path in ("/mobile", "/mobile/Library", "/tmp"):
+        journaled.add_dir(path)
+    journaled.add_file("/mobile/notes.txt", b"hello world\n" * 1000)
+    path = _build(tmp_path, journaled)
+    raw = path.read_bytes()
+    attrs, version, info_block = struct.unpack_from(">I4sI", raw, hw.HEADER_OFFSET + 4)
+    assert attrs & hw.VOL_ATTR_JOURNALED and attrs & hw.VOL_ATTR_UNMOUNTED and version == b"HFSJ"
+    with hfsplus.Volume(str(path)) as vol:
+        journal = vol.lookup(hw.ROOT_CNID, ".journal")
+        info = vol.lookup(hw.ROOT_CNID, ".journal_info_block")
+        assert journal is not None and info is not None
+        assert (journal.cnid, info.cnid) == (16, 17) and journal.mode == hw.S_IFREG
+        assert info.data.extents[0].start == info_block and info.data.size == hw.BLOCK_BYTES
+        assert journal.data.size == hw.DEFAULT_JOURNAL_BYTES
+        jstart = journal.data.extents[0].start
+        notes = vol.resolve("/mobile/notes.txt")
+        # file data must not land inside the journal
+        assert notes.data.extents[0].start >= jstart + journal.data.extents[0].count
+        assert vol.read_file(notes) == b"hello world\n" * 1000
+    jib = raw[info_block * hw.BLOCK_BYTES:]
+    flags = struct.unpack_from(">I", jib, 0)[0]
+    offset, size = struct.unpack_from(">QQ", jib, 36)
+    assert flags == hw.JOURNAL_INFO_IN_FS and offset == jstart * hw.BLOCK_BYTES and size == hw.DEFAULT_JOURNAL_BYTES
+    magic, endian, start, end, jsize, blhdr, cksum, jhdr = struct.unpack_from("<IIQQQIII", raw, offset)
+    assert (magic, endian, jsize, blhdr, jhdr) == (hw.JOURNAL_MAGIC, hw.JOURNAL_ENDIAN, size, 0x8000, 512)
+    assert start == end == 512
+    header = bytearray(raw[offset:offset + 44])
+    header[36:40] = bytes(4)
+    assert hw.journal_checksum(bytes(header)) == cksum
+    # every journal block is marked allocated in the bitmap
+    bitmap = raw[hw.BLOCK_BYTES:2 * hw.BLOCK_BYTES]
+    for block in range(info_block, jstart + size // hw.BLOCK_BYTES):
+        assert bitmap[block // 8] & (0x80 >> (block % 8))
+
+
+def test_journal_size_validation() -> None:
+    with pytest.raises(hw.HfsWriteError, match="journal size"):
+        hw.VolumeBuilder(64 * MIB, journal_bytes=4096)
+    with pytest.raises(hw.HfsWriteError, match="journal size"):
+        hw.VolumeBuilder(64 * MIB, journal_bytes=(1 << 20) + 1)
+
+
+def test_device_block_size_round_trip(tmp_path: Path) -> None:
+    bb = hw.DEVICE_BLOCK_BYTES
+    b = hw.VolumeBuilder(64 * MIB, "Data", journal_bytes=hw.DEFAULT_JOURNAL_BYTES, block_bytes=bb)
+    b.add_dir("/mobile", 0o755, 501, 501)
+    b.add_file("/mobile/notes.txt", b"hello world\n" * 3000, 0o640, 501, 20)
+    for i in range(400):
+        b.add_file(f"/mobile/f{i:03d}", bytes([i % 256]) * (i + 1))
+    path = _build(tmp_path, b)
+    raw = path.read_bytes()
+    assert struct.unpack_from(">I", raw, hw.HEADER_OFFSET + 40)[0] == bb
+    with hfsplus.Volume(str(path)) as vol:
+        assert vol.block_size == bb
+        assert vol.read_file(vol.resolve("/mobile/notes.txt")) == b"hello world\n" * 3000
+        assert vol.read_file(vol.resolve("/mobile/f399")) == bytes([399 % 256]) * 400
+        journal = vol.lookup(hw.ROOT_CNID, ".journal")
+        assert journal is not None and journal.data.size == hw.DEFAULT_JOURNAL_BYTES
+    # every b-tree node is one block, as on apple's volumes
+    for fork_off in (192, 272):
+        start = struct.unpack_from(">I", raw, hw.HEADER_OFFSET + fork_off + 16)[0]
+        node_size = struct.unpack_from(">H", raw, start * bb + 14 + 18)[0]
+        assert node_size == bb
+
+
+def test_block_size_validation() -> None:
+    with pytest.raises(hw.HfsWriteError, match="block size"):
+        hw.VolumeBuilder(64 * MIB, block_bytes=6144)
+    with pytest.raises(hw.HfsWriteError, match="multiple of the block size"):
+        hw.VolumeBuilder(64 * MIB + 4096, block_bytes=8192)

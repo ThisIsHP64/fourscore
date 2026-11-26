@@ -1,8 +1,9 @@
 """hfsx volume writer: formats a fresh case sensitive volume and fills it from a template.
 
 this is the offline stand-in for what a real restore does on the device (newfs_hfs, then a
-copy of the rootfs var template). the result is a plain, non journaled hfsx volume with
-one contiguous extent per file, so every structure can be laid out in a single pass.
+copy of the rootfs var template). the result is an hfsx volume, optionally journaled like the
+device's own data volume, with one contiguous extent per file, so every structure can be laid
+out in a single pass.
 output is a list of regions that are written into a sparse file, since a data volume is
 mostly free space.
 """
@@ -17,8 +18,14 @@ from pathlib import Path
 
 from . import hfsplus
 
+# default allocation block and b-tree node size; the builder can use larger ones (the
+# device's data volume matches the 8 KiB flash sector, see DEVICE_BLOCK_BYTES)
 BLOCK_BYTES = 4096
 NODE_BYTES = 4096
+# apple's 5.1.1 volumes use 8 KiB blocks and 8 KiB nodes in every b-tree, the size of one ftl
+# sector. with 4 KiB blocks the guest kernel set jhdr_size to 4 KiB and, after an unclean stop,
+# failed the journal replay with a silent EINVAL so /var never mounted; 8 KiB blocks replay
+DEVICE_BLOCK_BYTES = 8192
 HEADER_OFFSET = 1024
 VOLUME_HEADER_BYTES = 512
 # 2012-05-07, the 5.1.1 release day, keeps images reproducible instead of using the wall clock
@@ -42,12 +49,34 @@ NODE_DESC_BYTES = 14
 HEADER_REC_BYTES = 106
 USER_REC_BYTES = 128
 MAP_OFFSET = NODE_DESC_BYTES + HEADER_REC_BYTES + USER_REC_BYTES
-MAP_BITS_MAX = (NODE_BYTES - MAP_OFFSET - 8) * 8
+
+
+def map_bits_max(node: int = NODE_BYTES) -> int:
+    """nodes a header node's map record can describe, more would need map nodes."""
+    return (node - MAP_OFFSET - 8) * 8
+
+
+MAP_BITS_MAX = map_bits_max()
 
 FLAG_FILE_THREAD = 0x0002
 FLAG_FOLDER_COUNT = 0x0010
 VOL_ATTR_UNMOUNTED = 0x0100
+VOL_ATTR_JOURNALED = 0x2000
 MOUNT_VERSION = b"10.0"
+JOURNALED_MOUNT_VERSION = b"HFSJ"
+
+# journal layout copied from the 5.1.1 root filesystem: an info block naming an in volume
+# journal whose header is little endian (the device's native order), 512 byte header and
+# 32 KiB block lists, and an 8 MiB journal (newfs_hfs's size for small volumes)
+DEFAULT_JOURNAL_BYTES = 8 << 20
+JOURNAL_INFO_IN_FS = 0x1
+JOURNAL_MAGIC = 0x4A4E4C78
+JOURNAL_ENDIAN = 0x12345678
+JOURNAL_HEADER_BYTES = 512
+JOURNAL_BLHDR_BYTES = 0x8000
+# the checksum covers the header up to, not including, the sequence number
+JOURNAL_CKSUM_BYTES = 44
+JOURNAL_FINDER_INFO = b"jrnlhfs+" + struct.pack(">H", 0x5000)
 DATA_CLUMP_BYTES = 0x10000
 
 REC_FOLDER_THREAD = 3
@@ -78,6 +107,9 @@ class _Item:
     subdirs: int = 0
     start_block: int = 0
     blocks: int = 0
+    # set for files whose extent is laid out by the builder instead of holding data
+    reserved_bytes: int = 0
+    finder_info: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -133,9 +165,27 @@ def _file_record(item: _Item, when: int) -> bytes:
     user_info = bytearray(16)
     if item.is_symlink:
         user_info[0:8] = b"slnkrhap"
-    size = len(item.data)
+    user_info[:len(item.finder_info)] = item.finder_info
+    size = item.reserved_bytes or len(item.data)
     return (head + _bsd(item.uid, item.gid, item.mode) + bytes(user_info) + bytes(16) + bytes(8)
             + _fork(size, 0, item.start_block, item.blocks) + _fork(0, 0, 0, 0))
+
+
+def journal_checksum(header: bytes) -> int:
+    """xnu's calc_checksum over the journal header with its checksum field zeroed."""
+    cksum = 0
+    for byte in header[:JOURNAL_CKSUM_BYTES]:
+        cksum = ((cksum << 8) ^ (cksum + byte)) & 0xFFFFFFFF
+    return ~cksum & 0xFFFFFFFF
+
+
+def journal_header(size: int) -> bytes:
+    """an empty journal: start equals end, both just past the header."""
+    buf = bytearray(JOURNAL_HEADER_BYTES)
+    struct.pack_into("<IIQQQIII", buf, 0, JOURNAL_MAGIC, JOURNAL_ENDIAN, JOURNAL_HEADER_BYTES,
+                     JOURNAL_HEADER_BYTES, size, JOURNAL_BLHDR_BYTES, 0, JOURNAL_HEADER_BYTES)
+    struct.pack_into("<I", buf, 36, journal_checksum(bytes(buf)))
+    return bytes(buf)
 
 
 def _thread_record(kind: int, parent: int, name: str) -> bytes:
@@ -143,17 +193,17 @@ def _thread_record(kind: int, parent: int, name: str) -> bytes:
     return struct.pack(">hhIH", kind, 0, parent, len(units) // 2) + units
 
 
-def _pack(records: list[bytes]) -> list[list[bytes]]:
+def _pack(records: list[bytes], node: int) -> list[list[bytes]]:
     """splits already padded records into nodes in order, filling each node as far as it goes."""
     nodes: list[list[bytes]] = []
     cur: list[bytes] = []
     used = NODE_DESC_BYTES + 2
     for rec in records:
         need = len(rec) + 2
-        if cur and used + need > NODE_BYTES:
+        if cur and used + need > node:
             nodes.append(cur)
             cur, used = [], NODE_DESC_BYTES + 2
-        if used + need > NODE_BYTES:
+        if used + need > node:
             raise HfsWriteError("record does not fit in a node")
         cur.append(rec)
         used += need
@@ -162,8 +212,8 @@ def _pack(records: list[bytes]) -> list[list[bytes]]:
     return nodes
 
 
-def _node(kind: int, height: int, flink: int, blink: int, records: list[bytes]) -> bytes:
-    buf = bytearray(NODE_BYTES)
+def _node(kind: int, height: int, flink: int, blink: int, records: list[bytes], node: int) -> bytes:
+    buf = bytearray(node)
     struct.pack_into(">IIbBHH", buf, 0, flink, blink, kind, height, len(records), 0)
     off = NODE_DESC_BYTES
     offsets = []
@@ -173,24 +223,25 @@ def _node(kind: int, height: int, flink: int, blink: int, records: list[bytes]) 
         off += len(rec)
     offsets.append(off)
     for i, value in enumerate(offsets):
-        struct.pack_into(">H", buf, NODE_BYTES - 2 * (i + 1), value)
+        struct.pack_into(">H", buf, node - 2 * (i + 1), value)
     return bytes(buf)
 
 
 def _header_node(depth: int, root: int, leaf_records: int, first: int, last: int, total: int,
-                 used: int, max_key: int, clump: int, compare: int, attributes: int) -> bytes:
-    if total > MAP_BITS_MAX:
+                 used: int, max_key: int, clump: int, compare: int, attributes: int,
+                 node: int = NODE_BYTES) -> bytes:
+    if total > map_bits_max(node):
         raise HfsWriteError("b-tree needs map nodes, which the writer does not support")
-    buf = bytearray(NODE_BYTES)
+    buf = bytearray(node)
     struct.pack_into(">IIbBHH", buf, 0, 0, 0, hfsplus.NODE_HEADER, 0, 3, 0)
     struct.pack_into(">HIIIIHHIIHIBBI", buf, NODE_DESC_BYTES, depth, root, leaf_records, first, last,
-                     NODE_BYTES, max_key, total, total - used, 0, clump, 0, compare, attributes)
+                     node, max_key, total, total - used, 0, clump, 0, compare, attributes)
     bitmap = bytearray((total + 7) // 8)
     for i in range(used):
         bitmap[i // 8] |= 0x80 >> (i % 8)
     buf[MAP_OFFSET:MAP_OFFSET + len(bitmap)] = bitmap
-    for i, value in enumerate((NODE_DESC_BYTES, NODE_DESC_BYTES + HEADER_REC_BYTES, MAP_OFFSET, NODE_BYTES - 8)):
-        struct.pack_into(">H", buf, NODE_BYTES - 2 * (i + 1), value)
+    for i, value in enumerate((NODE_DESC_BYTES, NODE_DESC_BYTES + HEADER_REC_BYTES, MAP_OFFSET, node - 8)):
+        struct.pack_into(">H", buf, node - 2 * (i + 1), value)
     return bytes(buf)
 
 
@@ -215,23 +266,25 @@ def _first_key(rec: bytes) -> bytes:
     return rec[:2 + struct.unpack_from(">H", rec, 0)[0]]
 
 
-def _build_tree(entries: list[tuple[bytes, bytes]], total_nodes: int, clump: int) -> _Tree:
+def _build_tree(entries: list[tuple[bytes, bytes]], total_nodes: int, clump: int,
+                node: int = NODE_BYTES) -> _Tree:
     """entries are (key with length prefix, record body) in key order."""
-    leaves = _pack([_pad(key) + body for key, body in entries])
+    leaves = _pack([_pad(key) + body for key, body in entries], node)
     body_nodes: list[bytes] = []
     for i, recs in enumerate(leaves):
         number = 1 + i
-        body_nodes.append(_node(-1, 1, number + 1 if i + 1 < len(leaves) else 0, number - 1 if i else 0, recs))
+        body_nodes.append(_node(-1, 1, number + 1 if i + 1 < len(leaves) else 0, number - 1 if i else 0, recs,
+                                node))
     level = [(_first_key(recs[0]), 1 + i) for i, recs in enumerate(leaves)]
     depth = 1
     while len(level) > 1:
         depth += 1
-        packed = _pack([_pad(key) + struct.pack(">I", child) for key, child in level])
+        packed = _pack([_pad(key) + struct.pack(">I", child) for key, child in level], node)
         base = 1 + len(body_nodes)
         next_level = []
         for i, recs in enumerate(packed):
             body_nodes.append(_node(0, depth, base + i + 1 if i + 1 < len(packed) else 0,
-                                    base + i - 1 if i else 0, recs))
+                                    base + i - 1 if i else 0, recs, node))
             next_level.append((_first_key(recs[0]), base + i))
         level = next_level
     used = 1 + len(body_nodes)
@@ -240,23 +293,39 @@ def _build_tree(entries: list[tuple[bytes, bytes]], total_nodes: int, clump: int
     root = level[0][1]
     header = _header_node(depth, root, len(entries), 1, len(leaves), total_nodes, used,
                           MAX_KEY_BYTES_CATALOG, clump, KEY_COMPARE_BINARY,
-                          ATTR_BIG_KEYS | ATTR_VARIABLE_INDEX_KEYS)
+                          ATTR_BIG_KEYS | ATTR_VARIABLE_INDEX_KEYS, node)
     return _Tree([header] + body_nodes, depth, root, 1, len(leaves), len(entries))
 
 
 class VolumeBuilder:
-    """collects folders, files and symlinks, then lays the whole volume out."""
+    """collects folders, files and symlinks, then lays the whole volume out.
 
-    def __init__(self, size_bytes: int, name: str = "Data", timestamp: int = FIXED_TIMESTAMP) -> None:
-        if size_bytes % BLOCK_BYTES or size_bytes < 256 * BLOCK_BYTES:
-            raise HfsWriteError("volume size must be a multiple of 4096 bytes and at least 1 MiB")
+    block_bytes sets both the allocation block and the b-tree node size, as apple's volumes do."""
+
+    def __init__(self, size_bytes: int, name: str = "Data", timestamp: int = FIXED_TIMESTAMP,
+                 journal_bytes: int = 0, block_bytes: int = BLOCK_BYTES) -> None:
+        if block_bytes < 4096 or block_bytes & (block_bytes - 1) or block_bytes > 65536:
+            raise HfsWriteError("block size must be a power of two from 4096 to 65536 bytes")
+        if size_bytes % block_bytes or size_bytes < max(256 * block_bytes, 1 << 20):
+            raise HfsWriteError("volume size must be a multiple of the block size and at least 1 MiB")
+        if journal_bytes < 0 or journal_bytes % block_bytes or (journal_bytes and journal_bytes < (1 << 20)):
+            raise HfsWriteError("journal size must be 0 or a multiple of the block size of at least 1 MiB")
         _check_name(name)
+        self.block = block_bytes
         self.size = size_bytes
         self.name = name
         self.timestamp = timestamp
         self._items: dict[str, _Item] = {}
         self._root = _Item(ROOT_CNID, ROOT_PARENT_CNID, name, S_IFDIR | 0o755, 0, 0, True)
         self._next_cnid = FIRST_USER_CNID
+        self._journal: tuple[_Item, _Item] | None = None
+        if journal_bytes:
+            # added first so they take ids 16 and 17, as newfs_hfs leaves them
+            journal = self._add(".journal", 0, 0, 0, is_dir=False)
+            info = self._add(".journal_info_block", 0, 0, 0, is_dir=False)
+            journal.reserved_bytes, info.reserved_bytes = journal_bytes, block_bytes
+            journal.finder_info = info.finder_info = JOURNAL_FINDER_INFO
+            self._journal = (journal, info)
 
     def set_root_attrs(self, mode: int, uid: int, gid: int) -> None:
         self._root.mode = S_IFDIR | (mode & PERM_MASK)
@@ -310,62 +379,78 @@ class VolumeBuilder:
         return entries
 
     def build(self) -> HfsxImage:
-        total_blocks = self.size // BLOCK_BYTES
+        bb = self.block
+        total_blocks = self.size // bb
         bitmap_bytes = (total_blocks + 7) // 8
-        alloc_blocks = -(-bitmap_bytes // BLOCK_BYTES)
+        alloc_blocks = -(-bitmap_bytes // bb)
         alloc_start = 1
         extents_start = alloc_start + alloc_blocks
         catalog_start = extents_start + EXTENTS_NODES
         entries = self._catalog_entries()
-        needed = len(_build_tree(entries, MAP_BITS_MAX, 0).nodes)
+        needed = len(_build_tree(entries, map_bits_max(bb), 0, bb).nodes)
         catalog_nodes = max(CATALOG_MIN_NODES, needed * 2)
         data_start = catalog_start + catalog_nodes
 
         cursor = data_start
+        if self._journal is not None:
+            for item in (self._journal[1], self._journal[0]):
+                item.start_block = cursor
+                item.blocks = item.reserved_bytes // bb
+                cursor += item.blocks
         for item in self._items.values():
             if item.is_dir or not item.data:
                 continue
             item.start_block = cursor
-            item.blocks = -(-len(item.data) // BLOCK_BYTES)
+            item.blocks = -(-len(item.data) // bb)
             cursor += item.blocks
         if cursor >= total_blocks - 1:
             raise HfsWriteError("contents do not fit in the volume")
         # file records now carry their extents, so the entries are rebuilt before packing
-        tree = _build_tree(self._catalog_entries(), catalog_nodes, catalog_nodes * NODE_BYTES)
+        tree = _build_tree(self._catalog_entries(), catalog_nodes, catalog_nodes * bb, bb)
 
         regions: list[tuple[int, bytes]] = []
-        regions.append((catalog_start * BLOCK_BYTES, b"".join(tree.nodes)))
+        regions.append((catalog_start * bb, b"".join(tree.nodes)))
         extents_header = _header_node(0, 0, 0, 0, 0, EXTENTS_NODES, 1, MAX_KEY_BYTES_EXTENTS,
-                                      EXTENTS_NODES * NODE_BYTES, 0, ATTR_BIG_KEYS)
-        regions.append((extents_start * BLOCK_BYTES, extents_header))
+                                      EXTENTS_NODES * bb, 0, ATTR_BIG_KEYS, bb)
+        regions.append((extents_start * bb, extents_header))
         for item in self._items.values():
-            if item.blocks:
-                regions.append((item.start_block * BLOCK_BYTES, item.data))
+            if item.blocks and item.data:
+                regions.append((item.start_block * bb, item.data))
+        attributes, mount_version, info_block = VOL_ATTR_UNMOUNTED, MOUNT_VERSION, 0
+        if self._journal is not None:
+            journal, info = self._journal
+            jib = bytearray(bb)
+            struct.pack_into(">I", jib, 0, JOURNAL_INFO_IN_FS)
+            struct.pack_into(">QQ", jib, 36, journal.start_block * bb, journal.reserved_bytes)
+            regions.append((info.start_block * bb, bytes(jib)))
+            regions.append((journal.start_block * bb, journal_header(journal.reserved_bytes)))
+            attributes |= VOL_ATTR_JOURNALED
+            mount_version, info_block = JOURNALED_MOUNT_VERSION, info.start_block
 
-        bitmap = bytearray(alloc_blocks * BLOCK_BYTES)
+        bitmap = bytearray(alloc_blocks * bb)
         used_blocks = cursor + 1
         for block in range(cursor):
             bitmap[block // 8] |= 0x80 >> (block % 8)
         last = total_blocks - 1
         bitmap[last // 8] |= 0x80 >> (last % 8)
-        regions.append((alloc_start * BLOCK_BYTES, bytes(bitmap)))
+        regions.append((alloc_start * bb, bytes(bitmap)))
 
         files = sum(1 for i in self._items.values() if not i.is_dir)
         folders = sum(1 for i in self._items.values() if i.is_dir)
         header = bytearray(VOLUME_HEADER_BYTES)
-        struct.pack_into(">2sHII", header, 0, b"HX", 5, VOL_ATTR_UNMOUNTED, struct.unpack(">I", MOUNT_VERSION)[0])
-        struct.pack_into(">IIII", header, 12, 0, self.timestamp, self.timestamp, 0)
+        struct.pack_into(">2sHI4s", header, 0, b"HX", 5, attributes, mount_version)
+        struct.pack_into(">IIII", header, 12, info_block, self.timestamp, self.timestamp, 0)
         struct.pack_into(">II", header, 28, self.timestamp, files)
-        struct.pack_into(">IIIIIIII", header, 36, folders, BLOCK_BYTES, total_blocks,
+        struct.pack_into(">IIIIIIII", header, 36, folders, bb, total_blocks,
                          total_blocks - used_blocks, cursor, DATA_CLUMP_BYTES, DATA_CLUMP_BYTES,
                          self._next_cnid)
         struct.pack_into(">IQ", header, 68, 1, 1)
         # the last two finder info words carry a stable volume id
         header[104:112] = uuid.uuid5(uuid.NAMESPACE_OID, f"fourscore-volume-{self.name}").bytes[:8]
-        header[112:192] = _fork(alloc_blocks * BLOCK_BYTES, BLOCK_BYTES, alloc_start, alloc_blocks)
-        header[192:272] = _fork(EXTENTS_NODES * NODE_BYTES, EXTENTS_NODES * NODE_BYTES, extents_start,
+        header[112:192] = _fork(alloc_blocks * bb, bb, alloc_start, alloc_blocks)
+        header[192:272] = _fork(EXTENTS_NODES * bb, EXTENTS_NODES * bb, extents_start,
                                 EXTENTS_NODES)
-        header[272:352] = _fork(catalog_nodes * NODE_BYTES, catalog_nodes * NODE_BYTES, catalog_start,
+        header[272:352] = _fork(catalog_nodes * bb, catalog_nodes * bb, catalog_start,
                                 catalog_nodes)
         regions.append((HEADER_OFFSET, bytes(header)))
         regions.append((self.size - HEADER_OFFSET, bytes(header)))
@@ -386,6 +471,7 @@ def populate_from_template(builder: VolumeBuilder, src: hfsplus.Volume, template
             builder.add_file(path, src.read_file(entry), perm, entry.uid, entry.gid)
 
 
-def format_empty(size_bytes: int, name: str = "Data") -> HfsxImage:
-    return VolumeBuilder(size_bytes, name).build()
+def format_empty(size_bytes: int, name: str = "Data", journal_bytes: int = 0,
+                 block_bytes: int = BLOCK_BYTES) -> HfsxImage:
+    return VolumeBuilder(size_bytes, name, journal_bytes=journal_bytes, block_bytes=block_bytes).build()
 

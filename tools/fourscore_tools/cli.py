@@ -16,7 +16,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
+               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -104,7 +104,8 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                          disabled_daemons: list[str] | None = None,
                          file_patches: list[str] | None = None,
                          configd_quiet: bool = False, data_files: list[str] | None = None,
-                         boot_job: list[str] | None = None) -> lwvm.LwvmSource:
+                         boot_job: list[str] | None = None,
+                         data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES) -> lwvm.LwvmSource:
     """patches a copy of the root filesystem and formats a data volume from its var template."""
     system = work / "system.hfs"
     shutil.copyfile(rootfs_path, system)
@@ -129,7 +130,10 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
         hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, {"UserName": "root"})
     data_image: Path | None = None
     if data_size:
-        builder = hfsplus_writer.VolumeBuilder(data_size)
+        # journaled like the device's own data volume, so an emulator stop that skips the guest's
+        # unmount is replayed at the next mount instead of leaving /var dirty and unmountable
+        builder = hfsplus_writer.VolumeBuilder(data_size, journal_bytes=data_journal_bytes,
+                                               block_bytes=hfsplus_writer.DEVICE_BLOCK_BYTES)
         with hfsplus.Volume(str(system)) as vol:
             hfsplus_writer.populate_from_template(builder, vol, VAR_TEMPLATE)
         if store is not None:
@@ -197,7 +201,8 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
                                           not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
                                           args.springboard_root, args.disable_daemon, args.patch_file,
                                           args.configd_quiet_without_wifi, args.data_file,
-                                          shlex.split(args.boot_job) if args.boot_job else None)
+                                          shlex.split(args.boot_job) if args.boot_job else None,
+                                          int(args.data_journal_mib) << 20)
         else:
             payload = args.payload.read_bytes() if args.payload else b""
             source = yaftl.BytesSource(payload or bytes(nandimg.PAGE_BYTES))
@@ -509,6 +514,47 @@ def cmd_sgx_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """boots the phone in a window; the nand image persists between runs unless --ephemeral."""
+    state_dir = Path(args.state_dir)
+    if args.reset and args.ephemeral:
+        print("error: --reset and --ephemeral exclude each other", file=sys.stderr)
+        return 1
+    extra = list(args.qemu_args)
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+
+    shown = [-1]
+
+    def report(done: int, total: int) -> None:
+        # small extents call back many times per mebibyte, so print only whole percent steps
+        pct = done * 100 // max(total, 1)
+        if pct == shown[0]:
+            return
+        shown[0] = pct
+        print(f"\rcopying base image: {pct}% of {total >> 20} MiB", end="", file=sys.stderr, flush=True)
+
+    try:
+        if args.ephemeral:
+            nand = Path(args.base)
+        else:
+            nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=args.reset, progress=report)
+            if fresh:
+                print(f"\ncreated persistent nand image {nand} from {args.base}", file=sys.stderr)
+            else:
+                print(f"using persistent nand image {nand}", file=sys.stderr)
+        cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
+                                  ephemeral=args.ephemeral, display=args.display,
+                                  qmp=Path(args.qmp) if args.qmp else None, extra=extra)
+        status = launch.run(cfg)
+    except launch.LaunchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if status != 0:
+        print(f"qemu exited with status {status}, see {state_dir / 'qemu.log'}", file=sys.stderr)
+    return 0 if status == 0 else 1
+
+
 def cmd_sgx_regress(args: argparse.Namespace) -> int:
     """replays every job in a directory and compares each frame with the golden hashes kept beside them."""
     try:
@@ -626,6 +672,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="raw logical image served as ftl pages (default: one zero page)")
     p.add_argument("--data-size", type=float, default=1.0,
                    help="size of the formatted data volume in GiB (default 1, the partition is 13.4)")
+    p.add_argument("--data-journal-mib", type=int, default=hfsplus_writer.DEFAULT_JOURNAL_BYTES >> 20,
+                   help="journal size of the data volume in MiB, 0 for no journal (default 8, as on the device)")
     p.add_argument("--no-data-volume", action="store_true",
                    help="leave the data partition unformatted")
     p.add_argument("--no-keybag", action="store_true",
@@ -818,6 +866,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--interval", type=float, default=0.3)
     p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
     p.set_defaults(func=cmd_watch)
+    p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
+    p.add_argument("--base", default=str(launch.DEFAULT_BASE),
+                   help="built nand image the persistent copy starts from (default firmware/nand-ad.img)")
+    p.add_argument("--state-dir", default=str(launch.DEFAULT_STATE_DIR),
+                   help="directory for the persistent nand.img and run logs (default firmware/state)")
+    p.add_argument("--reset", action="store_true",
+                   help="discard the persistent image and start again from the base image (erases the phone)")
+    p.add_argument("--ephemeral", action="store_true",
+                   help="boot the base image with writes discarded at exit, the persistent image is untouched")
+    p.add_argument("--bundle", default=str(launch.DEFAULT_BUNDLE), help="boot bundle from kernel-prep")
+    p.add_argument("--qemu", default=str(launch.DEFAULT_QEMU), help="qemu-system-arm binary")
+    p.add_argument("--display", default="sdl", choices=("sdl", "none"),
+                   help="sdl opens a window (default), none runs headless")
+    p.add_argument("--qmp", default=None, metavar="SOCKET",
+                   help="also serve qmp on this unix socket path (at most 107 bytes) for scripted input")
+    p.add_argument("qemu_args", nargs=argparse.REMAINDER,
+                   help="extra qemu arguments after --, such as -- -d unimp")
+    p.set_defaults(func=cmd_run)
     args = parser.parse_args(argv)
     try:
         result: int = args.func(args)

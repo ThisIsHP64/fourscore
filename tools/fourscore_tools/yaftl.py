@@ -13,7 +13,7 @@ from typing import Protocol
 
 from .nandcrypto import FlashWriter, PageKey
 from .nandimg import PAGE_BYTES
-from .vsvfl import CONTROL_BLOCKS, PAGES_PER_SUBLK, USABLE_BLOCKS, virtual_to_physical
+from .vsvfl import CONTROL_BLOCKS, PAGES_PER_SUBLK, RESERVED_VIRTUAL_BLOCKS, USABLE_BLOCKS, virtual_to_physical
 
 P = PAGES_PER_SUBLK
 # the last page of every block holds its btoc, so data pages per block is one less
@@ -24,8 +24,9 @@ EMPTY32 = 0xFFFFFFFF
 NUM_BLOCKS = USABLE_BLOCKS
 NUM_I_BLOCKS = 3
 NUM_CACHES = 10
-# virtual blocks 0 to 15 overlap the boot area and vfl ring, so the ftl never uses them
-FIRST_FTL_BLOCK = 16
+# virtual blocks 0 to 15 lie over the boot area and vfl ring; the vfl remaps them into its spare
+# pool (vsvfl.RESERVED_VIRTUAL_BLOCKS), and the builder still leaves them out of every ftl list
+FIRST_FTL_BLOCK = RESERVED_VIRTUAL_BLOCKS
 CTRL_PAGES = 10
 INDEX_BLOCK = 19
 FIRST_USER_BLOCK = 20

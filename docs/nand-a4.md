@@ -673,7 +673,7 @@ Virtual block allocation (builder choice **(I)**; the only hard requirements are
 | 20 to `20 + B - 1`, `B = ceil(N / U)` | User blocks, filled in order | all but the last `0x01` (ALLOCATED, closed with BTOC); the last `0x04` (GC, open) |
 | remaining up to `numBlocks - 1` | Free, erased, never written | `0xFF` |
 
-Why 0 to 15 must be avoided: virtual block `v` maps to physical blocks `2v` and `2v+1` on all CEs (5.3) and no offset is applied (`vsvfl.c:197-217`; Python `vsvfl.py:179-188`, working on real dumps). Whether Apple's driver deliberately treats those blocks as reserved is not known from the sources (open questions); leaving them out of any FTL list and marking their status `0` is the conservative choice. The Python and openiboot restore paths would otherwise erase them (`yaftl.c:1365-1370`).
+Why 0 to 15 must be avoided: virtual block `v` maps to physical blocks `2v` and `2v+1` on all CEs (5.3) and no offset is applied (`vsvfl.c:197-217`; Python `vsvfl.py:179-188`, working on real dumps). Apple's driver does **not** treat them as reserved (measured, session 56 in `kernel-boot.md`): after an unclean stop its restore erases every virtual block without a readable yaftl page, boot area and VFL ring included. Leaving them out of the FTL lists is not enough; the builder now also retires physical blocks 0 to 31 through the VFL bad block pool map (5.6), so the FTL's virtual blocks 0 to 15 resolve to spare pool blocks 1900 to 1915.
 
 LPN to VPN: `vpn(i) = (20 + i / U) * P + (i % U)`. Page `i % U` of block `20 + i / U` carries `lpn = i`.
 

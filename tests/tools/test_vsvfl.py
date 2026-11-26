@@ -49,12 +49,23 @@ def test_virtual_to_physical_examples_from_the_spec() -> None:
         8: (0, 0, 1), 1023: (3, 1, 127),
         1024: (0, 2, 0), 1028: (0, 3, 0),
     }
+    # virtual blocks below RESERVED_VIRTUAL_BLOCKS are retired, so the spec's formula is
+    # checked from the first block the ftl really uses, 2 * 16 physical blocks further on
+    base = vsvfl.RESERVED_VIRTUAL_BLOCKS * vsvfl.PAGES_PER_SUBLK
+    shift = 2 * vsvfl.RESERVED_VIRTUAL_BLOCKS
     for vpn, (ce, block, page) in cases.items():
-        loc = vsvfl.virtual_to_physical(vpn)
-        assert (loc.ce, loc.block, loc.page) == (ce, block, page), vpn
-    assert vsvfl.virtual_to_physical(4).row == 128
-    assert vsvfl.virtual_to_physical(1023).row == 255
-    assert vsvfl.virtual_to_physical(1028).row == 384
+        loc = vsvfl.virtual_to_physical(base + vpn)
+        assert (loc.ce, loc.block, loc.page) == (ce, block + shift, page), vpn
+    assert vsvfl.virtual_to_physical(base + 4).row == 128 * (shift + 1)
+    assert vsvfl.virtual_to_physical(base + 1023).row == 128 * (shift + 1) + 127
+    assert vsvfl.virtual_to_physical(base + 1028).row == 128 * (shift + 3)
+
+
+def test_virtual_to_physical_follows_the_reserved_remap() -> None:
+    for vblock in range(vsvfl.RESERVED_VIRTUAL_BLOCKS):
+        for plane in range(2):
+            loc = vsvfl.virtual_to_physical(vblock * vsvfl.PAGES_PER_SUBLK + plane * vsvfl.NUM_CE)
+            assert loc.block == 2 * (vsvfl.USABLE_BLOCKS + vblock) + plane
 
 
 def test_virtual_to_physical_rejects_out_of_range() -> None:
@@ -75,9 +86,49 @@ def test_vfl_context_fields_and_checksum() -> None:
     assert struct.unpack_from("<I", ctx, 0x6DA)[0] == 0x100014
     assert struct.unpack_from("<I", ctx, 0x7F4)[0] == 2
     pool = struct.unpack_from("<820H", ctx, 0x26)
-    assert set(pool) == {0xFFF0}
+    per_bank = vsvfl.BLOCKS_PER_BANK_VFL - 1900
+    assert pool[:16] == tuple(range(0, 32, 2)) and pool[per_bank:per_bank + 16] == tuple(range(1, 32, 2))
+    assert set(pool[16:per_bank]) == set(pool[per_bank + 16:]) == {0xFFF0}
+    assert struct.unpack_from("<H", ctx, 0x14)[0] == 32 and ctx[0x16:0x1A] == bytes([16, 16, 0, 0])
     c1, c2 = struct.unpack_from("<II", ctx, 0x7F8)
     assert (c1, c2) == vsvfl.vfl_checksums(ctx)
+
+
+def _reference_remap(ctx: bytes) -> dict[int, int]:
+    """the bad block map vsvfl builds at open and resolves in remap_block (vsvfl.c:160-195, 1009-1037)."""
+    start = struct.unpack_from("<H", ctx, 0x698)[0]
+    per_bank = vsvfl.BLOCKS_PER_BANK_VFL - start
+    pool = struct.unpack_from("<820H", ctx, 0x26)
+    remap: dict[int, int] = {}
+    for slot in range(vsvfl.BANKS_PER_CE * per_bank):
+        entry = pool[slot]
+        if entry == 0xFFF0:
+            continue
+        assert entry < ni.BLOCKS_PER_CHIP
+        bank, vblock = slot // per_bank, start + slot % per_bank
+        remap[entry] = 2 * vblock + bank
+    return remap
+
+
+def test_reserved_blocks_never_reach_the_ftl() -> None:
+    remap = _reference_remap(vsvfl.build_vfl_context())
+    # every physical block under ftl virtual blocks 0 to 15 is retired to a distinct spare
+    assert sorted(remap) == list(range(2 * vsvfl.RESERVED_VIRTUAL_BLOCKS))
+    spares = list(remap.values())
+    assert len(set(spares)) == len(spares)
+    assert all(2 * vsvfl.USABLE_BLOCKS <= s < vsvfl.SPECIAL_BLOCK for s in spares)
+    for vblock in range(vsvfl.USABLE_BLOCKS):
+        for bank in range(vsvfl.BANKS_PER_CE):
+            physical = remap.get(2 * vblock + bank, 2 * vblock + bank)
+            # the ftl's whole virtual space avoids the boot area, the ring and the special block
+            assert physical >= 2 * vsvfl.RESERVED_VIRTUAL_BLOCKS and physical != vsvfl.SPECIAL_BLOCK
+    # the ring itself stays in the range the vfl scans physically at open
+    assert all(b < 2 * vsvfl.RESERVED_VIRTUAL_BLOCKS for b in vsvfl.CTX_RING_BLOCKS)
+
+
+def test_reserved_pool_map_rejects_oversize() -> None:
+    with pytest.raises(ValueError):
+        vsvfl.reserved_pool_map(usable_blocks=vsvfl.BLOCKS_PER_BANK_VFL - 4, reserved_virtual=16)
 
 
 def test_special_page_layout() -> None:

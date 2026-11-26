@@ -1,0 +1,4 @@
+#!/bin/sh
+# boots the emulator in a window with a persistent nand image; arguments go to the run command (see --help)
+D=$(dirname "$(realpath "$0")")
+PYTHONPATH="$D/tools${PYTHONPATH:+:$PYTHONPATH}" exec "$D/.venv/bin/python" -m fourscore_tools.cli run "$@"

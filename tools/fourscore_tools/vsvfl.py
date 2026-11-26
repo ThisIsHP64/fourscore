@@ -33,6 +33,11 @@ FTL_TYPE_YAFTL = 2
 # the ftl sees this many virtual blocks per bank, and the spare pool starts right after
 USABLE_BLOCKS = 1900
 CONTROL_BLOCKS = (16, 17, 18)
+# ftl virtual blocks 0 to 15 sit on physical blocks 0 to 31 (boot partitions, vfl ring). yaftl's
+# restore after an unclean stop erases every virtual block it cannot read as its own, so these
+# physical blocks are listed as bad and remapped to spare pool blocks: the ftl then never reaches
+# them, while the partition scheme and the ring keep addressing them physically
+RESERVED_VIRTUAL_BLOCKS = 16
 
 MAGIC_SIGNATURE = b"NANDDRIVERSIGN\0\0"
 MAGIC_BBT = b"DEVICEINFOBBT\0\0\0"
@@ -57,7 +62,7 @@ class PhysLoc:
 
 
 def virtual_to_physical(vpn: int) -> PhysLoc:
-    """maps a virtual page number with an identity bad block remap (vsvfl.c:197)."""
+    """maps a virtual page number like vsvfl.c:197 plus remap_block for the retired blocks."""
     if vpn < 0:
         raise ValueError("negative virtual page number")
     bank = vpn % BANKS_TOTAL
@@ -65,6 +70,9 @@ def virtual_to_physical(vpn: int) -> PhysLoc:
     plane = (bank // NUM_CE) & 1
     vblock = vpn // PAGES_PER_SUBLK
     page = (vpn % PAGES_PER_SUBLK) // BANKS_TOTAL
+    if vblock < RESERVED_VIRTUAL_BLOCKS:
+        # retired by the context's pool map (reserved_pool_map), slot v of each bank
+        vblock += USABLE_BLOCKS
     block = 2 * vblock + plane
     if block >= BLOCKS_PER_CHIP:
         raise ValueError(f"virtual page {vpn} beyond the flash")
@@ -92,19 +100,41 @@ def vfl_checksums(body: bytes) -> tuple[int, int]:
     return (total + 0xAABBCCDD) & 0xFFFFFFFF, xored ^ 0xAABBCCDD
 
 
+def reserved_pool_map(usable_blocks: int = USABLE_BLOCKS,
+                      reserved_virtual: int = RESERVED_VIRTUAL_BLOCKS) -> tuple[list[int], list[int]]:
+    """pool map entries and per bank replacement counts that retire physical blocks
+    0 .. 2 * reserved_virtual - 1. slots fill in the order vsvfl_replace_bad_block uses
+    (vsvfl.c:497): bank b (the physical block's plane) at count + per_bank * b."""
+    per_bank = BLOCKS_PER_BANK_VFL - usable_blocks
+    if reserved_virtual > per_bank or BANKS_PER_CE * per_bank > POOL_MAP_ENTRIES:
+        raise ValueError("spare pool too small for the reserved blocks")
+    entries = [POOL_MAP_EMPTY] * POOL_MAP_ENTRIES
+    counts = [0] * BANKS_PER_CE
+    for pblock in range(2 * reserved_virtual):
+        bank = pblock % BANKS_PER_CE
+        entries[counts[bank] + per_bank * bank] = pblock
+        counts[bank] += 1
+    return entries, counts
+
+
 def build_vfl_context(usn_inc: int = 1, usn_dec: int = 0xFFFFFFFE,
                       control_blocks: tuple[int, ...] = CONTROL_BLOCKS,
-                      usable_blocks: int = USABLE_BLOCKS) -> bytes:
-    """a context for a defect free flash: empty remap pool, ring at blocks 16 to 19."""
+                      usable_blocks: int = USABLE_BLOCKS,
+                      reserved_virtual: int = RESERVED_VIRTUAL_BLOCKS) -> bytes:
+    """a context for a defect free flash: ring at blocks 16 to 19, and the physical blocks
+    under ftl virtual blocks 0 .. reserved_virtual - 1 remapped into the spare pool."""
     ctx = bytearray(CTX_BYTES)
     pool_blocks = BANKS_PER_CE * (BLOCKS_PER_BANK_VFL - usable_blocks)
+    entries, counts = reserved_pool_map(usable_blocks, reserved_virtual)
     struct.pack_into("<III", ctx, 0x000, usn_inc, usn_dec, FTL_TYPE_YAFTL)
     # next free ring page: eight copies were written, so the next write starts at page 8
     struct.pack_into("<HH", ctx, 0x00C, 0, CTX_COPIES)
     struct.pack_into("<H", ctx, 0x010, CTX_RING_BLOCKS[0])
+    struct.pack_into("<H", ctx, 0x014, sum(counts))
+    ctx[0x016:0x016 + len(counts)] = bytes(counts)
     struct.pack_into("<H", ctx, 0x01A, pool_blocks)
     struct.pack_into("<H", ctx, 0x01E, pool_blocks)
-    struct.pack_into(f"<{POOL_MAP_ENTRIES}H", ctx, 0x026, *([POOL_MAP_EMPTY] * POOL_MAP_ENTRIES))
+    struct.pack_into(f"<{POOL_MAP_ENTRIES}H", ctx, 0x026, *entries)
     struct.pack_into("<4H", ctx, 0x68E, *CTX_RING_BLOCKS)
     struct.pack_into("<HH", ctx, 0x696, usable_blocks, usable_blocks)
     padded = tuple(control_blocks) + (0xFFFF,) * (3 - len(control_blocks))

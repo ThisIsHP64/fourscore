@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from fourscore_tools import cli, launch
+
+
+def _sparse_file(path: Path, size: int, chunks: dict[int, bytes]) -> None:
+    with open(path, "wb") as f:
+        f.truncate(size)
+        for off, data in chunks.items():
+            f.seek(off)
+            f.write(data)
+
+
+def test_sparse_copy_keeps_content_and_holes(tmp_path: Path) -> None:
+    src = tmp_path / "base.img"
+    size = 64 << 20
+    chunks = {0: b"\xa5" * 4096, 32 << 20: b"meta" * 1024, size - 4096: b"\xff" * 4096}
+    _sparse_file(src, size, chunks)
+    dst = tmp_path / "copy.img"
+    seen: list[tuple[int, int]] = []
+    launch.sparse_copy(src, dst, lambda d, t: seen.append((d, t)))
+    assert dst.read_bytes() == src.read_bytes()
+    # the copy must stay sparse, far below its apparent size
+    assert os.stat(dst).st_blocks * 512 < size // 4
+    assert seen and seen[-1][0] == seen[-1][1]
+    assert not (tmp_path / "copy.img.partial").exists()
+
+
+def test_sparse_copy_all_hole(tmp_path: Path) -> None:
+    src = tmp_path / "empty.img"
+    _sparse_file(src, 1 << 20, {})
+    dst = tmp_path / "copy.img"
+    launch.sparse_copy(src, dst)
+    assert dst.stat().st_size == 1 << 20
+    assert dst.read_bytes() == bytes(1 << 20)
+
+
+def test_ensure_state_image_creates_once_and_resets(tmp_path: Path) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    state = tmp_path / "state"
+    image, fresh = launch.ensure_state_image(base, state)
+    assert fresh and image == state / launch.STATE_IMAGE_NAME
+    # guest writes land in the state image and survive the next launch
+    with open(image, "r+b") as f:
+        f.write(b"user")
+    again, fresh = launch.ensure_state_image(base, state)
+    assert again == image and not fresh
+    assert again.read_bytes()[:4] == b"user"
+    _, fresh = launch.ensure_state_image(base, state, reset=True)
+    assert fresh and image.read_bytes()[:4] == b"base"
+    assert base.read_bytes()[:4] == b"base"
+
+
+def test_ensure_state_image_missing_base(tmp_path: Path) -> None:
+    with pytest.raises(launch.LaunchError, match="not found"):
+        launch.ensure_state_image(tmp_path / "missing.img", tmp_path / "state")
+
+
+def test_ensure_state_image_rejects_directory(tmp_path: Path) -> None:
+    (tmp_path / "state" / launch.STATE_IMAGE_NAME).mkdir(parents=True)
+    with pytest.raises(launch.LaunchError, match="not a regular file"):
+        launch.ensure_state_image(tmp_path / "base.img", tmp_path / "state")
+
+
+def test_build_argv_window_shows_cursor(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path)
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-display") + 1] == "sdl,show-cursor=on"
+    drive = argv[argv.index("-drive") + 1]
+    assert drive == f"if=mtd,file={tmp_path / 'n.img'},format=raw"
+    assert "-qmp" not in argv
+
+
+def test_build_argv_ephemeral_headless_qmp(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, ephemeral=True, display="none", qmp=tmp_path / "s",
+                              extra=["-d", "unimp"])
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-display") + 1] == "none"
+    assert argv[argv.index("-drive") + 1].endswith(",snapshot=on")
+    assert argv[argv.index("-qmp") + 1] == f"unix:{tmp_path / 's'},server,nowait"
+    assert argv[-2:] == ["-d", "unimp"]
+
+
+def test_check_inputs_reports_missing_qemu(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b", nand=tmp_path / "n")
+    with pytest.raises(launch.LaunchError, match="qemu binary"):
+        launch.check_inputs(cfg)
+
+
+def test_check_inputs_long_qmp_path(tmp_path: Path) -> None:
+    for name in ("q", "b", "n"):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / "q").chmod(0o755)
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b", nand=tmp_path / "n",
+                              qmp=tmp_path / ("x" * 120))
+    with pytest.raises(launch.LaunchError, match="107 byte"):
+        launch.check_inputs(cfg)
+
+
+def test_cli_run_passes_extra_args_and_persists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+
+    def fake_run(cfg: launch.LaunchConfig) -> int:
+        captured.append(cfg)
+        return 0
+
+    monkeypatch.setattr(launch, "run", fake_run)
+    state = tmp_path / "state"
+    rc = cli.main(["run", "--base", str(base), "--state-dir", str(state), "--", "-d", "unimp"])
+    assert rc == 0
+    cfg = captured[0]
+    assert cfg.nand == state / launch.STATE_IMAGE_NAME and not cfg.ephemeral
+    assert cfg.extra == ["-d", "unimp"]
+    rc = cli.main(["run", "--base", str(base), "--state-dir", str(state), "--ephemeral"])
+    assert rc == 0 and captured[1].nand == base and captured[1].ephemeral
+
+
+def test_cli_run_rejects_reset_with_ephemeral(tmp_path: Path) -> None:
+    assert cli.main(["run", "--reset", "--ephemeral", "--state-dir", str(tmp_path)]) == 1

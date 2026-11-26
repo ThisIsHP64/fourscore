@@ -1023,3 +1023,54 @@ right lpn).
   `reset-returns-to-rom`, `spi/duplex-longer-than-fifo`); 90 pass.
 - Not done: multi finger, the real report ids 0xd0/0xa1/0xbf contents, edge cases at the screen border; activation
   check (does Setup reach the home screen) is next.
+
+## Session 56: persistent storage and the windowed launcher (2026-11-25)
+
+- `./fourscore` (repo root) runs `fourscore-tools run`: boots `firmware/boot-video4.fsb` in an SDL window with
+  `-display sdl,show-cursor=on`. SDL hides the host cursor whenever the guest pointer is absolute (our touch panel), and
+  the phone draws no cursor of its own; `show-cursor=on` turns `sdl_hide_cursor` into a no-op. Leaving the window at an
+  edge still ends the absolute grab as upstream does.
+- Persistence: `fmi.c` already writes guest programs and erases through to the backing file; earlier runs only lost
+  them because every script used `snapshot=on`. The launcher keeps a private copy, `firmware/state/nand.img`, made once
+  from the base image (`--base`, default `firmware/nand-ad.img`) with a hole preserving `SEEK_DATA`/`copy_file_range`
+  copy (2.1 GB of a 34.9 GB sparse file, a few seconds) and attaches it without a snapshot. `--reset` starts again
+  from the base, `--ephemeral` boots the base with `snapshot=on`, `--display none` and `--qmp SOCKET` serve scripts,
+  extra qemu arguments go after `--`. Logs (`uart0.log`, `uart1.log`, `qemu.log`) land in the state directory.
+  QEMU's raw image locking stops a second instance from opening the same state image.
+- Closing the window stops the guest without an unmount, like a battery pull (the guest's own power off hangs at the
+  spinner, see open items). Three image bugs made the next boot unmount-able; each was found by booting, quitting
+  through QMP and booting again, then reading the flash offline (newest usn per lpn, journal replayed by hand):
+  1. **Boot area wiped by the yaftl restore.** After an unclean stop yaftl logs `CXT is not valid . Performing full NAND
+     R/O restore` and, like openiboot's `YAFTL_Restore` (`yaftl.c:1355-1388`), erases every virtual block in which it
+     finds no readable page of its own. VSVFL maps virtual block `v` to physical `2v`, `2v+1` with no offset, so
+     virtual blocks 0 to 15 are the boot area (partition table, effaceable `plog`, `nvrm`) and the VFL ring: the trace
+     showed 13568 erases sweeping from row 0, the next boot logged `unable to read boot block` for every ce and the
+     effaceable lockers were gone. Apple's driver does not treat those blocks as reserved (the open question in
+     `nand-a4.md` 5.x). Fix: the VFL context retires physical blocks 0 to 31 on every ce through the bad block pool map
+     (`vsvfl.reserved_pool_map`: even blocks in plane 0 slots 0 to 15, odd in plane 1 slots 176 to 191,
+     `replaced_block_count` 16/16, `bad_block_count` 32), so `remap_block` sends ftl virtual blocks 0 to 15 to pool
+     blocks 1900 to 1915 while the partition scheme and the ring keep using the physical blocks directly (ring writes
+     never consult the bad block table, `vsvfl.c:374-410`). `vsvfl.virtual_to_physical` applies the same remap.
+  2. **Non journaled /var.** A dirty plain HFSX data volume fails `mount_hfs` with `Invalid argument` (xnu refuses a
+     read write mount of an unclean volume without a journal). `hfsplus_writer.VolumeBuilder(journal_bytes=...)` now
+     journals it the way the 5.1.1 rootfs is journaled: `.journal_info_block` (cnid 17, `kJIJournalInFSMask`, offset and
+     size) then `.journal` (cnid 16, 8 MiB), both mode 0, Finder info `jrnl`/`hfs+` flags 0x5000; little endian journal
+     header (magic `JNLx`, start = end = 512, blhdr 32 KiB, jhdr 512, xnu `calc_checksum` over the first 44 bytes,
+     checked against Apple's header); volume attributes add 0x2000, last mounted version `HFSJ`. The guest rewrites the
+     empty journal to its own `jhdr_size` on first mount. `nand-build --data-journal-mib N` (default 8, 0 = no journal).
+  3. **4 KiB blocks.** With 4 KiB allocation blocks the guest set `jhdr_size` 0x1000 and its replay of a non empty
+     journal failed with a silent EINVAL (no `jnl:` message). Splits that settled it: the same flash with the journal
+     replayed offline mounts both marked clean and left dirty, so data and content protection state were fine and only
+     the in kernel replay failed. Apple's volumes use 8 KiB blocks and 8 KiB nodes in all b-trees (one ftl sector);
+     `VolumeBuilder(block_bytes=...)` sets both and nand-build uses `DEVICE_BLOCK_BYTES` 8192. With that the replay
+     works.
+- `firmware/nand-ad.img` = the nand-ac recipe with all three fixes: `nand-build --out ../firmware/nand-ad.img --rootfs
+  ../firmware/rootfs/rootfs.hfs --keystore-seed 1 --keybagd-console --patch-file
+  /usr/libexec/lockdownd:b956:3ff471af:00bf00bf`. Verified: Setup walk to the home screen, QMP quit after 30 s, second
+  boot runs the yaftl restore, reads the partition table, replays the journal, mounts `/private/var` and shows the lock
+  screen; slide to unlock goes straight to the home screen.
+- Tooling: `-global s5l8930-fmi.trace-pages=on` now also logs erase triggers (cmd, address registers, decoded row) and
+  page programs (chip, row, first four data bytes), next to the existing page loads.
+- Open: the guest's own power off (hold power, slide) stops at the spinner with baseband mux errors and never reaches
+  `reboot`; the PMU RTC is not modelled, so the clock starts at 1969-12-31 16:00 every boot; qtest
+  `sgx/render-empty-scene` already fails at eec5d311 (1 render error), the other 102 pass.

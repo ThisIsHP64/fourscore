@@ -1,0 +1,166 @@
+"""launch the emulator in a window with a persistent nand image.
+
+the nand model writes guest flash programs and erases straight through to its
+backing file, so persistence only needs a private, writable copy of a built
+image: the base image stays pristine and can be rebuilt or reused for resets.
+"""
+from __future__ import annotations
+
+import errno
+import os
+import signal
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
+DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video4.fsb"
+DEFAULT_BASE = ROOT / "firmware" / "nand-ad.img"
+DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
+STATE_IMAGE_NAME = "nand.img"
+
+# copy in large slices so progress reports stay cheap on multi gigabyte images
+_COPY_CHUNK = 64 << 20
+
+
+class LaunchError(Exception):
+    """a user facing problem with the launch inputs or the state image."""
+
+
+def _data_extents(fd: int, size: int) -> list[tuple[int, int]]:
+    """allocated (offset, length) ranges of a file, holes skipped."""
+    extents: list[tuple[int, int]] = []
+    pos = 0
+    while pos < size:
+        try:
+            start = os.lseek(fd, pos, os.SEEK_DATA)
+        except OSError as e:
+            # enxio means no data after pos, the rest of the file is a hole
+            if e.errno == errno.ENXIO:
+                break
+            raise
+        end = os.lseek(fd, start, os.SEEK_HOLE)
+        extents.append((start, end - start))
+        pos = end
+    return extents
+
+
+def sparse_copy(src: Path, dst: Path,
+                progress: Callable[[int, int], None] | None = None) -> None:
+    """copy src to dst keeping holes, written to a temporary name and renamed
+    so an interrupted copy never leaves a truncated image behind."""
+    tmp = dst.with_name(dst.name + ".partial")
+    with open(src, "rb") as fin:
+        size = os.fstat(fin.fileno()).st_size
+        extents = _data_extents(fin.fileno(), size)
+        total = sum(n for _, n in extents)
+        done = 0
+        try:
+            with open(tmp, "wb") as fout:
+                fout.truncate(size)
+                for off, length in extents:
+                    end = off + length
+                    while off < end:
+                        n = min(_COPY_CHUNK, end - off)
+                        copied = os.copy_file_range(fin.fileno(), fout.fileno(), n, off, off)
+                        if copied <= 0:
+                            raise LaunchError(f"short copy from {src} at offset {off:#x}")
+                        off += copied
+                        done += copied
+                        if progress is not None:
+                            progress(done, total)
+                fout.flush()
+                os.fsync(fout.fileno())
+            os.replace(tmp, dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+
+def ensure_state_image(base: Path, state_dir: Path, reset: bool = False,
+                       progress: Callable[[int, int], None] | None = None) -> tuple[Path, bool]:
+    """return the persistent nand image, created from base on first use or reset.
+
+    the second value says whether a fresh copy was made."""
+    image = state_dir / STATE_IMAGE_NAME
+    if image.exists() and not reset:
+        if not image.is_file():
+            raise LaunchError(f"{image} exists but is not a regular file")
+        return image, False
+    if not base.is_file():
+        raise LaunchError(f"base nand image {base} not found (build one with nand-build)")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    # a reset removes the old image first so a failed copy cannot be mistaken for saved state
+    image.unlink(missing_ok=True)
+    sparse_copy(base, image, progress)
+    return image, True
+
+
+@dataclass
+class LaunchConfig:
+    qemu: Path = DEFAULT_QEMU
+    bundle: Path = DEFAULT_BUNDLE
+    nand: Path = DEFAULT_BASE
+    log_dir: Path = DEFAULT_STATE_DIR
+    ephemeral: bool = False
+    display: str = "sdl"
+    qmp: Path | None = None
+    extra: list[str] = field(default_factory=list)
+
+
+def build_argv(cfg: LaunchConfig) -> list[str]:
+    """qemu command line for an interactive run."""
+    drive = f"if=mtd,file={cfg.nand},format=raw"
+    if cfg.ephemeral:
+        drive += ",snapshot=on"
+    if cfg.display == "none":
+        display = "none"
+    else:
+        # the phone has a touch panel and no pointer of its own, so the host cursor
+        # must stay visible over the window; sdl hides it in absolute mode otherwise
+        display = f"{cfg.display},show-cursor=on"
+    argv = [
+        str(cfg.qemu),
+        "-M", f"fourscore-n90,boot-bundle={cfg.bundle}",
+        "-name", "Fourscore",
+        "-drive", drive,
+        "-display", display,
+        "-serial", f"file:{cfg.log_dir / 'uart0.log'}",
+        "-serial", f"file:{cfg.log_dir / 'uart1.log'}",
+        "-d", "guest_errors",
+        "-D", str(cfg.log_dir / "qemu.log"),
+    ]
+    if cfg.qmp is not None:
+        argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
+    return argv + cfg.extra
+
+
+def check_inputs(cfg: LaunchConfig) -> None:
+    if not cfg.qemu.is_file() or not os.access(cfg.qemu, os.X_OK):
+        raise LaunchError(f"qemu binary {cfg.qemu} not found or not executable (build it with ninja -C build/qemu)")
+    if not cfg.bundle.is_file():
+        raise LaunchError(f"boot bundle {cfg.bundle} not found (build one with kernel-prep)")
+    if not cfg.nand.is_file():
+        raise LaunchError(f"nand image {cfg.nand} not found")
+    if cfg.qmp is not None and len(os.fsencode(cfg.qmp)) >= 108:
+        raise LaunchError(f"qmp socket path {cfg.qmp} is longer than the 107 byte unix socket limit")
+
+
+def run(cfg: LaunchConfig) -> int:
+    """start qemu in the foreground and return its exit status.
+
+    closing the window or ctrl+c ends qemu normally, which flushes the image."""
+    check_inputs(cfg)
+    cfg.log_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.qmp is not None:
+        cfg.qmp.unlink(missing_ok=True)
+    proc = subprocess.Popen(build_argv(cfg))
+    # qemu gets ctrl+c from the terminal itself and shuts down cleanly; ignoring it
+    # here keeps the launcher alive long enough to report the exit status
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, old)
