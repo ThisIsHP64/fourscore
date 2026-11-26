@@ -103,6 +103,20 @@ NAND_U32_PROPS: dict[str, int] = {
     "write-post-clks": NAND_CLOCKS, "whr-clks": NAND_CLOCKS, "adl-clks": NAND_CLOCKS,
 }
 
+# hardware the machine does not emulate. without their nodes the kernel never loads the drivers, so nothing
+# waits on a chip that cannot answer: bluetooth (blueTool retried every 11 s), the baseband and its spi and
+# audio links (spi timeouts, commcenter, the "restore needed" alert), the camera isp (mailbox timeouts), the
+# ambient light sensor and the vibrator. the audio codec stays, so sound and the microphone path still work
+ABSENT_HARDWARE: tuple[str, ...] = (
+    "/arm-io/uart3/bluetooth",
+    "/baseband",
+    "/arm-io/spi2",
+    "/arm-io/i2s2/audio2",
+    "/arm-io/isp",
+    "/arm-io/i2c0/als",
+    "/arm-io/pwm/vibrator",
+)
+
 BUNDLE_MAGIC = b"FSBT"
 BUNDLE_VERSION = 1
 BUNDLE_HEADER = struct.Struct("<4sIIII")
@@ -126,6 +140,8 @@ class BootConfig:
     video: bool = True
     # xrgb8888 contents of the boot framebuffer (see bootlogo.render_framebuffer), black when absent
     logo: bytes | None = None
+    # device tree nodes removed before boot; kernel-prep passes ABSENT_HARDWARE unless told to keep them
+    drop_nodes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,6 +224,17 @@ def _node(root: DtNode, path: str) -> DtNode:
     if found is None:
         raise KernelBootError(f"device tree has no {path}")
     return found
+
+
+def drop_devicetree_nodes(root: DtNode, paths: tuple[str, ...]) -> None:
+    """removes nodes (and everything below them) from the tree; a path the tree lacks is an error, so a typo
+    cannot silently leave hardware in."""
+    for path in paths:
+        node = _node(root, path)
+        if node.parent is None:
+            raise KernelBootError("the root node cannot be removed")
+        node.parent.children.remove(node)
+        node.parent = None
 
 
 def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
@@ -312,6 +339,7 @@ def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig
     if kernel_end == 0 or kernel_end > PHYS_BASE + USABLE_SIZE:
         raise KernelBootError("kernel does not fit in dram")
 
+    drop_devicetree_nodes(devicetree, cfg.drop_nodes)
     patch_devicetree(devicetree, cfg)
     dt_addr = align_up(kernel_end, PAGE)
     # the memory map values are fixed size, so a first pass gives the final tree length

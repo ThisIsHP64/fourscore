@@ -1142,3 +1142,31 @@ right lpn).
   `no vdm stream or end of tile state` render errors, a renderer issue rather than a network one. `system_reset` does
   not reboot the guest (UART goes quiet); reboots are tested by quitting and relaunching. Modern https sites will
   likely fail on iOS 5's TLS stack.
+
+## Session 65: boot without the hardware the machine does not emulate (2026-11-26)
+
+A boot profile (console lines timestamped as they arrive, perf per QEMU thread, the SGX render counter as the
+"UI up" mark) showed the user's persistent image reaching its UI at 86.6 s with the app core idle for about 44 s:
+4 to 24 s flash translation layer recovery after the last unclean stop (IOP bound, see below), and 44 to 68 s
+waiting on absent hardware: BTServer relaunching BlueTool every ~11 s (blocked in `read()` on the Bluetooth UART),
+baseband `SRDY` timeouts on spi2, AppleH3CamIn ISP mailbox timeouts. A fresh nand-ad boot also had SpringBoard
+waiting in `mach_msg_server_once` for DataMigrator, whose main thread waited in
+`-[NSConditionLock lockWhenCondition:beforeDate:]` (it also polls 10 s for an `IODPController` service, dock video
+out, on first boot only).
+
+`kernel-prep` now removes the device tree nodes of hardware the machine does not emulate
+(`kernelboot.ABSENT_HARDWARE`): `/arm-io/uart3/bluetooth`, `/baseband`, `/arm-io/spi2`, `/arm-io/i2s2/audio2`
+(baseband audio), `/arm-io/isp` (camera), `/arm-io/i2c0/als`, `/arm-io/pwm/vibrator`. Without the nodes the drivers
+never load, so nothing waits on them. The audio codec nodes stay (sound and the microphone path). `--keep-node PATH`
+keeps one, `--keep-all-hardware` reproduces the old bundles (byte identical to boot-video4). The tree lives in the
+boot bundle, so existing phone images need no change.
+
+- `firmware/boot-video5.fsb` = `kernel-prep --kernel ../firmware/kernel-cat-nosleep.macho --devicetree
+  ../firmware/decrypted/DeviceTree.n90ap.img3.dec --logo ../firmware/decrypted/applelogo@2x.s5l8930x.img3.dec
+  --out ../firmware/boot-video5.fsb` (the boot-video4 recipe, now written out); the launcher's default bundle.
+- Persistent image (a copy): UI at 51.8 s instead of 86.6 s; the only idle stretch left is the 20 s recovery.
+  Fresh nand-ad: UI at 48 s instead of 74 s, the Setup walk renders as before. No panic, no BlueTool, SRDY or ISP
+  lines, no "Restore Needed" (`DEAD_RADIO`) alert in 9 minutes, status bar "No Service", Wi-Fi scans and joins
+  "Fourscore", Safari loads example.com. BTServer still starts but has no chip to bring up.
+- The IOP runs only ~8.6 M guest instructions/s during recovery: its idle task reads the PMGR timebase by MMIO on
+  every scheduler pass, and each read costs the BQL and a TB unwind (`cpu_io_recompile`). Next.

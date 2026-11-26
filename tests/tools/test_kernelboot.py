@@ -217,3 +217,44 @@ def test_default_command_line_relaxes_code_signing() -> None:
 def test_wifi_mac_must_be_six_bytes() -> None:
     with pytest.raises(kb.KernelBootError):
         kb.build_bundle(_kernel(), _tree(), kb.BootConfig(wifi_mac=b"\x02\x00"))
+
+
+def _bundle_tree(bundle: kb.Bundle) -> dt.DtNode:
+    args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
+    dt_ptr = struct.unpack_from("<I", args, 48)[0]
+    return dt.parse(next(s.data for s in bundle.segments if s.phys == dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE))
+
+
+def test_drop_nodes_removes_whole_subtrees() -> None:
+    tree = _tree()
+    sdio = tree.find("/arm-io/sdio")
+    assert sdio is not None and sdio.parent is not None
+    parent = sdio.parent
+    kb.drop_devicetree_nodes(tree, ("/arm-io/sdio",))
+    assert tree.find("/arm-io/sdio") is None
+    assert sdio not in parent.children
+    with pytest.raises(kb.KernelBootError):
+        kb.drop_devicetree_nodes(tree, ("/arm-io/no-such-node",))
+    with pytest.raises(kb.KernelBootError):
+        kb.drop_devicetree_nodes(tree, ("/",))
+
+
+def test_default_config_keeps_every_node() -> None:
+    tree = _bundle_tree(kb.build_bundle(_kernel(), _tree()))
+    assert tree.find("/arm-io/sdio") is not None
+
+
+@pytest.mark.skipif(not (REAL_KERNEL.exists() and REAL_DT.exists()), reason="firmware not extracted")
+def test_real_bundle_without_absent_hardware() -> None:
+    kernel = macho.MachO.parse(REAL_KERNEL.read_bytes())
+    full = dt.parse(REAL_DT.read_bytes())
+    for path in kb.ABSENT_HARDWARE:
+        assert full.find(path) is not None, path
+    bundle = kb.build_bundle(kernel, dt.parse(REAL_DT.read_bytes()), kb.BootConfig(drop_nodes=kb.ABSENT_HARDWARE))
+    tree = _bundle_tree(bundle)
+    for path in kb.ABSENT_HARDWARE:
+        assert tree.find(path) is None, path
+    # sound, the wi-fi chip and the flash stay
+    for path in ("/arm-io/i2c0/audio0", "/arm-io/i2s0/audio0", "/arm-io/i2s1/audio1", "/arm-io/i2s2/highland-park",
+                 "/arm-io/sdio", "/arm-io/flash-controller0/disk", "/arm-io/uart3"):
+        assert tree.find(path) is not None, path

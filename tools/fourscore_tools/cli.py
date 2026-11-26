@@ -291,8 +291,15 @@ def cmd_kernel_prep(args: argparse.Namespace) -> int:
     if args.logo is not None:
         image = bootlogo.parse_ibootim(args.logo.read_bytes())
         logo = bootlogo.render_framebuffer(image, kernelboot.PANEL_WIDTH, kernelboot.PANEL_HEIGHT)
+    unknown = [path for path in args.keep_node if path not in kernelboot.ABSENT_HARDWARE]
+    if unknown:
+        print(f"error: --keep-node takes one of {', '.join(kernelboot.ABSENT_HARDWARE)}, not {', '.join(unknown)}",
+              file=sys.stderr)
+        return 1
+    drop = () if args.keep_all_hardware else tuple(p for p in kernelboot.ABSENT_HARDWARE if p not in args.keep_node)
     cfg = kernelboot.BootConfig(command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
-                                wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo)
+                                wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo,
+                                drop_nodes=drop)
     bundle = kernelboot.build_bundle(kernel, tree, cfg)
     args.out.write_bytes(bundle.serialize())
     print(f"entry 0x{bundle.entry:08x} r0 0x{bundle.r0:08x}, {len(bundle.segments)} segments, wrote {args.out}")
@@ -751,6 +758,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="store the device tree pointer in boot_args as a physical address")
     p.add_argument("--logo", type=Path, default=None,
                    help="decrypted ibootim image (the apple logo) drawn into the boot framebuffer")
+    p.add_argument("--keep-node", action="append", default=[], metavar="PATH",
+                   help="keep one of the absent hardware nodes the bundle normally removes (repeatable)")
+    p.add_argument("--keep-all-hardware", action="store_true",
+                   help="keep every device tree node, as boot-video4 and older bundles did")
     p.add_argument("--no-video", action="store_true",
                    help="leave the boot_args video block empty so the kernel console stays serial only")
     p.set_defaults(func=cmd_kernel_prep)

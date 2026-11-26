@@ -18,7 +18,7 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
-DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video4.fsb"
+DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video5.fsb"
 DEFAULT_BASE = ROOT / "firmware" / "nand-ad.img"
 DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
 STATE_IMAGE_NAME = "nand.img"
