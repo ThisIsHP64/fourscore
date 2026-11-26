@@ -235,15 +235,8 @@ def _fmt(pred: str, mnem: str, ops: Iterable[str], extra: Iterable[str]) -> str:
 
 
 def _float_repeat(f: _Fields) -> list[str]:
-    out: list[str] = []
-    rpt = f.h(12, 13) + 1
-    if f.h(21):
-        out.append("moe")
-    else:
-        out += _flags(f, ("inc0", 15), ("inc1", 14), ("inc2", 8))
-    if rpt > 1:
-        out.append(f"rpt={rpt}")
-    return out
+    """the 535's float classes use the rcnt encoding; its compiler sets mask 1 on every single op."""
+    return _rcnt(f, 1)
 
 
 def _rcnt(f: _Fields, default_mask: int) -> list[str]:
@@ -274,15 +267,12 @@ def _dec_float(f: _Fields, op: int) -> str:
         extra += _rcnt(f, 0)
         return _fmt(pred, mnem, [op_dst(f), src], extra)
     if op == 0x06:
-        ops = [op_dst(f), _mods(f, None, 7, op_src0(f)), _mods(f, 5, 6, op_src(f, 1)), _mods(f, 3, 4, op_src(f, 2))]
+        # the 535 form: the float classes' rcnt repeat, h18 end, h7 negates src0, only src0 has a swizzle
+        ops = [op_dst(f), _mods(f, 7, None, op_src0(f)), _mods(f, 5, 6, op_src(f, 1)), _mods(f, 3, 4, op_src(f, 2))]
         names = ["", "ll", "hh", "f32"]
-        for i, value in enumerate((f.h(9, 10), f.h(13) | f.h(18) << 1, f.h(21, 22))):
-            if value:
-                extra.append(f"swz{i}={names[value]}")
-        extra = [e for e in extra if e != "end"]
-        extra += _flags(f, ("inc0", 15), ("inc1", 14), ("inc2", 8))
-        if f.h(12):
-            extra.append("rpt=2")
+        if f.h(9, 10):
+            extra.append(f"swz0={names[f.h(9, 10)]}")
+        extra += _float_repeat(f)
         return _fmt(pred, "fmad16", ops, extra)
     fmt = bool(f.h(22))
     if fmt:
@@ -296,7 +286,7 @@ def _dec_float(f: _Fields, op: int) -> str:
         s2 = _mods(f, 3, 4, op_src(f, 2, fmt=fmt))
         if sub == 3:
             return _fmt(pred, mnem, [dst, s1, s2], extra)
-        s0 = _mods(f, None, 7, op_src0(f, fmt=fmt))
+        s0 = _mods(f, 7, None, op_src0(f, fmt=fmt))  # h7 negates src0 on the 535 (glprobe case 39)
         return _fmt(pred, mnem, [dst, s0, s1, s2], extra)
     if op == 0x02:
         sub = f.h(9, 10)
@@ -318,9 +308,10 @@ def _dec_float(f: _Fields, op: int) -> str:
         return _fmt(pred, "fddpc" if sub == 2 else "fdot3", [dst, internal, *cps, s0, op_src(f, 1, fmt=fmt),
                                                             op_src(f, 2, fmt=fmt)], extra)
     if op == 0x03:
-        mnem = "fminmax" if f.h(9) else "fmaxmin"
-        return _fmt(pred, mnem, [op_dst(f), _mods(f, None, 7, op_src0(f, fmt=fmt)),
-                                 _mods(f, 5, 6, op_src(f, 1, fmt=fmt)), _mods(f, 3, 4, op_src(f, 2, fmt=fmt))], extra)
+        # the 535's two source min / max (glprobe case 38): h9 set is max, src0 is not read
+        mnem = "fmax" if f.h(9) else "fmin"
+        return _fmt(pred, mnem, [op_dst(f), _mods(f, 5, 6, op_src(f, 1, fmt=fmt)),
+                                 _mods(f, 3, 4, op_src(f, 2, fmt=fmt))], extra)
     mnem = "fdsy" if f.h(9) else "fdsx"
     return _fmt(pred, mnem, [op_dst(f), _mods(f, 5, 6, op_src(f, 1, fmt=fmt)),
                              _mods(f, 3, 4, op_src(f, 2, fmt=fmt))], extra)

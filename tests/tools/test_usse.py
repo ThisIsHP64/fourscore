@@ -24,6 +24,15 @@ def code(pairs: list[tuple[int, int]]) -> bytes:
     (0x00000000, 0xF8000140, "nop"),
     (0xA0000000, 0x28A12001, "mov o0, pa0  [skipinv rcnt rpt=3]"),
     (0xA2840A00, 0x40A401BE, "pck.f32.u8 pa20, pa20, pa0  [skipinv end scale rcnt]"),
+    # the 535's fmad16 (glprobe cases 35 and 36): rcnt repeat, h7 negates src0, h18 ends
+    (0xF0000287, 0x30A01006, "fmad16 pa0, pa0, sa5, sa7  [skipinv rcnt rpt=2]"),
+    (0xF0000287, 0x30A01086, "fmad16 pa0, -pa0, sa5, sa7  [skipinv rcnt rpt=2]"),
+    (0x70001689, 0x30821005, "fmad16 o0, pa0, c45, sa9  [skipinv]"),
+    (0x90A1C2B0, 0x30A51006, "fmad16 pa5, pa7, pa5, c48  [skipinv end rcnt rpt=2]"),
+    # hw 3 on the 535 is a two source min / max (glprobe cases 21 and 38)
+    (0xA0E0284E, 0x18C41002, "fmin pa7, pa8.f16.lo, pa7.f16.lo  [skipinv end fmt]"),
+    # h7 negates an fmad's src0 (glprobe case 39's `1.0 - b`)
+    (0x51A15A34, 0x00A33086, "fmad pa13, -pa5, c52, c52  [skipinv rcnt rpt=4]"),
 ])
 def test_decode_known_words(lo: int, hi: int, text: str) -> None:
     insn = usse.decode(lo, hi)

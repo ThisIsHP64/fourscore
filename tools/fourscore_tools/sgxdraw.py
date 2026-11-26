@@ -380,24 +380,21 @@ def _describe_pixel(pix: PixelProgram) -> list[str]:
 
 
 JOB_MAGIC = 0x4A584753  # "SGXJ"
-JOB_VERSION = 1
+JOB_VERSION = 3
+JOB_KIND_RENDER = 0
+JOB_KIND_TRANSFER = 1
+# packet word holding the 3d command block address (zls words, pixel event program)
+CMD_BLOCK_WORD = 0x4C
+# the bif tiling registers (EUR_CR_BIF_TILE0 to 9) iOS 5 programs at boot; captures do not record them
+BIF_IOS5 = (0, 0x0BEFFE00, 0x0CFFFF00, 0, 0, 0, 0, 0, 0, 0)
 
 
 class JobError(ValueError):
     """raised when a render cannot be exported for the offline replay tool."""
 
 
-def export_job(rec: Record) -> bytes:
-    """a self contained render job for sgx-replay: the vdm stream address, the pixel event's end of tile
-    state, the usse code bases and every page the capture holds at this render. layout, little endian:
-    magic, version, vdm start, pbe word 0-3, 16 code bases (device addresses), page count, then per page
-    the device address and 4096 bytes."""
-    if not rec.full.pages:
-        raise JobError("the render has no full memory snapshot (capture with dump-full)")
-    progs = render_programs(rec)
-    start = rec.body.word(VDM_STREAM_WORD)
-    if progs is None or not start or len(progs.pbe) < 4 or any(w is None for w in progs.pbe[:4]):
-        raise JobError("the render's vdm stream or end of tile state cannot be found")
+def _snapshot_pages(rec: Record) -> dict[int, bytearray]:
+    """every page of the record's full snapshot, with its captured blocks laid over it."""
     pages = {dva: bytearray(data) for dva, (_, data) in rec.full.pages.items()}
     for block in rec.blocks:
         for off in range(0, len(block.data)):
@@ -405,10 +402,32 @@ def export_job(rec: Record) -> bytes:
             page = pages.get(addr & ~(PAGE - 1))
             if page is not None:
                 page[addr & (PAGE - 1)] = block.data[off]
-    out = bytearray(struct.pack("<II", JOB_MAGIC, JOB_VERSION))
-    out += struct.pack("<I", start)
-    out += struct.pack("<4I", *[w or 0 for w in progs.pbe[:4]])
+    return pages
+
+
+def export_job(rec: Record) -> bytes:
+    """a self contained job for sgx-replay: a render (its vdm stream, 3d command block and end of tile state)
+    or a transfer (its packet, which the replay decodes itself), the usse code bases, the bif tiling registers
+    and every page the capture holds at the packet. layout, little endian: magic, version 3, kind (0 render,
+    1 transfer), vdm start or transfer packet, 3d command block address (0 for a transfer), pbe word 0-3,
+    16 code bases (device addresses), 10 bif tiling registers, page count, then per page the device address
+    and 4096 bytes."""
+    if not rec.full.pages:
+        raise JobError("the packet has no full memory snapshot (capture with dump-full)")
+    if rec.kind_name == "transfer":
+        kind, word_a, cmd, pbe = JOB_KIND_TRANSFER, rec.packet, 0, [0, 0, 0, 0]
+    else:
+        progs = render_programs(rec)
+        start = rec.body.word(VDM_STREAM_WORD)
+        if progs is None or not start or len(progs.pbe) < 4 or any(w is None for w in progs.pbe[:4]):
+            raise JobError("the render's vdm stream or end of tile state cannot be found")
+        kind, word_a, cmd = JOB_KIND_RENDER, start, rec.body.word(CMD_BLOCK_WORD) or 0
+        pbe = [w or 0 for w in progs.pbe[:4]]
+    pages = _snapshot_pages(rec)
+    out = bytearray(struct.pack("<IIIII", JOB_MAGIC, JOB_VERSION, kind, word_a, cmd))
+    out += struct.pack("<4I", *pbe)
     out += struct.pack("<16I", *[rec.code_base(i) for i in range(16)])
+    out += struct.pack("<10I", *BIF_IOS5)
     out += struct.pack("<I", len(pages))
     for dva in sorted(pages):
         out += struct.pack("<I", dva) + bytes(pages[dva])

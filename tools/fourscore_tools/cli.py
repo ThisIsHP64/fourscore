@@ -472,20 +472,21 @@ def cmd_sgx_draws(args: argparse.Namespace) -> int:
 
 
 def cmd_sgx_export(args: argparse.Namespace) -> int:
-    """writes captured renders as job files for the C replay tool: one by --index, or every render with a
-    full memory snapshot into the output directory with --all."""
-    renders = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name == "render"]
+    """writes captured renders and transfers as job files for the C replay tool: one render by --index, or
+    every packet with a full memory snapshot into the output directory with --all."""
+    packets = [r for r in sgxdump.parse(Path(args.file).read_bytes()) if r.kind_name in ("render", "transfer")]
+    renders = [r for r in packets if r.kind_name == "render"]
     if args.all:
         out_dir = Path(args.output)
         out_dir.mkdir(parents=True, exist_ok=True)
         written = 0
-        for rec in renders:
+        for rec in packets:
             if not rec.full.pages:
                 continue
             try:
                 blob = sgxdraw.export_job(rec)
             except sgxdraw.JobError as exc:
-                print(f"render {rec.index}: skipped, {exc}", file=sys.stderr)
+                print(f"{rec.kind_name} {rec.index}: skipped, {exc}", file=sys.stderr)
                 continue
             (out_dir / f"{rec.index:05d}.job").write_bytes(blob)
             written += 1
@@ -785,7 +786,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--surface", action="append", default=[], metavar="NAME=PA:SIZE", type=sgxdump.Surface.parse,
                    help="label pointers into this physical range (repeatable)")
     p.set_defaults(func=cmd_sgx_dump)
-    p = sub.add_parser("sgx-export", help="write captured renders as job files for the C replay tool")
+    p = sub.add_parser("sgx-export", help="write captured renders and transfers as job files for the C replay tool")
     p.add_argument("file", help="an sgx-dump capture taken with dump-full")
     p.add_argument("--index", type=int, help="render packet number")
     p.add_argument("--all", action="store_true", help="every full render, output is a directory")

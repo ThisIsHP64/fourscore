@@ -20,6 +20,11 @@ def test_parse_stats_without_errors_and_not_ended() -> None:
     assert sgxregress.parse_stats(line) == (3, 0, 0, False, "")
 
 
+def test_parse_stats_reads_a_transfer_summary() -> None:
+    line = "128x128 downscaled transfer ended: 2 draws, 4 prims, 32768 pixels, 0 skipped, 0 errors\n"
+    assert sgxregress.parse_stats(line) == (2, 0, 0, True, "")
+
+
 def test_parse_stats_rejects_missing_summary() -> None:
     with pytest.raises(sgxregress.RegressError):
         sgxregress.parse_stats("segfault\n")

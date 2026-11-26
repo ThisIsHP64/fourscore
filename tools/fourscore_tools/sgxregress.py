@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REPLAY = ROOT / "qemu" / "hw" / "arm" / "s5l8930" / "sgx" / "sgx-replay"
 GOLDEN = "golden.json"
-STATS_RE = re.compile(r"vdm (?P<ended>ended|NOT ended): (?P<draws>\d+) draws, \d+ prims, \d+ pixels, "
+STATS_RE = re.compile(r"(?:vdm|transfer) (?P<ended>ended|NOT ended): (?P<draws>\d+) draws, \d+ prims, \d+ pixels, "
                       r"(?P<skipped>\d+) skipped, (?P<errors>\d+) errors(?:; last: (?P<last>.*))?")
 REPLAY_TIMEOUT = 600.0
 
