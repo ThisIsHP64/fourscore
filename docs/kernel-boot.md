@@ -1072,5 +1072,24 @@ right lpn).
 - Tooling: `-global s5l8930-fmi.trace-pages=on` now also logs erase triggers (cmd, address registers, decoded row) and
   page programs (chip, row, first four data bytes), next to the existing page loads.
 - Open: the guest's own power off (hold power, slide) stops at the spinner with baseband mux errors and never reaches
-  `reboot`; the PMU RTC is not modelled, so the clock starts at 1969-12-31 16:00 every boot; qtest
+  `reboot`; the PMU RTC is not modelled, so the clock starts at 1969-12-31 16:00 every boot (done in session 57); qtest
   `sgx/render-empty-scene` already fails at eec5d311 (1 render error), the other 102 pass.
+
+## Session 57: PMU RTC passes the host clock through (2026-11-25)
+
+- Driver (`AppleD1815PMURTC`, kext AppleDialogPMU, code around 0x8073b9c8 to 0x8073bb68, ivars +0x88 pmu nub, +0x8c
+  offset): `start` reads 4 bytes from pmu reg 0x84 into the offset; the counter read (0x8073ba68) reads 4 bytes from reg
+  0x4c twice until both agree; `getGMTTimeOfDay` = counter + offset; `setGMTTimeOfDay` writes only the offset (time minus
+  counter) back to 0x84 when it changed. The alarm path writes `time - offset` to 0x46 (4 bytes) and 0x41 to 0x4a; 0x4a =
+  1 disables it. All values little endian.
+- Model (`pmu-d1815.c`): regs 0x4c to 0x4f are a read only unix seconds counter from `rtc_clock` plus a `tick_offset`
+  fixed at realize (the pl031 pattern), so `-rtc base=utc|localtime|<date>,clock=host|vm` works and the default is
+  host UTC. The counter is latched at every read transaction start so a burst never tears. The offset regs stay plain
+  scratch, zero at power on, so the guest clock equals the host clock each boot; a time set in the guest lasts until
+  qemu exits. Alarms are stored but never fire. vmstate version 2 adds `tick_offset`.
+- Tests: qtests `pmu/rtc-follows-host-clock` (count within 2 s of `time()`, offset 0) and `pmu/rtc-fixed-base-ticks`
+  (`-rtc base=2020-01-02T03:04:05,clock=vm`: exact count, +3 s after a clock step, counter ignores writes, offset regs
+  store, system reset keeps the clock and clears the offset). 104 pass, `sgx/render-empty-scene` still fails as before.
+- Live: ephemeral boot of the state image, guest log `Wed Nov 25 18:54:50 2026` at host 02:54:50 UTC (guest time zone
+  is the default US Pacific); the user confirmed the clock on screen.
+
