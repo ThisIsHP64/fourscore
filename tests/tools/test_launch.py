@@ -212,3 +212,26 @@ def test_cli_run_net_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert cli.main(["run", "--base", str(base), "--state-dir", str(other), "--net", "none",
                      "--hostfwd", "tcp::1-:2"]) == 1
     assert not (other / launch.STATE_IMAGE_NAME).exists()
+
+
+def test_build_argv_renderer(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path)
+    assert "-global" not in launch.build_argv(cfg)
+    cfg.renderer = "vulkan"
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-global") + 1] == "s5l8930-sgx535.renderer=vulkan"
+    cfg.renderer = "opengl"
+    with pytest.raises(launch.LaunchError):
+        launch.build_argv(cfg)
+
+
+def test_cli_run_renderer_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
+    assert cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "vulkan"]) == 0
+    assert captured[0].renderer == "vulkan"
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "opengl"])

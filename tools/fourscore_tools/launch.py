@@ -29,6 +29,8 @@ _COPY_CHUNK = 64 << 20
 # the wi-fi chip model; the -nic option names it so the backend attaches to that device
 WIFI_NIC_MODEL = "bcm4329-sdio"
 NET_MODES = ("user", "none")
+# cpu = software renderer, vulkan = pixel stage on the host gpu (falls back to the cpu without one)
+RENDERERS = ("cpu", "vulkan")
 # slirp's hostfwd syntax: [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport
 _HOSTFWD_RE = re.compile(r"(tcp|udp)?:([0-9.]*):(\d{1,5})-([0-9.]*):(\d{1,5})")
 
@@ -139,6 +141,7 @@ class LaunchConfig:
     # user = slirp nat behind the emulated access point, none = no network backend
     net: str = "user"
     hostfwd: list[str] = field(default_factory=list)
+    renderer: str = "cpu"
     extra: list[str] = field(default_factory=list)
 
 
@@ -203,6 +206,10 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
     if cfg.qmp is not None:
         argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
     argv += nic_option(cfg)
+    if cfg.renderer not in RENDERERS:
+        raise LaunchError(f"renderer {cfg.renderer!r} is not one of {', '.join(RENDERERS)}")
+    if cfg.renderer != "cpu":
+        argv += ["-global", f"s5l8930-sgx535.renderer={cfg.renderer}"]
     return argv + cfg.extra
 
 

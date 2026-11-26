@@ -555,7 +555,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
                                   ephemeral=args.ephemeral, display=args.display,
                                   qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                  hostfwd=list(args.hostfwd), extra=extra)
+                                  hostfwd=list(args.hostfwd), renderer=args.renderer, extra=extra)
         status = launch.run(cfg)
     except launch.LaunchError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -897,6 +897,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hostfwd", action="append", default=[], metavar="RULE",
                    help="forward a host port to the phone, as [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport "
                         "(e.g. tcp::2222-:22); binds to 127.0.0.1 unless hostaddr is given; repeatable")
+    p.add_argument("--renderer", default="cpu", choices=launch.RENDERERS,
+                   help="cpu draws with the software renderer (default), vulkan runs the pixel stage on the "
+                        "host gpu and falls back to the cpu when no device is usable")
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)
