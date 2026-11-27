@@ -94,6 +94,8 @@ def test_build_argv_window_shows_cursor(tmp_path: Path) -> None:
     drive = argv[argv.index("-drive") + 1]
     assert drive == f"if=mtd,file={tmp_path / 'n.img'},format=raw,discard=unmap"
     assert "-qmp" not in argv
+    # a guest restart ends the run like a power off instead of hanging the window
+    assert "-no-reboot" in argv
 
 
 def test_build_argv_ephemeral_headless_qmp(tmp_path: Path) -> None:

@@ -1191,3 +1191,44 @@ pool round trip that the IOP's vcpu waits on while holding the BQL.
   the timebase read cost is at most a second or two of the remaining boot. A second boot from the recovered image
   passes fsck and mounts both volumes.
 - qtest `fmi/block-erase` checks that an erase clears exactly the 128 flags of its block.
+
+## Session 66: cheaper timebase reads (2026-11-26)
+
+Both cores read the PMGR timebase (0xbf102000/4) in their hottest loops: the kernel's `mach_absolute_time`
+(0x8007c33c, reads hi, lo, hi) and the IOP firmware's scheduler on every pass. Each read took the BQL and, being a
+device access in the middle of a translated block, a block unwind and a one instruction retranslation
+(`cpu_io_recompile`). The IOP thread spent roughly 10 to 15% of its host time on BQL lock and unlock and 6 to 8% on
+the unwind during recovery.
+
+- The PMGR page 0x2000 to 0x2fff (timebase, both timers, watchdog) is now its own region with
+  `memory_region_enable_lockless_io`. A timebase read is a pure clock computation and runs without the BQL; every
+  other register in the page takes the BQL itself. The page granularity matters: a smaller subregion would make the
+  TLB entry point at a subpage container instead of the lockless region.
+- `accel/tcg/cputlb.c` (a local change to QEMU): device loads and stores skip the BQL for a lockless region, and
+  without icount they also skip `cpu_io_recompile` for one. The retranslation exists to give a device exact guest
+  state, which only icount and record/replay need, and a lockless region does not touch CPU state.
+- Recovery 3.3 s -> 2.5 s, UI about 32.5 s -> 31.5 s on the unclean persistent copy; the IOP is 88% busy during
+  recovery.
+
+## Session 66: the phone powers off (2026-11-26)
+
+"Slide to power off" used to stop at the spinner. SpringBoard's main thread was blocked in `mach_msg` under
+`-[CAWindowServerDisplay invalidate]` -> `CA::WindowServer::H3RGBOutDisplay` -> `IOServiceClose` on the
+framebuffer of `AppleRGBOUT`, the dock connector's video out, which never finishes its power state change ("RGBOUT
+did not reset in 5 msecs", `swapBusy: 1`). Every other process was still alive, so `reboot2` was never reached.
+
+- `/arm-io/rgbout` joined `kernelboot.ABSENT_HARDWARE`; `firmware/boot-video6.fsb` (the boot-video5 recipe with
+  `--out ../firmware/boot-video6.fsb`) is the launcher's default bundle. With no video out, QuartzCore creates no
+  second display and power down goes on through launchd to the kernel.
+- The kernel's last act is the AppleDialogPMU restart routine (0x80734f98): scratch register 0x81 = 0xe0 for a
+  restart or 0 for a power off, then 0x7b = 0x0b (bits 0 and 3, bit 2 too when a restart has an extra target), then
+  a 1 ms delay loop until power drops. The PMU model now ends the machine on that write: a power off requests a
+  guest shutdown, a restart a guest reset. Before it, the console shows `IOFlashNVRAM::sync: ...done`, "pmu
+  restarting", "pmu restart".
+- The launcher passes `-no-reboot`, so a guest restart (which this machine cannot come back from yet) also ends the
+  run instead of hanging the window.
+- After a power off, the next boot of that image skips the flash recovery entirely (no "CXT is not valid",
+  `FTL_Open` 1.5 s after start) and reaches its UI in 28 s. Closing the window still kills QEMU like pulling the
+  battery, and the next boot then recovers in about 2.5 s.
+- qtests `pmu/power-off` (a SHUTDOWN event with reason guest-shutdown, nothing on a write without bit 0) and
+  `pmu/restart` (a RESET event with reason guest-reset).

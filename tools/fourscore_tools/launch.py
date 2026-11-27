@@ -18,7 +18,7 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
-DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video5.fsb"
+DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video6.fsb"
 DEFAULT_BASE = ROOT / "firmware" / "nand-ad.img"
 DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
 STATE_IMAGE_NAME = "nand.img"
@@ -205,6 +205,9 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         str(cfg.qemu),
         "-M", f"fourscore-n90,boot-bundle={cfg.bundle}",
         "-name", "Fourscore",
+        # the guest powers off through the pmu and qemu exits; a guest restart does not
+        # come back up in this machine yet, so it ends the run the same way
+        "-no-reboot",
         "-drive", drive,
         "-display", display,
         "-serial", f"file:{cfg.log_dir / 'uart0.log'}",

@@ -106,7 +106,8 @@ NAND_U32_PROPS: dict[str, int] = {
 # hardware the machine does not emulate. without their nodes the kernel never loads the drivers, so nothing
 # waits on a chip that cannot answer: bluetooth (blueTool retried every 11 s), the baseband and its spi and
 # audio links (spi timeouts, commcenter, the "restore needed" alert), the camera isp (mailbox timeouts), the
-# ambient light sensor and the vibrator. the audio codec stays, so sound and the microphone path still work
+# ambient light sensor, the vibrator and the dock video out (springboard's power down blocks forever closing
+# its framebuffer). the audio codec stays, so sound and the microphone path still work
 ABSENT_HARDWARE: tuple[str, ...] = (
     "/arm-io/uart3/bluetooth",
     "/baseband",
@@ -115,6 +116,7 @@ ABSENT_HARDWARE: tuple[str, ...] = (
     "/arm-io/isp",
     "/arm-io/i2c0/als",
     "/arm-io/pwm/vibrator",
+    "/arm-io/rgbout",
 )
 
 BUNDLE_MAGIC = b"FSBT"
