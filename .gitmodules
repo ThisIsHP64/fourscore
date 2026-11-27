@@ -1,4 +1,4 @@
 [submodule "qemu"]
 	path = qemu
-	url = https://gitlab.com/qemu-project/qemu.git
-	branch = master
+	url = https://github.com/ThisIsHP64/qemu-fourscore.git
+	branch = fourscore
