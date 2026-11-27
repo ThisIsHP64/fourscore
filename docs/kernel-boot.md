@@ -1342,3 +1342,14 @@ Rotation:
   `accel/identity-and-boot`, `accel/gravity-follows-rotation`, `skin/rotated-click-presses-button`,
   `skin/rotation-keys-and-bounds`, `skin/rotation-turns-console` (126 pass); pytest `--audio` argv and the
   calibration patch (336 pass).
+
+Button presses (follow up):
+- The skin's `min-hold-ms` (every click stretched to 500 ms) is gone: a momentary button follows the mouse button
+  exactly. Instead `gpio.c` holds back a release only while the guest listens on that button (both edge pin,
+  unmasked) and has not read the pin since the press; the release lands right after that read, as its own edge. A
+  masked or reconfigured pin releases at once, so nothing can stick. No time constant is involved.
+- Live: 30 ms clicks wake the phone, unlock, step the volume exactly once per click (9 to 7 bars for two clicks), and
+  a home double click opens the multitasking bar.
+- Tests: `skin/repress-extends-tap` (tested the stretch) became `skin/double-click-two-presses`;
+  `skin/click-presses-button` now expects the release at once; new `gpio-ic/quick-click-waits-for-read` and
+  `gpio-ic/unwatched-release-is-immediate` (128 pass).
