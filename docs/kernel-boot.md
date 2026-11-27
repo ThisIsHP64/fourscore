@@ -1269,11 +1269,25 @@ in the guest. This replaces the host key binds of session 29 (Home, End, PageUp,
 - `displaypipe.c`: `s5l8930_displaypipe_set_frame` makes the console frame sized. The frame is copied into a new
   surface or after an invalidate only; each refresh clears and redraws just the panel rectangle.
 - `ui/sdl2.c`: the window opens scaled down (aspect kept) when the surface is larger than 90% of the display's usable
-  area (about 505x995 on 1080p); scaling is linear instead of nearest; with the 2D renderer the pointer is mapped
-  through the letterbox, so clicks stay accurate after the window is resized to another shape.
+  area (about 505x995 on 1080p); scaling is linear instead of nearest. With the 2D renderer SDL itself rewrites mouse
+  event positions into the logical (surface) space set by `SDL_RenderSetLogicalSize`, letterbox included, so the
+  handlers only clamp them; the grab edge tests use `SDL_GetMouseState` (window space). The first version scaled the
+  already logical positions again, so every click was off whenever the window was not 1:1 (found in session 68).
 - Tests: qtests `skin/click-presses-button`, `long-hold-releases-at-once`, `repress-extends-tap`, `ringer-toggles`,
   `bezel-click-does-nothing`, `screen-touch-maps-panel` (panel centre, clamped drag above the frame),
   `bad-layouts-refused` (replace the 4 `button-keys` tests; 118 pass); pytest `--skin` argv, comma refusal, missing
   layout, shipped skins exist (335 pass). Live on the persistent profile copy with Vulkan: power click wakes and
   sleeps, home wakes, drag unlocks, volume up shows the volume HUD, ringer shows the silent bell, a 3.5 s power hold
   shows slide to power off and sliding it ends QEMU in 2 s; `--skin white` boots.
+
+## Session 68: window checks and a fresh Setup walk (2026-11-26)
+
+- Window on GNOME Wayland (SDL2 2.32.10 over XWayland, 1920x1080): opens at 471x928 client area, the frame's aspect,
+  within 90% of the usable area. SDL also creates a hidden window for console 1; it is never mapped.
+- Pointer fix in `ui/sdl2.c` (see Session 67, `ui/sdl2.c`). Verified with real X pointer events (XTest, not QMP) at
+  471x928, 1118x700 (bars left and right) and 360x928 (bars above and below): power click wakes, slider drag unlocks,
+  a language row tap selects it; the grab ends when the pointer leaves the window.
+- Fresh `nand-ad` (`--ephemeral`, Vulkan) with `boot-video6`: Setup slider at about 55 s, the full walk reaches the
+  home screen with 0 skipped draws and 0 render errors. With the network present Setup shows more pages than the
+  session 46 walk: Wi-Fi (join "Fourscore"), Set Up iPhone (new), Apple ID (Skip This Step, then Skip), Terms,
+  Diagnostics, Thank You. Maps loads Google tiles afterwards.
