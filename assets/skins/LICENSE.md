@@ -16,6 +16,8 @@ licensed CC BY-SA 3.0.
 - `white/frame.png`: derived from the original by `tools/skins/make_white.py`. The front glass, the gasket around
   it and the home button were recoloured to make a white variant. The steel band, the camera and the earpiece are
   unchanged. This derived image is distributed under the same CC BY-SA 3.0 licence.
+- `../icon.png` (the app menu icon): the original image scaled down and centred on a transparent square by
+  `tools/skins/make_icon.py`. This derived image is distributed under the same CC BY-SA 3.0 licence.
 
 The `skin.json` files only describe positions on these images (the screen and the button areas).
 

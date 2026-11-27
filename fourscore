@@ -1,4 +1,9 @@
 #!/bin/sh
-# boots the emulator in a window with a persistent nand image; arguments go to the run command (see --help)
+# boots the emulator in a window with a persistent nand image; arguments go to the run command (see --help).
+# "./fourscore install-launcher" instead adds an app menu entry, so later launches need no terminal.
 D=$(dirname "$(realpath "$0")")
-PYTHONPATH="$D/tools${PYTHONPATH:+:$PYTHONPATH}" exec "$D/.venv/bin/python" -m fourscore_tools.cli run "$@"
+case "$1" in
+    install-launcher) CMD= ;;
+    *) CMD=run ;;
+esac
+PYTHONPATH="$D/tools${PYTHONPATH:+:$PYTHONPATH}" exec "$D/.venv/bin/python" -m fourscore_tools.cli $CMD "$@"

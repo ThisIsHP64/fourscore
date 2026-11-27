@@ -340,3 +340,47 @@ def test_cli_run_skin_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert captured[1].skin == "white"
     with pytest.raises(SystemExit):
         cli.main(["run", "--base", str(base), "--ephemeral", "--skin", "pink"])
+
+
+def test_state_lock_refuses_second_holder(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    with launch.state_lock(state):
+        with pytest.raises(launch.LaunchError, match="already running"):
+            with launch.state_lock(state):
+                pass
+    # released on exit, so the next run gets it
+    with launch.state_lock(state):
+        pass
+
+
+def test_cli_run_refuses_while_state_in_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    calls: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: calls.append(cfg) or 0)
+    state = tmp_path / "state"
+    with launch.state_lock(state):
+        assert cli.main(["run", "--base", str(base), "--state-dir", str(state), "--reset"]) == 1
+    # the refused reset left nothing behind and never started qemu
+    assert not calls and not (state / launch.STATE_IMAGE_NAME).exists()
+    assert cli.main(["run", "--base", str(base), "--state-dir", str(state)]) == 0
+    # qemu inherits the lock so it stays held for as long as qemu runs
+    assert len(calls[0].inherit_fds) == 1
+
+
+def test_qemu_env_sets_window_class_unless_given() -> None:
+    env = launch.qemu_env({"PATH": "/bin"})
+    assert env["SDL_VIDEO_WAYLAND_WMCLASS"] == launch.APP_ID
+    assert env["SDL_VIDEO_X11_WMCLASS"] == launch.APP_ID and env["PATH"] == "/bin"
+    assert launch.qemu_env({"SDL_VIDEO_WAYLAND_WMCLASS": "mine"})["SDL_VIDEO_WAYLAND_WMCLASS"] == "mine"
+
+
+def test_cli_run_notify_reports_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli, "_notify", lambda summary, body: shown.append((summary, body)))
+    state = tmp_path / "state"
+    missing = tmp_path / "missing.img"
+    assert cli.main(["run", "--base", str(missing), "--state-dir", str(state)]) == 1
+    assert not shown
+    assert cli.main(["run", "--base", str(missing), "--state-dir", str(state), "--notify"]) == 1
+    assert len(shown) == 1 and "not found" in shown[0][1]

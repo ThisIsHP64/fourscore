@@ -7,6 +7,7 @@ image: the base image stays pristine and can be rebuilt or reused for resets.
 from __future__ import annotations
 
 import errno
+import fcntl
 import ipaddress
 import os
 import re
@@ -14,14 +15,19 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
+from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
 DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video7.fsb"
-DEFAULT_BASE = ROOT / "firmware" / "nand-ad.img"
+DEFAULT_BASE = ROOT / "firmware" / "nand-ae.img"
 DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
 STATE_IMAGE_NAME = "nand.img"
+# held for as long as a run uses a state directory; two qemus writing one nand image would corrupt it
+STATE_LOCK_NAME = "run.lock"
+# window class of the qemu window, matched by the desktop launcher's StartupWMClass
+APP_ID = "fourscore"
 
 # copy in large slices so progress reports stay cheap on multi gigabyte images
 _COPY_CHUNK = 64 << 20
@@ -169,6 +175,37 @@ class LaunchConfig:
     # pipeline cache file of the vulkan renderer; its spir-v sits next to it in <path>-spv
     render_cache: Path | None = None
     extra: list[str] = field(default_factory=list)
+    # descriptors qemu inherits, such as the state lock, so they live exactly as long as qemu does
+    inherit_fds: tuple[int, ...] = ()
+
+
+@contextmanager
+def state_lock(state_dir: Path) -> Iterator[int]:
+    """holds the run lock of a state directory and yields its descriptor.
+
+    an advisory flock dies with the last process holding the descriptor, so a
+    crashed run never leaves a stale lock behind; handing the descriptor to qemu
+    keeps the lock held even if the launcher itself is killed first."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(state_dir / STATE_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LaunchError(f"the phone in {state_dir} is already running; close its window first") from None
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def qemu_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """the environment for qemu, with sdl's window class set unless the caller chose one.
+
+    sdl reads the class from the environment on both wayland (app id) and x11 (wm class)."""
+    env = dict(os.environ if base is None else base)
+    for key in ("SDL_VIDEO_WAYLAND_WMCLASS", "SDL_VIDEO_X11_WMCLASS"):
+        env.setdefault(key, APP_ID)
+    return env
 
 
 def normalize_hostfwd(rule: str) -> str:
@@ -282,7 +319,7 @@ def run(cfg: LaunchConfig) -> int:
         cfg.render_cache.parent.mkdir(parents=True, exist_ok=True)
     if cfg.qmp is not None:
         cfg.qmp.unlink(missing_ok=True)
-    proc = subprocess.Popen(build_argv(cfg))
+    proc = subprocess.Popen(build_argv(cfg), env=qemu_env(), pass_fds=cfg.inherit_fds)
     # qemu gets ctrl+c from the terminal itself and shuts down cleanly; ignoring it
     # here keeps the launcher alive long enough to report the exit status
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)

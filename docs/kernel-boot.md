@@ -1353,3 +1353,98 @@ Button presses (follow up):
 - Tests: `skin/repress-extends-tap` (tested the stretch) became `skin/double-click-two-presses`;
   `skin/click-presses-button` now expects the release at once; new `gpio-ic/quick-click-waits-for-read` and
   `gpio-ic/unwatched-release-is-immediate` (128 pass).
+
+## Session 70: Cydia, the offline jailbreak (2026-11-26)
+
+g1lbertJB (placed at `g1lbertJB-main/`, untracked) supplies the bootstrap. Its exploit and untether are not used: the
+emulator boots the kernel directly with code signing off (`kernelboot.CODE_SIGNING_ARGS`) and the debugger flag set
+in the device tree, so only the file system half of what it installs is reproduced, offline, in `nand-build`.
+
+What g1lbertJB installs on ios 5 (`src/jailbreak.c`, `untethers/common/pwn4.m`) and what the build does with it:
+- `payload/common/Cydia.tar` over `/` (32 dpkg packages: cydia 1.1.30, apt7, dpkg, bash, coreutils, uikittools,
+  ldid, the Melder terminal app, ...). No member overwrites a stock file. Members under `./private/var/` go to the
+  data volume. Owners the guest does not know (gid 1000, uid 12270 from the packer's pc) become root/wheel, or
+  mobile/mobile for uid 501. Absolute or `..` names, device nodes and paths through symlinks are refused.
+- `/etc/fstab`: `/` read write, `nosuid,nodev` dropped. `Services.plist`: `com.apple.afc2` (afcd rooted at `/`).
+- `MobileCydia` 06755: absent in cydia 1.1 (it runs apt through the setuid `cydo` the tar carries), skipped.
+- AutoInstall: `1-openssl.deb`, `2-openssh.deb`, `substrate4g1lbert.deb` (mobilesubstrate 0.9.7114),
+  `safemode4g1lbert.deb` into `/var/root/Media/Cydia/AutoInstall/`; cydia's own `com.saurik.Cydia.Startup` daemon
+  runs `dpkg -i` on them at first boot (maintainer scripts included).
+- The tar's `/var/mobile/Library/Preferences/com.apple.springboard.plist` (`SBShowNonDefaultSystemApps`, needed for
+  the cydia icon) is merged with the build's own autolock key instead of replacing it.
+- Not needed: `launchd.conf`, `amfi.dylib`, `dirhelper`, `jb`, truststore (untether glue); no uicache step either,
+  since a fresh data volume has no installd cache and installd's first scan finds `/Applications/Cydia.app`.
+- The kernel patches g1lbertJB applies at runtime (cs_enforcement, vm_map_enter, task_for_pid0,
+  PE_i_can_has_debugger) are covered by the boot-args and the device tree; vm_map_enter (rwx mappings) is not, and
+  has not been needed so far.
+
+The stock root volume is full (975 MiB, 0 free), so the system volume is rebuilt: `hfsplus_writer.copy_volume`
+replays the patched copy into a fresh journaled HFSX (8 KiB blocks, original label `Hoodoo9B208.N90OS`), files
+decompressed (no attributes b-tree in the writer; that drops decmpfs and the two `com.apple.system.Security` acls on
+the dyld cache folder and file), 241 file hard links (zoneinfo) stored as copies with the iNode's mode and owner, the
+private metadata folders and old journal skipped. Then the bootstrap, then `--system-free-mib` (default 1024) of
+room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB chunks, never below 64): 2534 MiB,
+159 chunks. Full copy check: all 29905 files byte identical with owners and modes, 33 s, 2.1 GB RSS.
+
+- Bug found live: `hfsplus.Volume.resolve("/")` returned a made up root entry with mode 040000, so the rebuilt `/` was
+  mode 000. Root jobs ran; every launchd job with a `UserName` (SpringBoard, mediaserverd, apsd, ...) failed in the
+  fork before exec (children named launchd exiting 1 several times a second, found with `exits` and `watch`, then
+  by comparing the job plists of running and missing daemons), so the boot sat on the apple logo. `resolve("/")` now
+  returns the real root folder record (`Volume.root()`, 1775 root:admin).
+- New reader API: `Entry.link_inode`/`dir_link`, `Volume.link_target`, `volume_name`, `root`; `read_file` follows
+  hard links. Writer: `set_size`, `required_bytes` (bitmap fixed point), `exists`, `is_dir`, `read`,
+  `replace_file`, `copy_volume`. `devprefs.springboard_prefs(base=...)` merges. New module `jailbreak.py`.
+- `nand-build --jailbreak PAYLOAD_DIR [--system-free-mib N] [--system-file HOST:/GUEST[:MODE]]` (the last is a
+  debug aid for files on the rebuilt system volume, such as `/private/etc/syslog.conf`; with `ASL_DISABLE` set in
+  syslogd's job a `*.* /dev/console` conf printed nothing here).
+- `firmware/nand-ae.img` = `nand-build --out ../firmware/nand-ae.img --rootfs ../firmware/rootfs/rootfs.hfs
+  --keystore-seed 1 --keybagd-console --patch-file /usr/libexec/lockdownd:b956:3ff471af:00bf00bf --jailbreak
+  ../g1lbertJB-main/payload` (15 s). It is now the launcher's default base (`launch.DEFAULT_BASE`); an existing
+  `firmware/state/nand.img` is not touched, `./fourscore --reset` starts from nand-ae.
+- Live (`--state-dir firmware/state-jb`, vulkan): fsck clean, `/` mounts read write and journaled, Setup slider
+  about 75 s after launch; full Setup walk with Wi-Fi; Cydia and Melder on home page 2. First Cydia launch shows
+  "Preparing Filesystem" and resprings; the second refreshes sources over slirp (modmyi, zodttd and ultrasn0w repos
+  are dead in 2026, the rest load) and offers an essential upgrade. Installed: Cydia Substrate, Substrate Safe Mode,
+  OpenSSH, OpenSSL (from the AutoInstall), all bootstrap packages; Patcyh is red because it depends on firmware
+  >= 8.3 (same on a real g1lbert device, tagged obsolete). Quit and relaunch without reset: Cydia still there.
+- Unchecked: whether substrate actually injects into SpringBoard (MobileSafety loaded), and installing a package
+  from a repo.
+- Tests: `tests/tools/test_jailbreak.py` (16: hard link reads, copy keeps root mode and materializes links,
+  required_bytes tight, overlay routing, owner mapping, escape and device node refusal, fstab, afc2, prefs merge,
+  lwvm sizing, real rootfs links and label, real payload overlay); pytest 352 pass.
+
+## Session 71: the phone boots ringing, an app menu launcher
+
+- Ringer polarity, checked live before the change: the first ringer click after boot (pin pulled low) showed the
+  plain bell HUD, the second (pin back high) the crossed bell. iOS reads the `ringerab` pin high as silent, so a pin
+  that idled high like the other buttons booted the phone silent. (The session 67 note "ringer shows the silent bell"
+  was a misread.)
+- `gpio.c`: `GPIO_BUTTONS_ACTIVE_HIGH` (the ringer only) and `gpio_button_level`. The ringer's `button` input now
+  means "switch at silent": its pin rests low after reset and reads high while the input is asserted; the other four
+  stay active low. `skin.c`: `ringer_on` renamed `ringer_silent`, starts false (ring). Live: first click after boot
+  shows the crossed bell, the next the plain bell.
+- Launcher: `./fourscore install-launcher [-- RUN OPTIONS]` writes `~/.local/share/applications/fourscore.desktop`
+  (XDG_DATA_HOME aware, `desktop.py`), default run options `--renderer vulkan`, plus `--notify`. Options are checked
+  with the real `run` parser at install time. `--uninstall` removes it. The icon is `assets/icon.png`, made by
+  `tools/skins/make_icon.py` from the black frame.
+- `run --notify` also sends launch errors and a failed qemu exit to `notify-send`, since a menu launch has no
+  terminal.
+- `run` now takes an flock on `STATE_DIR/run.lock` before `ensure_state_image` (so `--reset` cannot delete an image
+  in use), and qemu inherits the descriptor, so the lock lives exactly as long as qemu. A second launch on the same
+  state fails with "already running".
+- qemu gets `SDL_VIDEO_WAYLAND_WMCLASS` / `SDL_VIDEO_X11_WMCLASS` = `fourscore` (unless already set), matching the
+  entry's `StartupWMClass`, so GNOME groups the window under the launcher icon.
+- Live: `gtk-launch fourscore` boots in a window, qemu's environment has the class and its fd 3 is `run.lock`; a
+  second `gtk-launch` printed the "already running" error and started nothing.
+- Tests: qtest `skin/ringer-toggles` now starts at a low pin; `bezel-click-does-nothing` uses `button_pin_at_rest`;
+  128 qtests pass. pytest: lock, notify, window class, desktop entry quoting (`tests/tools/test_desktop.py`); 368
+  pass. Also fixed a strict mypy error in `hfsplus.read_file` (data fork re-checked after `link_target`).
+- Cleanup (local, ignored files only): removed `build/session59`, `build/session60`, `firmware/boot-video2..6.fsb`,
+  `firmware/kernel-cat-nosleep.macho`, `firmware/nand-ab/ac/ad.img` and the `firmware/state-jb` test phone.
+  `g1lbertJB-main/` is trimmed to `payload/`, README and LICENSE and is now git ignored. Images the commands above
+  name as `nand-ab` to `nand-ad` can be rebuilt with their recorded `nand-build` lines.
+- `firmware/nand-ae.img` rebuilt with a full size user volume: the session 70 command plus `--data-size 11.96875`
+  (exactly the 766 chunk data partition left after the 159 chunk system partition, 16 MiB chunks), 50 s. The builder
+  maps every page of the volume in the FTL and the data pages are encrypted, so the image now allocates about 15 GB
+  on the host instead of 3.6 GB. Live (ephemeral): fsck clean, `/` and `/private/var` mount journaled, no panic.
+  `firmware/state/nand.img` reset from it.

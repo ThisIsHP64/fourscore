@@ -313,6 +313,7 @@ class VolumeBuilder:
         _check_name(name)
         self.block = block_bytes
         self.size = size_bytes
+        self._journal_bytes = journal_bytes
         self.name = name
         self.timestamp = timestamp
         self._items: dict[str, _Item] = {}
@@ -326,6 +327,67 @@ class VolumeBuilder:
             journal.reserved_bytes, info.reserved_bytes = journal_bytes, block_bytes
             journal.finder_info = info.finder_info = JOURNAL_FINDER_INFO
             self._journal = (journal, info)
+
+    def set_size(self, size_bytes: int) -> None:
+        """changes the volume size before build, for callers that size the volume from its contents."""
+        if size_bytes % self.block or size_bytes < max(256 * self.block, 1 << 20):
+            raise HfsWriteError("volume size must be a multiple of the block size and at least 1 MiB")
+        self.size = size_bytes
+
+    def _catalog_nodes(self) -> int:
+        needed = len(_build_tree(self._catalog_entries(), map_bits_max(self.block), 0, self.block).nodes)
+        return max(CATALOG_MIN_NODES, needed * 2)
+
+    def required_bytes(self) -> int:
+        """the smallest volume size that holds the current contents, mirroring build's layout."""
+        bb = self.block
+        data_blocks = sum(-(-len(i.data) // bb) for i in self._items.values() if not i.is_dir and i.data)
+        journal_blocks = (self._journal_bytes // bb + 1) if self._journal is not None else 0
+        # header block, extents and catalog trees, contents, and build's rule that the last used
+        # block sits below the alternate header block
+        fixed = 1 + EXTENTS_NODES + self._catalog_nodes() + journal_blocks + data_blocks + 2
+        # the allocation bitmap grows with the volume (one bitmap block maps 8 * bb blocks), so
+        # iterate to the fixed point
+        total = fixed
+        while True:
+            grown = fixed + -(-total // (8 * bb))
+            if grown == total:
+                break
+            total = grown
+        return max(total, 256) * bb
+
+    def exists(self, path: str) -> bool:
+        return path == "/" or self._key(path) in self._items
+
+    def is_dir(self, path: str) -> bool:
+        if path == "/":
+            return True
+        item = self._items.get(self._key(path))
+        return item is not None and item.is_dir
+
+    def replace_file(self, path: str, data: bytes, mode: int | None = None, uid: int | None = None,
+                     gid: int | None = None) -> None:
+        """swaps the content (and optionally the owner and mode) of a file added earlier."""
+        item = self._items.get(self._key(path))
+        if item is None or item.is_dir or item.is_symlink:
+            raise HfsWriteError(f"{path} is not a regular file of this volume")
+        item.data = data
+        if mode is not None:
+            item.mode = S_IFREG | (mode & PERM_MASK)
+        if uid is not None:
+            item.uid = uid
+        if gid is not None:
+            item.gid = gid
+
+    def read(self, path: str) -> bytes:
+        item = self._items.get(self._key(path))
+        if item is None or item.is_dir:
+            raise HfsWriteError(f"{path} is not a file of this volume")
+        return item.data
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return "/" + "/".join(p for p in path.split("/") if p)
 
     def set_root_attrs(self, mode: int, uid: int, gid: int) -> None:
         self._root.mode = S_IFDIR | (mode & PERM_MASK)
@@ -386,9 +448,7 @@ class VolumeBuilder:
         alloc_start = 1
         extents_start = alloc_start + alloc_blocks
         catalog_start = extents_start + EXTENTS_NODES
-        entries = self._catalog_entries()
-        needed = len(_build_tree(entries, map_bits_max(bb), 0, bb).nodes)
-        catalog_nodes = max(CATALOG_MIN_NODES, needed * 2)
+        catalog_nodes = self._catalog_nodes()
         data_start = catalog_start + catalog_nodes
 
         cursor = data_start
@@ -469,6 +529,46 @@ def populate_from_template(builder: VolumeBuilder, src: hfsplus.Volume, template
             builder.add_symlink(path, src.read_file(entry).decode("utf-8"), entry.uid, entry.gid)
         else:
             builder.add_file(path, src.read_file(entry), perm, entry.uid, entry.gid)
+
+
+# hfs+ bookkeeping a copy must not replay: the private folders that hold hard link targets
+# (links are materialized as plain copies) and the journal, which the builder recreates
+COPY_SKIP_ROOT_NAMES = frozenset({hfsplus.PRIVATE_DATA_DIR, hfsplus.PRIVATE_DIR_DATA_DIR,
+                                  ".journal", ".journal_info_block"})
+
+
+def copy_volume(builder: VolumeBuilder, src: hfsplus.Volume) -> int:
+    """replays a whole volume, decompressing files and turning hard links into copies.
+
+    extended attributes are not carried over (the builder has no attributes tree); on the
+    5.1.1 root filesystem that drops decmpfs, which is undone here, and two security acls.
+    returns the number of entries copied.
+    """
+    root = src.resolve("/")
+    builder.set_root_attrs(root.mode, root.uid, root.gid)
+    count = 0
+    for child in src.listdir(root):
+        if child.name in COPY_SKIP_ROOT_NAMES:
+            continue
+        path = f"/{child.name}"
+        _copy_entry(builder, src, path, child)
+        count += 1
+        if child.is_dir:
+            for sub_path, entry in src.walk(child, path):
+                _copy_entry(builder, src, sub_path, entry)
+                count += 1
+    return count
+
+
+def _copy_entry(builder: VolumeBuilder, src: hfsplus.Volume, path: str, entry: hfsplus.Entry) -> None:
+    if entry.is_dir:
+        builder.add_dir(path, entry.mode & PERM_MASK, entry.uid, entry.gid)
+    elif entry.is_symlink:
+        builder.add_symlink(path, src.read_file(entry).decode("utf-8"), entry.uid, entry.gid)
+    else:
+        # a hard link record carries placeholder permissions, the iNode file holds the real ones
+        meta = src.link_target(entry)
+        builder.add_file(path, src.read_file(entry), meta.mode & PERM_MASK, meta.uid, meta.gid)
 
 
 def format_empty(size_bytes: int, name: str = "Data", journal_bytes: int = 0,

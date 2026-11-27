@@ -16,6 +16,19 @@ MOBILE_GID = 501
 AUTOLOCK_NEVER = -1
 
 
-def springboard_prefs(autolock_seconds: int = AUTOLOCK_NEVER) -> bytes:
-    """returns a binary plist for com.apple.springboard with the given autolock time."""
-    return plistlib.dumps({"SBAutoLockTime": autolock_seconds}, fmt=plistlib.FMT_BINARY)
+def springboard_prefs(autolock_seconds: int = AUTOLOCK_NEVER, base: bytes | None = None) -> bytes:
+    """returns a binary plist for com.apple.springboard with the given autolock time.
+
+    base is an existing prefs plist whose other keys are kept (the jailbreak bootstrap ships
+    one that lets springboard show apps outside the stock set, such as cydia)."""
+    prefs: dict[str, object] = {}
+    if base is not None:
+        try:
+            loaded = plistlib.loads(base)
+        except plistlib.InvalidFileException as exc:
+            raise ValueError("existing springboard preferences are not a property list") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError("existing springboard preferences are not a dictionary")
+        prefs.update(loaded)
+    prefs["SBAutoLockTime"] = autolock_seconds
+    return plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY, sort_keys=True)

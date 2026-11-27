@@ -46,6 +46,14 @@ S_IFMT = 0xF000
 S_IFLNK = 0xA000
 S_IFDIR = 0x4000
 
+# a file hard link is a catalog file record with this finder type and creator whose bsd
+# special field names the iNode<n> file that holds the content inside the private folder
+HARDLINK_FINDER = b"hlnkhfs+"
+# folder hard links (time machine only) use this pair; nothing on the device should carry one
+DIR_HARDLINK_FINDER = b"fdrpMACS"
+PRIVATE_DATA_DIR = "\0\0\0\0HFS+ Private Data"
+PRIVATE_DIR_DATA_DIR = ".HFS+ Private Directory Data\r"
+
 
 Compare = Callable[[bytes, bytes], int]
 
@@ -80,6 +88,10 @@ class Entry:
     rsrc: Fork | None
     uid: int = 0
     gid: int = 0
+    # iNode number of a file hard link, 0 for every other entry
+    link_inode: int = 0
+    # set for a folder hard link record, which the reader cannot follow
+    dir_link: bool = False
 
     @property
     def is_symlink(self) -> bool:
@@ -208,7 +220,10 @@ class Volume:
             cnid = struct.unpack_from(">I", rec, 8)[0]
             mode = struct.unpack_from(">H", rec, 42)[0]
             uid, gid = struct.unpack_from(">II", rec, 32)
-            return Entry(parent, name, False, cnid, mode, _parse_fork(rec, 88), _parse_fork(rec, 168), uid, gid)
+            finder = rec[48:56]
+            link_inode = struct.unpack_from(">I", rec, 44)[0] if finder == HARDLINK_FINDER else 0
+            return Entry(parent, name, False, cnid, mode, _parse_fork(rec, 88), _parse_fork(rec, 168), uid, gid,
+                         link_inode, finder == DIR_HARDLINK_FINDER)
         raise HfsError(f"unexpected catalog record type {kind}")
 
     def resolve(self, path: str, follow_final_symlink: bool = False, _depth: int = 0) -> Entry:
@@ -216,6 +231,8 @@ class Volume:
         if _depth > 16:
             raise HfsError("too many symlink levels")
         parts = [p for p in path.split("/") if p]
+        if not parts:
+            return self.root()
         cur = Entry(ROOT_PARENT_ID, "", True, ROOT_FOLDER_ID, S_IFDIR, None, None)
         done: list[str] = []
         for i, part in enumerate(parts):
@@ -244,6 +261,32 @@ class Volume:
             if kind in (REC_FILE, REC_FOLDER):
                 out.append(self._entry(key, rec))
         return out
+
+    def volume_name(self) -> str:
+        """the root folder's name, which is the volume label."""
+        found = self._catalog.find(self._catalog_key(ROOT_FOLDER_ID, ""), self._compare_catalog)
+        if found is None:
+            raise HfsError("root folder thread record missing")
+        rec = found[1]
+        nlen = struct.unpack_from(">H", rec, 8)[0]
+        return rec[10:10 + nlen * 2].decode("utf-16-be")
+
+    def root(self) -> Entry:
+        """the root folder's own catalog record, which carries the real mode and owner of /."""
+        found = self.lookup(ROOT_PARENT_ID, self.volume_name())
+        if found is None or not found.is_dir or found.cnid != ROOT_FOLDER_ID:
+            raise HfsError("root folder record missing")
+        return found
+
+    def link_target(self, entry: Entry) -> Entry:
+        """returns the iNode file behind a file hard link, or the entry itself for any other file."""
+        if not entry.link_inode:
+            return entry
+        private = self.lookup(ROOT_FOLDER_ID, PRIVATE_DATA_DIR)
+        node = None if private is None else self.lookup(private.cnid, f"iNode{entry.link_inode}")
+        if node is None:
+            raise HfsError(f"{entry.name}: hard link target iNode{entry.link_inode} missing")
+        return node
 
     # file content
 
@@ -285,6 +328,12 @@ class Volume:
         """returns the data fork, inflating decmpfs files transparently."""
         if entry.is_dir or entry.data is None:
             raise HfsError(f"{entry.name} is a directory")
+        if entry.dir_link:
+            raise HfsError(f"{entry.name}: folder hard links are not supported")
+        entry = self.link_target(entry)
+        if entry.data is None:
+            # the hard link resolved to a record without a data fork, which only a damaged volume has
+            raise HfsError(f"{entry.name}: hard link target has no data fork")
         attr = self._decmpfs_header(entry)
         if attr is not None and len(attr) >= 16:
             magic, kind, size = struct.unpack_from("<IIQ", attr, 0)

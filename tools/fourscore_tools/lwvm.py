@@ -51,6 +51,15 @@ def range_shift(media_size: int) -> int:
     return ((media_size - 1) >> 10).bit_length()
 
 
+DEFAULT_SYSTEM_CHUNKS = 64
+
+
+def system_chunks_for(image_bytes: int, media_size: int = EXPORTED_PAGES * PAGE_BYTES) -> int:
+    """chunks a system partition needs for an image, never fewer than the stock partition's 64."""
+    chunk_bytes = 1 << range_shift(media_size)
+    return max(DEFAULT_SYSTEM_CHUNKS, -(-image_bytes // chunk_bytes))
+
+
 def _guid(name: str) -> bytes:
     # stable per partition identity without any host specific input
     return uuid.uuid5(uuid.NAMESPACE_OID, f"fourscore-lwvm-{name}").bytes
@@ -102,7 +111,7 @@ class LwvmSource:
     """
 
     def __init__(self, system_image: Path, media_size: int = EXPORTED_PAGES * PAGE_BYTES,
-                 system_chunks: int = 64, data_image: Path | None = None) -> None:
+                 system_chunks: int = DEFAULT_SYSTEM_CHUNKS, data_image: Path | None = None) -> None:
         self._path = system_image
         self._size = system_image.stat().st_size
         chunk_bytes = 1 << range_shift(media_size)

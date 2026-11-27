@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,7 +16,7 @@ import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
-from . import (bootlogo, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, kernelboot, kcalls, kernelpatch,
+from . import (bootlogo, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
                kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
                usse, vsvfl, yaftl)
 
@@ -105,8 +106,14 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                          file_patches: list[str] | None = None,
                          configd_quiet: bool = False, data_files: list[str] | None = None,
                          boot_job: list[str] | None = None,
-                         data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES) -> lwvm.LwvmSource:
-    """patches a copy of the root filesystem and formats a data volume from its var template."""
+                         data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES,
+                         jailbreak_payload: jailbreak.Payload | None = None,
+                         system_free_bytes: int = 0,
+                         system_files: list[str] | None = None) -> lwvm.LwvmSource:
+    """patches a copy of the root filesystem and formats a data volume from its var template.
+
+    with a jailbreak payload the system volume is rebuilt from the patched copy (the stock one
+    is full) with the bootstrap on top and system_free_bytes of room for later packages."""
     system = work / "system.hfs"
     shutil.copyfile(rootfs_path, system)
     hfsplus_patch.rewrite_fstab(str(system))
@@ -129,6 +136,10 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
         # the console device is not writable by mobile, so logging needs the job to run as root
         hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, {"UserName": "root"})
     data_image: Path | None = None
+    if system_files and jailbreak_payload is None:
+        raise ValueError("--system-file needs --jailbreak (only the rebuilt system volume has room)")
+    if jailbreak_payload is not None and not data_size:
+        raise ValueError("the jailbreak needs the data volume (its packages live under /var)")
     if data_size:
         # journaled like the device's own data volume, so an emulator stop that skips the guest's
         # unmount is replayed at the next mount instead of leaving /var dirty and unmountable
@@ -136,6 +147,9 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                                                block_bytes=hfsplus_writer.DEVICE_BLOCK_BYTES)
         with hfsplus.Volume(str(system)) as vol:
             hfsplus_writer.populate_from_template(builder, vol, VAR_TEMPLATE)
+        if jailbreak_payload is not None:
+            system = _build_jailbroken_system(system, work, builder, jailbreak_payload, system_free_bytes,
+                                              system_files or [])
         if store is not None:
             builder.add_dir("/keybags", 0o755, 0, 0)
             builder.add_file("/keybags/systembag.kb", store.systembag, 0o600, 0, 0)
@@ -143,14 +157,46 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
             # keybagd logs only to this file, so point it at the uart console for bring up
             builder.add_symlink("/logs/keybagd.log", "/dev/console")
         if disable_autolock:
-            builder.add_file(devprefs.SPRINGBOARD_PREFS_PATH, devprefs.springboard_prefs(), 0o600,
-                             devprefs.MOBILE_UID, devprefs.MOBILE_GID)
+            path = devprefs.SPRINGBOARD_PREFS_PATH
+            if builder.exists(path):
+                builder.replace_file(path, devprefs.springboard_prefs(base=builder.read(path)), 0o600,
+                                     devprefs.MOBILE_UID, devprefs.MOBILE_GID)
+            else:
+                builder.add_file(path, devprefs.springboard_prefs(), 0o600, devprefs.MOBILE_UID, devprefs.MOBILE_GID)
         for spec in data_files or []:
             host, guest, mode = parse_data_file(spec)
             builder.add_file(guest, host.read_bytes(), mode, 0, 0)
         data_image = work / "data.hfs"
         builder.build().write(data_image)
-    return lwvm.LwvmSource(system, data_image=data_image)
+    return lwvm.LwvmSource(system, system_chunks=lwvm.system_chunks_for(system.stat().st_size),
+                           data_image=data_image)
+
+
+def _build_jailbroken_system(patched: Path, work: Path, data: hfsplus_writer.VolumeBuilder,
+                             payload: jailbreak.Payload, free_bytes: int, extra_files: list[str]) -> Path:
+    """rebuilds the system volume from the patched copy with the bootstrap laid over both volumes."""
+    with hfsplus.Volume(str(patched)) as vol:
+        # journaled with the device's 8 KiB blocks like the stock root, so a writable root
+        # survives an emulator stop that skips the guest's unmount
+        system = hfsplus_writer.VolumeBuilder(1 << 30, vol.volume_name(),
+                                              journal_bytes=hfsplus_writer.DEFAULT_JOURNAL_BYTES,
+                                              block_bytes=hfsplus_writer.DEVICE_BLOCK_BYTES)
+        copied = hfsplus_writer.copy_volume(system, vol)
+    stats = jailbreak.apply(payload, system, data)
+    for spec in extra_files:
+        host, guest, mode = parse_system_file(spec)
+        if system.exists(guest):
+            system.replace_file(guest, host.read_bytes(), mode, 0, 0)
+        else:
+            system.add_file(guest, host.read_bytes(), mode, 0, 0)
+    block = system.block
+    system.set_size(-(-(system.required_bytes() + free_bytes) // block) * block)
+    out = work / "system-jailbroken.hfs"
+    system.build().write(out)
+    patched.unlink()
+    print(f"jailbreak: {copied} system entries copied, bootstrap added {stats.added}, replaced {stats.replaced}; "
+          f"system volume {system.size >> 20} MiB")
+    return out
 
 
 def parse_data_file(spec: str) -> tuple[Path, str, int]:
@@ -167,6 +213,22 @@ def parse_data_file(spec: str) -> tuple[Path, str, int]:
         raise ValueError(f"data volume files live under /var, got {parts[1]!r}")
     if ".." in guest.split("/"):
         raise ValueError(f"guest path must not climb out of /var: {parts[1]!r}")
+    mode = int(parts[2], 8) if len(parts) == 3 else 0o644
+    if not 0 <= mode <= 0o7777:
+        raise ValueError(f"bad file mode {parts[2]!r}")
+    return Path(parts[0]), guest, mode
+
+
+def parse_system_file(spec: str) -> tuple[Path, str, int]:
+    """splits HOST:GUEST[:MODE] where GUEST is an absolute system volume path outside /private/var."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1].startswith("/"):
+        raise ValueError(f"expected HOST:/GUEST[:MODE], got {spec!r}")
+    guest = parts[1]
+    if ".." in guest.split("/"):
+        raise ValueError(f"guest path must not contain ..: {guest!r}")
+    if guest == "/private/var" or guest.startswith("/private/var/") or guest.startswith(("/var/", "/etc/", "/tmp/")):
+        raise ValueError(f"use the real path on the system volume (/private/etc, not /etc; /var is --data-file): {guest!r}")
     mode = int(parts[2], 8) if len(parts) == 3 else 0o644
     if not 0 <= mode <= 0o7777:
         raise ValueError(f"bad file mode {parts[2]!r}")
@@ -202,7 +264,9 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
                                           args.springboard_root, args.disable_daemon, args.patch_file,
                                           args.configd_quiet_without_wifi, args.data_file,
                                           shlex.split(args.boot_job) if args.boot_job else None,
-                                          int(args.data_journal_mib) << 20)
+                                          int(args.data_journal_mib) << 20,
+                                          jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
+                                          int(args.system_free_mib) << 20, args.system_file)
         else:
             payload = args.payload.read_bytes() if args.payload else b""
             source = yaftl.BytesSource(payload or bytes(nandimg.PAGE_BYTES))
@@ -521,24 +585,42 @@ def cmd_sgx_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _notify(summary: str, body: str) -> None:
+    """shows a desktop notification; a launch from the app menu has no terminal to print to."""
+    exe = shutil.which("notify-send")
+    if exe is None:
+        return
+    try:
+        subprocess.run([exe, "--app-name=Fourscore", "--icon", str(desktop.ICON), summary, body],
+                       check=False, timeout=10, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        # a missing notification must never turn into a second error
+        pass
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """boots the phone in a window; the nand image persists between runs unless --ephemeral."""
     state_dir = Path(args.state_dir)
-    if args.reset and args.ephemeral:
-        print("error: --reset and --ephemeral exclude each other", file=sys.stderr)
+
+    def fail(message: str) -> int:
+        print(f"error: {message}", file=sys.stderr)
+        if args.notify:
+            _notify("Fourscore could not start", message)
         return 1
+
+    if args.reset and args.ephemeral:
+        return fail("--reset and --ephemeral exclude each other")
     extra = list(args.qemu_args)
     if extra[:1] == ["--"]:
         extra = extra[1:]
     if args.hostfwd and args.net == "none":
-        print("error: --hostfwd needs a network, it cannot go with --net none", file=sys.stderr)
-        return 1
+        return fail("--hostfwd needs a network, it cannot go with --net none")
     try:
         # checked before the state image is touched, so a typo costs nothing
         launch.nic_option(launch.LaunchConfig(net=args.net, hostfwd=list(args.hostfwd)))
     except launch.LaunchError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return fail(str(exc))
 
     shown = [-1]
 
@@ -551,27 +633,58 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"\rcopying base image: {pct}% of {total >> 20} MiB", end="", file=sys.stderr, flush=True)
 
     try:
-        if args.ephemeral:
-            nand = Path(args.base)
-        else:
-            nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=args.reset, progress=report)
-            if fresh:
-                print(f"\ncreated persistent nand image {nand} from {args.base}", file=sys.stderr)
+        # taken before a reset can delete the image, and held until qemu exits
+        with launch.state_lock(state_dir) as lock_fd:
+            if args.ephemeral:
+                nand = Path(args.base)
             else:
-                print(f"using persistent nand image {nand}", file=sys.stderr)
-        cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
-                                  ephemeral=args.ephemeral, display=args.display,
-                                  qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                  hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin, audio=args.audio,
-                                  render_cache=Path(args.render_cache) if args.render_cache else None,
-                                  extra=extra)
-        status = launch.run(cfg)
-    except launch.LaunchError as exc:
+                nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=args.reset, progress=report)
+                if fresh:
+                    print(f"\ncreated persistent nand image {nand} from {args.base}", file=sys.stderr)
+                else:
+                    print(f"using persistent nand image {nand}", file=sys.stderr)
+            cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
+                                      ephemeral=args.ephemeral, display=args.display,
+                                      qmp=Path(args.qmp) if args.qmp else None, net=args.net,
+                                      hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin,
+                                      audio=args.audio,
+                                      render_cache=Path(args.render_cache) if args.render_cache else None,
+                                      extra=extra, inherit_fds=(lock_fd,))
+            status = launch.run(cfg)
+    except (launch.LaunchError, OSError) as exc:
+        return fail(str(exc))
+    if status != 0:
+        message = f"qemu exited with status {status}, see {state_dir / 'qemu.log'}"
+        print(message, file=sys.stderr)
+        if args.notify:
+            _notify("Fourscore stopped with an error", message)
+    return 0 if status == 0 else 1
+
+
+def cmd_install_launcher(args: argparse.Namespace) -> int:
+    """adds or removes the app menu entry that boots the phone without a terminal."""
+    if args.uninstall:
+        removed = desktop.uninstall()
+        print(f"removed {removed}" if removed else "no launcher was installed")
+        return 0
+    run_args = list(args.run_args)
+    if run_args[:1] == ["--"]:
+        run_args = run_args[1:]
+    if not run_args:
+        run_args = list(desktop.DEFAULT_RUN_ARGS)
+    try:
+        # the same parser as a real launch, so a bad option is refused now rather than on every click
+        build_parser().parse_args(["run", *run_args])
+    except SystemExit:
+        print("error: the run options above are not valid", file=sys.stderr)
+        return 1
+    try:
+        path = desktop.install([*run_args, "--notify"])
+    except desktop.DesktopError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if status != 0:
-        print(f"qemu exited with status {status}, see {state_dir / 'qemu.log'}", file=sys.stderr)
-    return 0 if status == 0 else 1
+    print(f"installed {path}; Fourscore is now in the app menu")
+    return 0
 
 
 def cmd_sgx_regress(args: argparse.Namespace) -> int:
@@ -669,7 +782,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fourscore-tools")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("extract", help="decrypt ipsw components and derive emulator inputs")
@@ -721,6 +834,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--boot-job", default=None, metavar="ARGV",
                    help="run this command line as root at boot, output on the uart console (reuses the unused "
                         "sharktrace launchd job), such as '/var/root/glprobe --delay 200'")
+    p.add_argument("--jailbreak", type=Path, default=None, metavar="PAYLOAD_DIR",
+                   help="lay g1lbertJB's bootstrap into the image offline: Cydia.tar, writable suid root, afc2, "
+                        "openssl/openssh/substrate/safe mode queued for cydia's first boot autoinstall "
+                        "(PAYLOAD_DIR is g1lbertJB's payload folder)")
+    p.add_argument("--system-free-mib", type=int, default=1024,
+                   help="free space left on the rebuilt system volume for packages (default 1024, with --jailbreak)")
+    p.add_argument("--system-file", action="append", default=[], metavar="HOST:GUEST[:MODE]",
+                   help="with --jailbreak: add or replace a root owned file on the system volume, such as "
+                        "/private/etc/syslog.conf (repeatable)")
     p.add_argument("--keystore-seed", type=int, default=None,
                    help="seed for the keybag and locker random material (default: os.urandom)")
     p.add_argument("--uid-selector", type=int, default=keybag.DEFAULT_UID_SELECTOR, choices=range(4),
@@ -891,7 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_watch)
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
     p.add_argument("--base", default=str(launch.DEFAULT_BASE),
-                   help="built nand image the persistent copy starts from (default firmware/nand-ad.img)")
+                   help="built nand image the persistent copy starts from (default firmware/nand-ae.img)")
     p.add_argument("--state-dir", default=str(launch.DEFAULT_STATE_DIR),
                    help="directory for the persistent nand.img and run logs (default firmware/state)")
     p.add_argument("--reset", action="store_true",
@@ -922,10 +1044,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
                         "an empty value turns it off")
+    p.add_argument("--notify", action="store_true",
+                   help="also show launch errors as desktop notifications, for runs without a terminal")
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)
-    args = parser.parse_args(argv)
+    p = sub.add_parser("install-launcher", help="add an app menu entry that boots the phone without a terminal")
+    p.add_argument("--uninstall", action="store_true", help="remove the app menu entry instead")
+    p.add_argument("run_args", nargs=argparse.REMAINDER,
+                   help="run options for the entry after --, such as -- --skin white "
+                        f"(default {' '.join(desktop.DEFAULT_RUN_ARGS)})")
+    p.set_defaults(func=cmd_install_launcher)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     try:
         result: int = args.func(args)
         return result
@@ -934,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
             bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError, sgxprog.ProgError,
-            pds.PdsError, usse.UsseError) as exc:
+            pds.PdsError, usse.UsseError, jailbreak.JailbreakError, desktop.DesktopError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
