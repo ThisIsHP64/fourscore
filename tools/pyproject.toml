@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
+# 77 is the first release that reads an spdx license expression
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +8,7 @@ name = "fourscore_tools"
 version = "0.1.0"
 description = "firmware tooling for the fourscore iphone 4 emulator"
 requires-python = ">=3.12"
+license = "GPL-2.0-or-later"
 dependencies = ["cryptography>=42"]
 
 [project.scripts]

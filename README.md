@@ -97,3 +97,19 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 
 `docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, and `docs/nand-a4.md` the
 flash.
+
+## License
+
+Copyright (C) 2026 Hunter Pageau (ThisIsHP64)
+
+Fourscore is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+
+Two parts carry their own terms:
+
+- The emulator lives in the [qemu-fourscore](https://github.com/ThisIsHP64/qemu-fourscore) fork, and QEMU as a whole
+  is licensed under the GPL, version 2 (see `qemu/LICENSE`). The Fourscore additions there are GPL version 2 or later.
+- The device frame artwork and the app icon in `assets/` are CC BY-SA 3.0; see
+  [assets/skins/LICENSE.md](assets/skins/LICENSE.md).
