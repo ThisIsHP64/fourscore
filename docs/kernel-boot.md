@@ -1448,3 +1448,18 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
   maps every page of the volume in the FTL and the data pages are encrypted, so the image now allocates about 15 GB
   on the host instead of 3.6 GB. Live (ephemeral): fsck clean, `/` and `/private/var` mount journaled, no panic.
   `firmware/state/nand.img` reset from it.
+
+## Session 72: Setup suggests the United States
+
+- Setup.app (strings) picks its suggested country from telephony (`getCountryFromTelephony`, no SIM here) or from
+  Wi-Fi scans (`countryScanUpdate`, `WiFiNetworkGet11dCountryCodeFromIe`), not from syscfg `Regn` or the device tree
+  `region-info` (both already `LL/A`). The emulated access point sent no 802.11d element, so Setup had nothing to
+  suggest and showed the whole list.
+- `bcm4329-fw.c`: the scan result's bss now carries a Country element (id 7) after the DS channel: the code, an
+  environment byte ' ' (any), and one triplet: channels 1 to max(11, ap channel) at 30 dBm. New property
+  `ap-country` (default `US`, two upper case letters, refused otherwise), so another region is
+  `./fourscore -- -global bcm4329-sdio.ap-country=GB`. `WL_BSS_MAX` grew to fixed part + 96 so a 32 byte SSID still
+  fits.
+- Live (ephemeral nand-ae): after the language screen, "Country or Region" shows United States checked plus
+  "Show More...".
+- Tests: `sdio/bcm/scan-finds-ap` checks the element bytes; 128 qtests pass.
