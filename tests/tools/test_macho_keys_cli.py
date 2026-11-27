@@ -57,6 +57,18 @@ def test_key_loading_and_validation(tmp_path: Path) -> None:
         keys.load(bad)
 
 
+def test_key_loading_accepts_current_ipsw_me_shape(tmp_path: Path) -> None:
+    # the live api gives archive paths, repeats entries and an empty rootfs iv
+    path = tmp_path / "k.json"
+    logo = {"image": "AppleLogo", "filename": "Firmware/all_flash/all_flash.n90ap.production/logo.img3",
+            "iv": "01" * 16, "key": "02" * 32}
+    path.write_text(json.dumps({"keys": [logo, logo, {"image": "RootFS", "filename": "root.dmg", "iv": "",
+                                                      "key": "ab" * 36}]}))
+    db = keys.load(path)
+    assert sorted(db) == ["logo.img3", "root.dmg"]
+    assert db["logo.img3"].is_img3 and not db["root.dmg"].is_img3
+
+
 def test_extract_end_to_end(tmp_path: Path) -> None:
     iv, key = b"\x11" * 16, b"\x22" * 32
     plain = b"iBoot-test" + b"\x00" * 50

@@ -1463,3 +1463,25 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
 - Live (ephemeral nand-ae): after the language screen, "Country or Region" shows United States checked plus
   "Show More...".
 - Tests: `sdio/bcm/scan-finds-ap` checks the element bytes; 128 qtests pass.
+
+## Session 73: one command setup for other people's machines
+
+- `./fourscore setup --ipsw IPSW --keys KEYS [--jailbreak G1LBERTJB] [--force] [--keep-work]` (`setup.py`) runs
+  the five development commands in process (`extract`, `rootfs-extract`, `kernel-patch --scheme-match-category
+  --disable-idle-sleep`, `kernel-prep` with the logo, `nand-build --data-size 11.96875 --patch-file
+  /usr/libexec/lockdownd:b956:3ff471af:00bf00bf [--jailbreak]`). Each step is an argv through the real parser, so
+  the recipe is the documented command line. Unlike nand-ae, it uses no `--keystore-seed` (the keystore is random
+  per phone) and no `--keybagd-console`.
+- Inputs are checked before anything is written: existing outputs (needs `--force`), the key file (must hold
+  Kernelcache, DeviceTree, AppleLogo and RootFS), the g1lbertJB checkout or its `payload/`, 20 GiB free, and the
+  IPSW SHA1 `1209f57051f675d0328c08a894b073589f9eeb20`. Outputs are written as `.partial` and renamed at the end,
+  the work dir is a fresh `setup-work-*` that is removed afterwards, and `setup.json` records the build.
+- Built files live in `paths.data_home()`: `$FOURSCORE_HOME`, else `$XDG_DATA_HOME/fourscore`, else
+  `~/.local/share/fourscore` (`boot.fsb`, `nand-base.img`, `state/`). `launch.DEFAULT_*` come from there, so the
+  repo's `firmware/` is no longer a default.
+- `keys.load` accepts today's api.ipsw.me v4 key lists: archive path filenames (matched by bare name), repeated
+  entries, and an empty RootFS `iv`. The local `firmware/keys` file and a fresh download hold the same keys.
+- Verified: the setup bundle is byte identical to `boot-video7.fsb`. The setup recipe with `--keystore-seed 1
+  --keybagd-console` added gives a NAND byte identical to `nand-ae.img`. Setup took 51 s with Cydia. The random
+  keystore phone boots ephemeral to the Setup welcome screen. 382 pytest, mypy strict clean.
+- New top level `README.md` for users.

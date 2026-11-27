@@ -77,6 +77,15 @@ def desktop_entry(script: Path, icon: Path, run_args: list[str]) -> str:
     ])
 
 
+def entry_args(run_args: list[str]) -> list[str]:
+    """the run options an entry launches with; a click has no terminal, so failures become notifications."""
+    return [*run_args, "--notify"]
+
+
+def entry_path(apps_dir: Path | None = None) -> Path:
+    return (apps_dir if apps_dir is not None else applications_dir()) / DESKTOP_FILE_NAME
+
+
 def install(run_args: list[str], apps_dir: Path | None = None,
             script: Path = LAUNCHER_SCRIPT, icon: Path = ICON) -> Path:
     """writes the launcher entry and returns its path.
@@ -87,10 +96,9 @@ def install(run_args: list[str], apps_dir: Path | None = None,
         raise DesktopError(f"launcher script {script} not found or not executable")
     if not icon.is_file():
         raise DesktopError(f"launcher icon {icon} not found (make it with tools/skins/make_icon.py)")
-    target_dir = apps_dir if apps_dir is not None else applications_dir()
+    path = entry_path(apps_dir)
     text = desktop_entry(script.resolve(), icon.resolve(), run_args)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / DESKTOP_FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".partial")
     try:
         tmp.write_text(text, encoding="utf-8")
@@ -104,7 +112,7 @@ def install(run_args: list[str], apps_dir: Path | None = None,
 
 def uninstall(apps_dir: Path | None = None) -> Path | None:
     """removes the launcher entry; returns its path, or None when none was installed."""
-    path = (apps_dir if apps_dir is not None else applications_dir()) / DESKTOP_FILE_NAME
+    path = entry_path(apps_dir)
     if not path.exists():
         return None
     path.unlink()

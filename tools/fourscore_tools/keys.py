@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 class KeyDatabaseError(ValueError):
@@ -51,7 +51,10 @@ def load(path: Path) -> dict[str, FirmwareKey]:
         image, filename = e.get("image"), e.get("filename")
         if not isinstance(image, str) or not isinstance(filename, str):
             raise KeyDatabaseError("key entry missing image or filename")
-        iv = _hex(e["iv"], 16, f"{image} iv") if "iv" in e else None
+        # newer key lists give archive paths and repeat entries; files are matched by bare name
+        filename = PurePosixPath(filename).name
+        # they also give the rootfs an empty iv instead of leaving it out
+        iv = _hex(e["iv"], 16, f"{image} iv") if e.get("iv") else None
         # the rootfs vfdecrypt key is 36 bytes (aes key plus hmac key) and has no iv
         key = _hex(e.get("key"), 32 if iv is not None else None, f"{image} key")
         out[filename] = FirmwareKey(image, filename, iv, key)

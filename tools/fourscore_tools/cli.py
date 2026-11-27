@@ -17,7 +17,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, pds, rootfs, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
+               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -599,6 +599,25 @@ def _notify(summary: str, body: str) -> None:
         pass
 
 
+def _needs_setup(args: argparse.Namespace) -> bool:
+    """true when run would use the setup outputs and they are not built yet; custom paths fail as before."""
+    defaults = Path(args.bundle) == launch.DEFAULT_BUNDLE and Path(args.base) == launch.DEFAULT_BASE
+    return defaults and not (launch.DEFAULT_BUNDLE.is_file() and launch.DEFAULT_BASE.is_file())
+
+
+def _setup_before_run() -> str | None:
+    """opens the setup window for a first launch; returns why the phone cannot start, or None to go on."""
+    from . import setup_gui
+
+    try:
+        outcome = setup_gui.open_setup(paths.data_home(), start_after=True)
+    except setup_gui.GuiUnavailable:
+        return launch.SETUP_HINT
+    if outcome is not setup_gui.Outcome.START:
+        return launch.SETUP_HINT
+    return None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """boots the phone in a window; the nand image persists between runs unless --ephemeral."""
     state_dir = Path(args.state_dir)
@@ -621,6 +640,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         launch.nic_option(launch.LaunchConfig(net=args.net, hostfwd=list(args.hostfwd)))
     except launch.LaunchError as exc:
         return fail(str(exc))
+
+    if _needs_setup(args):
+        message = _setup_before_run()
+        if message is not None:
+            return fail(message)
 
     shown = [-1]
 
@@ -679,12 +703,24 @@ def cmd_install_launcher(args: argparse.Namespace) -> int:
         print("error: the run options above are not valid", file=sys.stderr)
         return 1
     try:
-        path = desktop.install([*run_args, "--notify"])
+        path = desktop.install(desktop.entry_args(run_args))
     except desktop.DesktopError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"installed {path}; Fourscore is now in the app menu")
     return 0
+
+
+def _run_subcommand(argv: list[str]) -> int:
+    """runs one fourscore-tools subcommand in this process, for setup's pipeline."""
+    sub_args = build_parser().parse_args(argv)
+    status: int = sub_args.func(sub_args)
+    return status
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """builds the boot bundle and base nand image from the user's ipsw and keys."""
+    return setup.cmd_setup(args, _run_subcommand, start_phone=lambda: cmd_run(build_parser().parse_args(["run"])))
 
 
 def cmd_sgx_regress(args: argparse.Namespace) -> int:
@@ -1013,14 +1049,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_watch)
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
     p.add_argument("--base", default=str(launch.DEFAULT_BASE),
-                   help="built nand image the persistent copy starts from (default firmware/nand-ae.img)")
+                   help="built nand image the persistent copy starts from (default from ./fourscore setup, under $FOURSCORE_HOME or ~/.local/share/fourscore)")
     p.add_argument("--state-dir", default=str(launch.DEFAULT_STATE_DIR),
-                   help="directory for the persistent nand.img and run logs (default firmware/state)")
+                   help="directory for the persistent nand.img and run logs (default the state folder next to the base image)")
     p.add_argument("--reset", action="store_true",
                    help="discard the persistent image and start again from the base image (erases the phone)")
     p.add_argument("--ephemeral", action="store_true",
                    help="boot the base image with writes discarded at exit, the persistent image is untouched")
-    p.add_argument("--bundle", default=str(launch.DEFAULT_BUNDLE), help="boot bundle from kernel-prep")
+    p.add_argument("--bundle", default=str(launch.DEFAULT_BUNDLE), help="boot bundle from kernel-prep (default from ./fourscore setup)")
     p.add_argument("--qemu", default=str(launch.DEFAULT_QEMU), help="qemu-system-arm binary")
     p.add_argument("--display", default="sdl", choices=("sdl", "none"),
                    help="sdl opens a window (default), none runs headless")
@@ -1049,6 +1085,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)
+    p = sub.add_parser("setup", help="build the phone from your ipsw and key file (run this once before run); "
+                       "opens the setup window unless --ipsw and --keys are given")
+    p.add_argument("--ipsw", type=Path, default=None, help=f"path to {setup.IPSW_NAME}")
+    p.add_argument("--keys", type=Path, default=None,
+                   help="firmware key list for iPhone3,1 build 9B208 as json (the ipsw.me keys api format)")
+    p.add_argument("--jailbreak", type=Path, default=None, metavar="G1LBERTJB_DIR",
+                   help="g1lbertJB checkout (or its payload folder) to install Cydia; leave out for a stock phone")
+    p.add_argument("--force", action="store_true", help="rebuild even if a phone is already built (saved state is kept)")
+    p.add_argument("--keep-work", action="store_true", help="keep the decrypted intermediate files")
+    p.set_defaults(func=cmd_setup)
     p = sub.add_parser("install-launcher", help="add an app menu entry that boots the phone without a terminal")
     p.add_argument("--uninstall", action="store_true", help="remove the app menu entry instead")
     p.add_argument("run_args", nargs=argparse.REMAINDER,
@@ -1068,7 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
             bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError, sgxprog.ProgError,
-            pds.PdsError, usse.UsseError, jailbreak.JailbreakError, desktop.DesktopError) as exc:
+            pds.PdsError, usse.UsseError, jailbreak.JailbreakError, desktop.DesktopError, setup.SetupError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

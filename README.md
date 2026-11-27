@@ -1,0 +1,99 @@
+# Fourscore
+
+An iPhone 4 (GSM, `iPhone3,1`) emulator for Linux, built on QEMU. It boots iOS 5.1.1 straight into its kernel
+(no iBoot, no restore), and the phone it builds is jailbroken offline if you want Cydia.
+
+What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), touch
+through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, Wi-Fi with real Internet
+(Safari, App Store pages), the clock, persistence between runs, a clean power off, and Cydia.
+
+What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, the microphone, and
+keyboard passthrough.
+
+No Apple software ships with this project. You supply the firmware and keys yourself.
+
+## AI usage disclosure
+
+Claude Code was used throughout the development process, particularly during reverse engineering stages. If you do not want to use Fourscore because of this, I entirely understand. All features have been thoroughly tested and visually inspected.
+
+## Requirements
+
+- Linux on x86_64 with about 20 GiB of free disk space (the phone's flash image takes about 15 GiB)
+- Python 3.12 or newer, with tkinter for the setup window (`python3-tk` on Debian and Ubuntu)
+- To build QEMU: gcc or clang, meson, ninja, pkg-config, and the development packages for glib, pixman, SDL2,
+  libslirp, epoxy, Vulkan and PipeWire
+- Optional: a Vulkan capable GPU for `--renderer vulkan` (the CPU renderer works everywhere)
+
+## Build
+
+```sh
+git clone --recurse-submodules <this repository> fourscore
+cd fourscore
+
+# the emulator
+mkdir -p build/qemu && cd build/qemu
+../../qemu/configure --target-list=arm-softmmu --disable-werror --disable-docs \
+    --enable-sdl --enable-slirp --enable-opengl
+ninja
+cd ../..
+
+# the firmware tools
+python3 -m venv .venv
+.venv/bin/pip install -e tools
+```
+
+## Get the firmware
+
+Put these anywhere you like:
+
+1. **The iOS 5.1.1 restore image for the iPhone 4 (GSM)**, `iPhone3,1_5.1.1_9B208_Restore.ipsw`. It is listed on
+   ipsw.me under iPhone 4 (GSM). Setup checks its SHA1 (`1209f57051f675d0328c08a894b073589f9eeb20`) and refuses any
+   other file.
+2. **The firmware keys for that build** as JSON. Save the response of
+   `https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208` to a file, such as `keys.json`.
+3. **Optional, for Cydia:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the Cydia bootstrap).
+   Leave it out for a stock phone.
+
+## Set up the phone (once)
+
+```sh
+./fourscore setup
+```
+
+A window opens and asks for the files above. It looks for them in the current folder, this folder, Downloads,
+Desktop, and your home folder first, and checks each one as soon as it is chosen. Check **Install Cydia** to add the
+jailbreak. Then click **Build**. Building takes a minute or two: it decrypts the firmware, patches the kernel, and
+builds the boot bundle and the phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use
+another folder). The decrypted intermediate files are deleted when it finishes.
+
+Running `./fourscore` before setup, or clicking the app menu icon, opens the same window and boots the phone once
+it is built. Run `./fourscore setup` again to rebuild, for example to add Cydia later. Your saved phone is kept.
+
+Without a display (over SSH, or in a script), pass the files as flags instead:
+
+```sh
+./fourscore setup --ipsw path/to/iPhone3,1_5.1.1_9B208_Restore.ipsw --keys path/to/keys.json \
+    [--jailbreak path/to/g1lbertJB] [--force]
+```
+
+## Run
+
+```sh
+./fourscore                      # opens the phone in a window
+./fourscore --renderer vulkan    # draw on the host GPU
+./fourscore --skin white         # white frame; none shows the bare screen
+./fourscore install-launcher     # add Fourscore to the app menu
+./fourscore --help               # every option
+```
+
+- Click the frame's buttons for Home, Sleep/Wake, volume, and the mute switch. Drag on the screen to swipe.
+- The phone keeps its state between runs in `~/.local/share/fourscore/state`. `./fourscore --reset` erases it and
+  starts again from the freshly built image. `--ephemeral` runs without saving anything.
+- Power off from inside iOS (hold Sleep/Wake, then slide), or simply close the window.
+- To reach the phone's SSH server (Cydia installs OpenSSH), add `--hostfwd tcp::2222-:22`, then
+  `ssh -p 2222 root@localhost` (password `alpine`; change it).
+
+## Docs
+
+`docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, and `docs/nand-a4.md` the
+flash.

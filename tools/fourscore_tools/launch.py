@@ -18,11 +18,15 @@ from pathlib import Path
 from typing import Callable, Iterator
 from contextlib import contextmanager
 
+from . import paths
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
-DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video7.fsb"
-DEFAULT_BASE = ROOT / "firmware" / "nand-ae.img"
-DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
+# built by ./fourscore setup; FOURSCORE_HOME moves them
+DEFAULT_BUNDLE = paths.bundle_path()
+DEFAULT_BASE = paths.base_image_path()
+DEFAULT_STATE_DIR = paths.state_dir()
+SETUP_HINT = "no phone built yet, run ./fourscore setup (see README.md)"
 STATE_IMAGE_NAME = "nand.img"
 # held for as long as a run uses a state directory; two qemus writing one nand image would corrupt it
 STATE_LOCK_NAME = "run.lock"
@@ -148,7 +152,7 @@ def ensure_state_image(base: Path, state_dir: Path, reset: bool = False,
             raise LaunchError(f"{image} exists but is not a regular file")
         return image, False
     if not base.is_file():
-        raise LaunchError(f"base nand image {base} not found (build one with nand-build)")
+        raise LaunchError(f"base nand image {base} not found: {SETUP_HINT}")
     state_dir.mkdir(parents=True, exist_ok=True)
     # a reset removes the old image first so a failed copy cannot be mistaken for saved state
     image.unlink(missing_ok=True)
@@ -299,7 +303,7 @@ def check_inputs(cfg: LaunchConfig) -> None:
     if not cfg.qemu.is_file() or not os.access(cfg.qemu, os.X_OK):
         raise LaunchError(f"qemu binary {cfg.qemu} not found or not executable (build it with ninja -C build/qemu)")
     if not cfg.bundle.is_file():
-        raise LaunchError(f"boot bundle {cfg.bundle} not found (build one with kernel-prep)")
+        raise LaunchError(f"boot bundle {cfg.bundle} not found: {SETUP_HINT}")
     if not cfg.nand.is_file():
         raise LaunchError(f"nand image {cfg.nand} not found")
     layout = skin_layout(cfg.skin, cfg.skins_dir)
