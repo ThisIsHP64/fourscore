@@ -267,3 +267,60 @@ def test_cli_run_render_cache_option(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert captured[0].render_cache == tmp_path / "rc"
     assert cli.main(common + ["--render-cache", ""]) == 0
     assert captured[1].render_cache is None
+
+
+def test_build_argv_skin(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skins_dir=tmp_path / "skins")
+    machine = launch.build_argv(cfg)[2]
+    # the black frame is the default
+    assert machine == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'},skin={tmp_path / 'skins' / 'black' / 'skin.json'}"
+    cfg.skin = "white"
+    assert launch.build_argv(cfg)[2].endswith(f",skin={tmp_path / 'skins' / 'white' / 'skin.json'}")
+    cfg.skin = "none"
+    assert launch.build_argv(cfg)[2] == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'}"
+    cfg.skin = "pink"
+    with pytest.raises(launch.LaunchError, match="not one of"):
+        launch.build_argv(cfg)
+
+
+def test_build_argv_skin_refuses_comma(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skins_dir=tmp_path / "a,b")
+    with pytest.raises(launch.LaunchError, match="comma"):
+        launch.build_argv(cfg)
+
+
+def test_check_inputs_reports_missing_skin(tmp_path: Path) -> None:
+    qemu = tmp_path / "q"
+    qemu.write_bytes(b"")
+    qemu.chmod(0o755)
+    for name in ("b.fsb", "n.img"):
+        (tmp_path / name).write_bytes(b"x")
+    cfg = launch.LaunchConfig(qemu=qemu, bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skins_dir=tmp_path / "skins")
+    with pytest.raises(launch.LaunchError, match="skin layout"):
+        launch.check_inputs(cfg)
+    cfg.skin = "none"
+    launch.check_inputs(cfg)
+
+
+def test_shipped_skins_exist() -> None:
+    for name in launch.SKINS:
+        layout = launch.skin_layout(name)
+        if layout is not None:
+            assert layout.is_file()
+            assert (layout.parent / "frame.png").is_file()
+
+
+def test_cli_run_skin_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
+    assert cli.main(["run", "--base", str(base), "--ephemeral"]) == 0
+    assert captured[0].skin == "black"
+    assert cli.main(["run", "--base", str(base), "--ephemeral", "--skin", "white"]) == 0
+    assert captured[1].skin == "white"
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--base", str(base), "--ephemeral", "--skin", "pink"])

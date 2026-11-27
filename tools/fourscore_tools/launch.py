@@ -31,6 +31,18 @@ WIFI_NIC_MODEL = "bcm4329-sdio"
 NET_MODES = ("user", "none")
 # cpu = software renderer, vulkan = pixel stage on the host gpu (falls back to the cpu without one)
 RENDERERS = ("cpu", "vulkan")
+# device frames drawn around the screen (assets/skins/<name>/skin.json); none shows the bare panel
+SKINS_DIR = ROOT / "assets" / "skins"
+SKINS = ("black", "white", "none")
+
+
+def skin_layout(name: str, skins_dir: Path = SKINS_DIR) -> Path | None:
+    """the layout file of a device frame, or None for the bare panel."""
+    if name not in SKINS:
+        raise LaunchError(f"skin {name!r} is not one of {', '.join(SKINS)}")
+    if name == "none":
+        return None
+    return skins_dir / name / "skin.json"
 
 
 def default_render_cache() -> Path:
@@ -148,6 +160,8 @@ class LaunchConfig:
     net: str = "user"
     hostfwd: list[str] = field(default_factory=list)
     renderer: str = "cpu"
+    skin: str = "black"
+    skins_dir: Path = SKINS_DIR
     # pipeline cache file of the vulkan renderer; its spir-v sits next to it in <path>-spv
     render_cache: Path | None = None
     extra: list[str] = field(default_factory=list)
@@ -201,9 +215,16 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         # the phone has a touch panel and no pointer of its own, so the host cursor
         # must stay visible over the window; sdl hides it in absolute mode otherwise
         display = f"{cfg.display},show-cursor=on"
+    machine = f"fourscore-n90,boot-bundle={cfg.bundle}"
+    layout = skin_layout(cfg.skin, cfg.skins_dir)
+    if layout is not None:
+        # qemu splits option values at commas, so such a path would silently set the wrong property
+        if "," in str(layout):
+            raise LaunchError(f"skin layout path {layout} must not contain a comma")
+        machine += f",skin={layout}"
     argv = [
         str(cfg.qemu),
-        "-M", f"fourscore-n90,boot-bundle={cfg.bundle}",
+        "-M", machine,
         "-name", "Fourscore",
         # the guest powers off through the pmu and qemu exits; a guest restart does not
         # come back up in this machine yet, so it ends the run the same way
@@ -237,6 +258,9 @@ def check_inputs(cfg: LaunchConfig) -> None:
         raise LaunchError(f"boot bundle {cfg.bundle} not found (build one with kernel-prep)")
     if not cfg.nand.is_file():
         raise LaunchError(f"nand image {cfg.nand} not found")
+    layout = skin_layout(cfg.skin, cfg.skins_dir)
+    if layout is not None and not layout.is_file():
+        raise LaunchError(f"skin layout {layout} not found")
     if cfg.qmp is not None and len(os.fsencode(cfg.qmp)) >= 108:
         raise LaunchError(f"qmp socket path {cfg.qmp} is longer than the 107 byte unix socket limit")
 

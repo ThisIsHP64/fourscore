@@ -963,7 +963,8 @@ right lpn).
 - New `qemu/hw/arm/s5l8930/button-keys.c` (`fourscore-button-keys`, created and wired in `s5l8930.c`): a QEMU input
   handler that maps host keys to the gpio `button` inputs. Home = home, End = power (hold), PageUp / PageDown = volume
   up / down, R = ringer switch (toggles per press). Momentary buttons stay pressed for at least `min-hold-ms`
-  (default 500, virtual clock) so a quick tap survives the deferred handler.
+  (default 500, virtual clock) so a quick tap survives the deferred handler. (Session 67 replaced the key binds with
+  clickable buttons on a device frame, see "Session 67: the window is an iPhone 4".)
 - Result on nand-z: End and Home each wake the panel (`_lcdEnable: enable: 1`, lock screen back, off again about 6 s
   later). Volume does not wake it, as on a real locked iPhone. Monitor `sendkey end` works in `-display none` runs.
 - Tests: 8 new qtests (`gpio-ic/button-edges-latch`, `button-masked-is-quiet`, `button-level-pin-holds`,
@@ -1232,3 +1233,47 @@ did not reset in 5 msecs", `swapBusy: 1`). Every other process was still alive, 
   battery, and the next boot then recovers in about 2.5 s.
 - qtests `pmu/power-off` (a SHUTDOWN event with reason guest-shutdown, nothing on a write without bit 0) and
   `pmu/restart` (a RESET event with reason guest-reset).
+
+## Session 67: the window is an iPhone 4 (2026-11-26)
+
+The window shows the screen inside a picture of the phone, and a mouse press on one of the drawn buttons presses it
+in the guest. This replaces the host key binds of session 29 (Home, End, PageUp, PageDown, R are gone).
+
+- Skins live in `assets/skins/<name>/`: `frame.png` and `skin.json`. `black` is a straight-on iPhone 4 mock
+  (758x1493, transparent outside the body; "IPhone 4 Mock No Shadow PSD.png" by Justin14 on Wikimedia Commons,
+  CC BY-SA 3.0, attribution and changes in `assets/skins/LICENSE.md`, which the derived white frame shares),
+  `white` is derived from it by `tools/skins/make_white.py` (system
+  `python3 -I` with Pillow, numpy and scipy: white glass and gasket, white home button with a grey square, the steel
+  band, camera and earpiece kept; the body mask is padded before the distance transform because the body touches
+  the image's right and bottom edges, and dark pixels inside the band depth count as gasket since the band's width
+  wavers in the corners). `./fourscore --skin black|white|none` picks one (default black, `none` = the bare
+  640x960 panel with no buttons). The launcher passes `-M fourscore-n90,...,skin=<skin.json>`.
+- `skin.json`: `frame` (png, relative to the json), `size` [w, h] (must match the png; required without one, then
+  the frame is a solid `background`), `screen` [x, y] of the 640x960 panel, `background` "#rrggbb" that the png's
+  transparency is flattened onto, `buttons` {home, power, volume-up, volume-down, ringer: [x, y, w, h]}. Unknown
+  keys or buttons, rects outside the frame and a screen that does not fit are refused at startup with a `skin:`
+  error. Hit rects are wider than the drawn side buttons, which are only about 6 px thick.
+- Black and white layout: screen at (62, 267); home [304, 1285, 150, 150], power [500, 0, 140, 24] (top edge,
+  right), ringer [0, 124, 24, 90], volume up [0, 290, 24, 72], volume down [0, 420, 24, 76] (left edge).
+  Scripts that used `send-key end` now click instead: QMP `input-send-event` with abs x = px * 0x7fff / 758 and
+  y = py * 0x7fff / 1493 plus a left `btn` event, e.g. power at (570, 10), home at (380, 1360). The panel itself
+  starts at frame (62, 267), so panel coordinates from older notes need that offset.
+- QEMU: `hw/arm/s5l8930/skin.c` (`fourscore-skin`, a SoC child with `layout`, `min-hold-ms`, link `touch`) is the
+  only pointer handler. The input layer gives each event kind to one handler, so touch and buttons cannot listen
+  separately. A left press is placed at the next sync and then drives one thing until it is let go: the finger when
+  it lands on the panel (motion clamped to the panel edges, so a swipe may leave it), a button when it lands in a
+  hit rect (momentary buttons keep the 500 ms minimum hold, the ringer toggles per press), nothing otherwise.
+  `skin-layout.c` parses the json (`qobject_from_json`) and reads the png with libpng's simplified API.
+  `multitouch-n1.c` lost its own input handler and exports `multitouch_n1_move/press/sync` (panel position as
+  0..`INPUT_EVENT_ABS_MAX`). The machine property `skin` reaches the SoC as `skin-layout`.
+- `displaypipe.c`: `s5l8930_displaypipe_set_frame` makes the console frame sized. The frame is copied into a new
+  surface or after an invalidate only; each refresh clears and redraws just the panel rectangle.
+- `ui/sdl2.c`: the window opens scaled down (aspect kept) when the surface is larger than 90% of the display's usable
+  area (about 505x995 on 1080p); scaling is linear instead of nearest; with the 2D renderer the pointer is mapped
+  through the letterbox, so clicks stay accurate after the window is resized to another shape.
+- Tests: qtests `skin/click-presses-button`, `long-hold-releases-at-once`, `repress-extends-tap`, `ringer-toggles`,
+  `bezel-click-does-nothing`, `screen-touch-maps-panel` (panel centre, clamped drag above the frame),
+  `bad-layouts-refused` (replace the 4 `button-keys` tests; 118 pass); pytest `--skin` argv, comma refusal, missing
+  layout, shipped skins exist (335 pass). Live on the persistent profile copy with Vulkan: power click wakes and
+  sleeps, home wakes, drag unlocks, volume up shows the volume HUD, ringer shows the silent bell, a 3.5 s power hold
+  shows slide to power off and sliding it ends QEMU in 2 s; `--skin white` boots.

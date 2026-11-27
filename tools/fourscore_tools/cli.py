@@ -562,7 +562,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
                                   ephemeral=args.ephemeral, display=args.display,
                                   qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                  hostfwd=list(args.hostfwd), renderer=args.renderer,
+                                  hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin,
                                   render_cache=Path(args.render_cache) if args.render_cache else None,
                                   extra=extra)
         status = launch.run(cfg)
@@ -913,6 +913,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--renderer", default="cpu", choices=launch.RENDERERS,
                    help="cpu draws with the software renderer (default), vulkan runs the pixel stage on the "
                         "host gpu and falls back to the cpu when no device is usable")
+    p.add_argument("--skin", default="black", choices=launch.SKINS,
+                   help="device frame around the screen whose buttons take mouse clicks: black (default), white, "
+                        "or none for the bare screen without buttons")
     p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
                         "an empty value turns it off")
