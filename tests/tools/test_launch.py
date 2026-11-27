@@ -274,12 +274,28 @@ def test_build_argv_skin(tmp_path: Path) -> None:
                               log_dir=tmp_path, skins_dir=tmp_path / "skins")
     machine = launch.build_argv(cfg)[2]
     # the black frame is the default
-    assert machine == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'},skin={tmp_path / 'skins' / 'black' / 'skin.json'}"
+    assert machine == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'},audiodev=snd0,skin={tmp_path / 'skins' / 'black' / 'skin.json'}"
     cfg.skin = "white"
     assert launch.build_argv(cfg)[2].endswith(f",skin={tmp_path / 'skins' / 'white' / 'skin.json'}")
     cfg.skin = "none"
-    assert launch.build_argv(cfg)[2] == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'}"
+    assert launch.build_argv(cfg)[2] == f"fourscore-n90,boot-bundle={tmp_path / 'b.fsb'},audiodev=snd0"
     cfg.skin = "pink"
+    with pytest.raises(launch.LaunchError, match="not one of"):
+        launch.build_argv(cfg)
+
+
+def test_build_argv_audio(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skin="none")
+    argv = launch.build_argv(cfg)
+    # pipewire is the default, and the machine routes the speaker to that backend
+    assert argv[argv.index("-audiodev") + 1] == "pipewire,id=snd0"
+    assert argv[2].endswith(",audiodev=snd0")
+    for drv in ("pa", "alsa", "sdl", "none"):
+        cfg.audio = drv
+        argv = launch.build_argv(cfg)
+        assert argv[argv.index("-audiodev") + 1] == f"{drv},id=snd0"
+    cfg.audio = "oss,id=x"
     with pytest.raises(launch.LaunchError, match="not one of"):
         launch.build_argv(cfg)
 

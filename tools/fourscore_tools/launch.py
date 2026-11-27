@@ -18,7 +18,7 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
-DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video6.fsb"
+DEFAULT_BUNDLE = ROOT / "firmware" / "boot-video7.fsb"
 DEFAULT_BASE = ROOT / "firmware" / "nand-ad.img"
 DEFAULT_STATE_DIR = ROOT / "firmware" / "state"
 STATE_IMAGE_NAME = "nand.img"
@@ -34,6 +34,9 @@ RENDERERS = ("cpu", "vulkan")
 # device frames drawn around the screen (assets/skins/<name>/skin.json); none shows the bare panel
 SKINS_DIR = ROOT / "assets" / "skins"
 SKINS = ("black", "white", "none")
+# host audio drivers for the speaker; none still runs the guest audio clock, just silently
+AUDIO_DRIVERS = ("pipewire", "pa", "alsa", "sdl", "none")
+AUDIODEV_ID = "snd0"
 
 
 def skin_layout(name: str, skins_dir: Path = SKINS_DIR) -> Path | None:
@@ -161,6 +164,7 @@ class LaunchConfig:
     hostfwd: list[str] = field(default_factory=list)
     renderer: str = "cpu"
     skin: str = "black"
+    audio: str = "pipewire"
     skins_dir: Path = SKINS_DIR
     # pipeline cache file of the vulkan renderer; its spir-v sits next to it in <path>-spv
     render_cache: Path | None = None
@@ -215,7 +219,9 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         # the phone has a touch panel and no pointer of its own, so the host cursor
         # must stay visible over the window; sdl hides it in absolute mode otherwise
         display = f"{cfg.display},show-cursor=on"
-    machine = f"fourscore-n90,boot-bundle={cfg.bundle}"
+    if cfg.audio not in AUDIO_DRIVERS:
+        raise LaunchError(f"audio driver {cfg.audio!r} is not one of {', '.join(AUDIO_DRIVERS)}")
+    machine = f"fourscore-n90,boot-bundle={cfg.bundle},audiodev={AUDIODEV_ID}"
     layout = skin_layout(cfg.skin, cfg.skins_dir)
     if layout is not None:
         # qemu splits option values at commas, so such a path would silently set the wrong property
@@ -236,6 +242,7 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         "-d", "guest_errors",
         "-D", str(cfg.log_dir / "qemu.log"),
     ]
+    argv += ["-audiodev", f"{cfg.audio},id={AUDIODEV_ID}"]
     if cfg.qmp is not None:
         argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
     argv += nic_option(cfg)

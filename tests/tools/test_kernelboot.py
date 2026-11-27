@@ -42,6 +42,8 @@ def _tree() -> dt.DtNode:
     disk_props["device-readid"] = z(8)
     _node("disk", flash, **disk_props)
     _node("sdio", root.children[-1], **{"local-mac-address": z(6)})
+    i2c2 = _node("i2c2", root.children[-1])
+    _node("accelerometer", i2c2, **{"accel-sensitivity-calibration": z(40)})
     dsim = _node("mipi-dsim", root.children[-1])
     _node("lcd", dsim, **{"lcd-panel-id": z(4)})
     _node("memory", root, reg=z(8))
@@ -120,6 +122,9 @@ def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
     assert root.string("serial-number") == "SER123"
     sdio = root.find("/arm-io/sdio")
     assert sdio is not None and sdio.props["local-mac-address"] == kb.DEFAULT_WIFI_MAC
+    accel = root.find("/arm-io/i2c2/accelerometer")
+    assert accel is not None
+    assert accel.u32s("accel-sensitivity-calibration") == [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0]
     cpu = root.find("/cpus/cpu0")
     assert cpu is not None and cpu.u32s("clock-frequency") == [800000000]
     assert cpu.u32s("timebase-frequency") == [24000000]

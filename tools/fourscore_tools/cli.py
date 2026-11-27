@@ -562,7 +562,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
                                   ephemeral=args.ephemeral, display=args.display,
                                   qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                  hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin,
+                                  hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin, audio=args.audio,
                                   render_cache=Path(args.render_cache) if args.render_cache else None,
                                   extra=extra)
         status = launch.run(cfg)
@@ -916,6 +916,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skin", default="black", choices=launch.SKINS,
                    help="device frame around the screen whose buttons take mouse clicks: black (default), white, "
                         "or none for the bare screen without buttons")
+    p.add_argument("--audio", default="pipewire", choices=launch.AUDIO_DRIVERS,
+                   help="host audio driver for the phone's speaker: pipewire (default), pa, alsa, sdl, "
+                        "or none for silence")
     p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
                         "an empty value turns it off")

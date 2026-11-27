@@ -1291,3 +1291,54 @@ in the guest. This replaces the host key binds of session 29 (Home, End, PageUp,
   home screen with 0 skipped draws and 0 render errors. With the network present Setup shows more pages than the
   session 46 walk: Wi-Fi (join "Fourscore"), Set Up iPhone (new), Apple ID (Skip This Step, then Skip), Terms,
   Diagnostics, Thank You. Maps loads Google tiles afterwards.
+
+## Session 69: audio out and screen rotation (2026-11-26)
+
+Audio out:
+- Path (devicetree `i2s0` `dma-channels`, AppleSamsungI2S 0x80a55000, AppleCDMA 0x807c0000): the CS42L61 speaker and
+  headphone path is i2s0. CDMA channel 26 (VIC 0x4a, settings `0x000400a6`: 16 bit width, burst 4, to device,
+  peripheral 4) writes 16 bit stereo into the i2s0 TX FIFO at `0x84500410`. The driver starts transmit by writing
+  txcom (`+0x08`) = 6 (enable | DMA request) and stops it with 0. AUD10 reports 44100 Hz; the rate is not visible in
+  the I2S registers, so `s5l8930-i2s.sample-rate` (default 44100) sets it.
+- `i2s.c`: the FIFO (8 KiB) is a CDMA peripheral that accepts only what fits. The host voice (`audio_be_open_out`,
+  i2s0 only, from the machine's `audiodev`) drains it and kicks the engine, so the guest is paced by the host audio
+  clock. Without an audiodev a 10 ms virtual clock timer drains it at the sample rate. txcom 0 flushes the FIFO.
+- `cdma.c`: AppleCDMA keeps a 128 entry ring, ends each command with an entry flagged `0x300` plus a terminator and
+  appends the next command over that terminator, writing the start command (`0x19`) after every append, also while
+  the channel runs. A running channel now ignores the rewind, raises its done interrupt at every command end and
+  goes on while the next entry is not a terminator. Its chain register follows the entry being executed and `+0x10`
+  reads the current memory address: on stop (flush, poll, abort) the driver checks that this address lies in that
+  entry or at the end of the previous one, and panics "CDMA stop with MAR 0x00000000 ..." otherwise (seen live
+  before the fix). A flush or abort written with the done bit still set now stops the channel too.
+- `/arm-io/amc` (audio media coprocessor, the hardware AAC/MP3 decoder at 0x84100000, CDMA channel 23) joined
+  `kernelboot.ABSENT_HARDWARE`: with it present every compressed sound logged 8 AppleAMC assertion failures and
+  previews started late. Without it AudioToolbox decodes in software and previews start at once (checked by ear).
+  Lock and unlock sounds are system sounds, muted while the ringer switch is on silent.
+- Launcher: `--audio pipewire|pa|alsa|sdl|none` (default pipewire) adds `-audiodev <drv>,id=snd0` and
+  `audiodev=snd0` to `-M`.
+- Live (profile copy, Vulkan, `wavcapture` on snd0): Settings > Sounds > Ringtone previews play; the capture grows at
+  exactly 176400 B/s, the marimba envelope has no silent 10 ms block inside it, and the engine stops without a panic.
+
+Rotation:
+- Accelerometer `/arm-io/i2c2/accelerometer` = ST LIS331DLH at i2c2 0x19, kext AppleEmbeddedAccelerometer
+  (0x80a59000, personality AppleLIS331DLH). Its start failed ("Expected calibration data ... Failing driver") because
+  `accel-sensitivity-calibration` is all zero in the restore device tree; `kernel-prep` now writes the 16.16 identity
+  (words 0, 4, 8 = 0x10000; the driver subtracts offsets and multiplies by this matrix). `firmware/boot-video7.fsb`
+  (boot-video5 recipe, `--out ../firmware/boot-video7.fsb`, also without `/arm-io/amc`) is the launcher's default bundle.
+- `lis331dlh.c`: register address bit 7 = auto increment (the driver reads 6 bytes from `0xa8`), WHO_AM_I 0x32,
+  ctrl_reg2 boot bit self clears (the driver polls it), status always has fresh data, samples are 1 g along the
+  turned axis (12 bit left aligned, 1 mg per count). The driver maps out = (chip y, -chip x, -chip z), so 0 degrees
+  is chip x = +1 g, 90 chip y = +1 g, 180 chip x = -1 g, 270 chip y = -1 g. It polls on a timer, so the INT lines
+  (gpio 36, 38) stay unconnected.
+- `skin.c`: `rotation` property (0/90/180/270, clockwise) on `/machine/soc/skin`, keys R (clockwise) and L (counter
+  clockwise) without ctrl/alt/meta. Pointer positions are mapped from the turned window back to the upright frame
+  before the existing hit tests. `displaypipe.c` composes a turned picture upright in a private surface and copies
+  it turned into the console, which takes the turned size (the SDL window follows).
+- Live: R in Safari turns the window and Safari goes landscape; a tap on the turned Wi-Fi alert joins "Fourscore";
+  L twice gives the other landscape, R back to portrait.
+- Note: QEMU's PPM screendump pads each row by 2 bytes at the 758 px width, so a naive reader shows a sheared
+  picture; that is the dump format, not the display.
+- Tests: qtests `i2s/cdma-paced-playback`, `i2s/stop-flushes-fifo`, `cdma/stop-reports-position`,
+  `accel/identity-and-boot`, `accel/gravity-follows-rotation`, `skin/rotated-click-presses-button`,
+  `skin/rotation-keys-and-bounds`, `skin/rotation-turns-console` (126 pass); pytest `--audio` argv and the
+  calibration patch (336 pass).

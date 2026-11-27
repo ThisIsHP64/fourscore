@@ -84,6 +84,12 @@ NAND_NODE = "/arm-io/flash-controller0/disk"
 # AppleCLCD then waits forever on function-lcd_enable) while it is zero. bits 5:3 pick the panel class
 LCD_NODE = "/arm-io/mipi-dsim/lcd"
 WIFI_NODE = "/arm-io/sdio"
+# AppleEmbeddedAccelerometer fails its start when this factory calibration is all zero (the restore image ships
+# it blank, iboot fills it from syscfg). words 0, 4 and 8 are the 16.16 diagonal of the axis gain matrix, so
+# identity passes the samples through unchanged; the tenth word is not read
+ACCEL_NODE = "/arm-io/i2c2/accelerometer"
+ACCEL_CALIBRATION_WORDS = 10
+ACCEL_CALIBRATION = [0x10000 if i in (0, 4, 8) else 0 for i in range(ACCEL_CALIBRATION_WORDS)]
 # locally administered, so it never collides with a vendor range; the qemu bcm4329-sdio model uses the same default
 DEFAULT_WIFI_MAC = bytes.fromhex("024653430001")
 LCD_PANEL_ID = 0x00000001
@@ -107,7 +113,9 @@ NAND_U32_PROPS: dict[str, int] = {
 # waits on a chip that cannot answer: bluetooth (blueTool retried every 11 s), the baseband and its spi and
 # audio links (spi timeouts, commcenter, the "restore needed" alert), the camera isp (mailbox timeouts), the
 # ambient light sensor, the vibrator and the dock video out (springboard's power down blocks forever closing
-# its framebuffer). the audio codec stays, so sound and the microphone path still work
+# its framebuffer), and the audio media coprocessor (every aac or mp3 sound first tried its hardware decoder
+# and only fell back to software after the driver timed out, seconds late or never for short system sounds).
+# the audio codec stays, so sound and the microphone path still work
 ABSENT_HARDWARE: tuple[str, ...] = (
     "/arm-io/uart3/bluetooth",
     "/baseband",
@@ -117,6 +125,7 @@ ABSENT_HARDWARE: tuple[str, ...] = (
     "/arm-io/i2c0/als",
     "/arm-io/pwm/vibrator",
     "/arm-io/rgbout",
+    "/arm-io/amc",
 )
 
 BUNDLE_MAGIC = b"FSBT"
@@ -279,6 +288,8 @@ def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     if len(cfg.wifi_mac) != 6:
         raise KernelBootError("the wi-fi mac address must be 6 bytes")
     _set(_node(root, WIFI_NODE), "local-mac-address", cfg.wifi_mac)
+    _set(_node(root, ACCEL_NODE), "accel-sensitivity-calibration",
+         struct.pack(f"<{ACCEL_CALIBRATION_WORDS}I", *ACCEL_CALIBRATION))
 
     _set(_node(root, "/memory"), "reg", struct.pack("<II", PHYS_BASE, USABLE_SIZE))
     _set(_node(root, "/vram"), "reg", struct.pack("<II", VRAM_BASE, VRAM_SIZE))
