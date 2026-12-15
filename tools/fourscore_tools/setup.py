@@ -170,6 +170,9 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
     nand += [*extra_nand_args, "--out", str(nand_out)]
+    patch_args = ["--scheme-match-category", "--disable-idle-sleep"]
+    if inputs.payload is not None:
+        patch_args.append("--sandbox-allow-all")
     return [
         Step("decrypting firmware images",
              ["extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(decrypted)]),
@@ -178,7 +181,7 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
         # a private match category lets the partition scheme start beside the ftl, and the
         # idle sleep path has no wake source in the emulator
         Step("patching the kernel",
-             ["kernel-patch", "--scheme-match-category", "--disable-idle-sleep",
+             ["kernel-patch", *patch_args,
               "--kernel", str(decrypted / KERNEL_NAME), "--out", str(kernel)]),
         Step("building the boot bundle",
              ["kernel-prep", "--kernel", str(kernel), "--devicetree", str(decrypted / DEVICETREE_NAME),

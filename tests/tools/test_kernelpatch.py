@@ -108,3 +108,61 @@ def test_idle_sleep_patch_applies_to_the_real_kernel() -> None:
     # the stub lives in __TEXT at vmaddr 0x8023a86c, file offset vmaddr - 0x80001000
     assert at == 0x8023A86C - 0x80001000
     assert len(patched) == len(kernel)
+
+
+def _sandbox_kernel(with_idle: bool = False) -> bytearray:
+    """an image carrying the evaluator prologue at its offset, filler elsewhere.
+
+    with_idle also lays the idle sleep stub at the front so the combined cli patch run
+    (--disable-idle-sleep --sandbox-allow-all) finds every target it needs.
+    """
+    off, pro = kernelpatch.SANDBOX_EVAL_OFFSET, kernelpatch.SANDBOX_EVAL_PROLOGUE
+    buf = bytearray(b"\x11" * (off + len(pro) + 8))
+    buf[off:off + len(pro)] = pro
+    if with_idle:
+        stub = kernelpatch.IDLE_SLEEP_STUB + kernelpatch.IDLE_SLEEP_STUB_ENTRY
+        buf[0:len(stub)] = stub
+    return buf
+
+
+def test_sandbox_patch_writes_the_allow_stub_at_the_evaluator() -> None:
+    kernel = bytes(_sandbox_kernel())
+    patched = kernelpatch.patch_sandbox_allow_all(kernel)
+    off, allow = kernelpatch.SANDBOX_EVAL_OFFSET, kernelpatch.SANDBOX_EVAL_ALLOW
+    assert len(patched) == len(kernel)
+    assert patched[off:off + len(allow)] == allow
+    # every byte that moved lies inside the replacement span
+    changed = {i for i, (a, b) in enumerate(zip(kernel, patched)) if a != b}
+    assert changed and changed <= set(range(off, off + len(allow)))
+
+
+def test_sandbox_patch_rejects_a_mismatch_at_the_evaluator() -> None:
+    off = kernelpatch.SANDBOX_EVAL_OFFSET
+    with pytest.raises(kernelpatch.KernelPatchError, match=f"{off:#x} does not match"):
+        kernelpatch.patch_sandbox_allow_all(b"\x00" * (off + 32))
+
+
+def test_sandbox_patch_applies_to_the_real_kernel() -> None:
+    path = Path(__file__).resolve().parents[2] / "firmware" / "decrypted" / "kernelcache.release.n90.macho"
+    if not path.exists():
+        pytest.skip("decrypted kernelcache not present")
+    patched = kernelpatch.patch_sandbox_allow_all(path.read_bytes())
+    off, allow = kernelpatch.SANDBOX_EVAL_OFFSET, kernelpatch.SANDBOX_EVAL_ALLOW
+    assert patched[off:off + len(allow)] == allow
+
+
+def test_cli_reports_each_selected_patch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "k.macho"
+    out = tmp_path / "k2.macho"
+    src.write_bytes(_sandbox_kernel(with_idle=True))
+    assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out),
+                     "--disable-idle-sleep", "--sandbox-allow-all"]) == 0
+    printed = capsys.readouterr().out
+    assert "disable-idle-sleep" in printed and "sandbox-allow-all" in printed
+
+
+def test_cli_idle_sleep_alone_is_a_selection(tmp_path: Path) -> None:
+    src = tmp_path / "k.macho"
+    src.write_bytes(_stub_kernel())
+    assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(tmp_path / "o"),
+                     "--disable-idle-sleep"]) == 0

@@ -138,6 +138,10 @@ def test_recipe_parses_with_the_real_cli(tmp_path: Path) -> None:
         assert nand.jailbreak == payload
         assert nand.keystore_seed == 1
         assert not nand.keybagd_console
+        # the sandbox patch only goes in when the jailbreak installs tweaks
+        patch = parser.parse_args(steps[2].argv)
+        assert patch.sandbox_allow_all == (payload is not None)
+        assert patch.scheme_match_category and patch.disable_idle_sleep
 
 
 def test_run_setup_writes_outputs_and_cleans_work(tmp_path: Path) -> None:

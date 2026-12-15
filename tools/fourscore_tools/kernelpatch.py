@@ -79,3 +79,41 @@ def patch_disable_idle_sleep(kernel: bytes) -> bytes:
     if len(patched) != len(kernel):
         raise KernelPatchError("patched image changed size")
     return patched
+
+
+# the sandbox kext (com.apple.security.sandbox 154.9) is prelinked at vma 0x805e9000,
+# file 0x5a6000 in this 9b208 kernelcache. the evaluator at vma 0x805ee0ec is referenced
+# by ~40 mac_policy_ops entries (including index 91, op code 0x1e, through the literal
+# 0x805ee0ed at text 0x805e9f5c): it governs the executable-mapping check that gates a
+# dylib load by path, as well as the file-read checks for those same paths. patching it
+# alone lets substrate load into the hardened apps and read tweak filters and preferences;
+# the narrower file-read evaluator at 0x805ed63c (ops 140-153, op 0x26/0x27) is not on that
+# path and is left untouched. file offset is 0x5a6000 + (0x805ee0ec - 0x805e9000).
+SANDBOX_EVAL_OFFSET = 0x5ab0ec
+SANDBOX_EVAL_PROLOGUE = bytes.fromhex("f0b503af2de9000dd0b06c46")
+# the evaluator returns its decision through its first argument: the epilogue does
+# ldr r0,[sp,#4] then stm.w r0,{r5,r6}, so the allow pair is {0,0} written to [r0] and
+# [r0+4]. the twelve byte stub writes both words, also sets r0 for callers that inspect it,
+# and returns. it is: movs r1,#0; str r1,[r0]; str r1,[r0,#4]; movs r0,#0; bx lr; nop
+SANDBOX_EVAL_ALLOW = bytes.fromhex("0021016041600020704700bf")
+
+
+def patch_sandbox_allow_all(kernel: bytes) -> bytes:
+    """makes the sandbox exec-map evaluator return allow for every check.
+
+    this is the one gate that refuses the substrate dylib in the hardened apps (safari,
+    mail, web, websheet); with it allowing, substrate loads, reads its tweak filter plists
+    and preferences, and the tweaks hook as on a real jailbreak.
+    """
+    offset, prologue, replacement = SANDBOX_EVAL_OFFSET, SANDBOX_EVAL_PROLOGUE, SANDBOX_EVAL_ALLOW
+    got = kernel[offset:offset + len(prologue)]
+    if got != prologue:
+        raise KernelPatchError(
+            f"sandbox evaluator at {offset:#x} does not match: "
+            f"got {got.hex()}, expected {prologue.hex()}")
+    if len(replacement) > len(prologue):
+        raise KernelPatchError(f"sandbox replacement at {offset:#x} is longer than its prologue")
+    patched = bytes(kernel[:offset]) + replacement + bytes(kernel[offset + len(replacement):])
+    if len(patched) != len(kernel):
+        raise KernelPatchError("patched image changed size")
+    return patched

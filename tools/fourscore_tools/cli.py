@@ -380,6 +380,9 @@ def cmd_kernel_patch(args: argparse.Namespace) -> int:
     if args.disable_idle_sleep:
         kernel = kernelpatch.patch_disable_idle_sleep(kernel)
         applied.append("disable-idle-sleep")
+    if args.sandbox_allow_all:
+        kernel = kernelpatch.patch_sandbox_allow_all(kernel)
+        applied.append("sandbox-allow-all")
     if not applied:
         print("error: no patch selected", file=sys.stderr)
         return 1
@@ -930,6 +933,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="give IOFlashPartitionScheme a private match category so it starts next to the ftl")
     p.add_argument("--disable-idle-sleep", action="store_true",
                    help="force the system sleep timer to never so the idle sleep path (no wake source) is not entered")
+    p.add_argument("--sandbox-allow-all", action="store_true",
+                   help="make the sandbox vnode evaluator return allow "
+                        "so tweaks load in sandboxed apps")
     p.set_defaults(func=cmd_kernel_patch)
     p = sub.add_parser("trace", help="log registers at guest addresses through qemu's gdb stub (-s -S)")
     p.add_argument("--port", type=int, default=1234)
