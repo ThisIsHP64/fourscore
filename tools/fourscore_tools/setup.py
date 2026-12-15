@@ -170,7 +170,7 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
     nand += [*extra_nand_args, "--out", str(nand_out)]
-    patch_args = ["--scheme-match-category", "--disable-idle-sleep"]
+    patch_args = ["--scheme-match-category", "--disable-idle-sleep", "--vxd-decoder-context"]
     if inputs.payload is not None:
         patch_args.append("--sandbox-allow-all")
     return [
@@ -179,7 +179,8 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
         Step("decrypting the root filesystem",
              ["rootfs-extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(rootfs_dir)]),
         # a private match category lets the partition scheme start beside the ftl, and the
-        # idle sleep path has no wake source in the emulator
+        # idle sleep path has no wake source in the emulator; the video decoder needs the
+        # kernel's decoder object to find the stream's parameter sets
         Step("patching the kernel",
              ["kernel-patch", *patch_args,
               "--kernel", str(decrypted / KERNEL_NAME), "--out", str(kernel)]),

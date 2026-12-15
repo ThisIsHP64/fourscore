@@ -166,3 +166,53 @@ def test_cli_idle_sleep_alone_is_a_selection(tmp_path: Path) -> None:
     src.write_bytes(_stub_kernel())
     assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(tmp_path / "o"),
                      "--disable-idle-sleep"]) == 0
+
+
+def _vxd_kernel() -> bytes:
+    """an image carrying the vxd submit sequence at its offset, filler elsewhere."""
+    start = kernelpatch.VXD_SUBMIT_OFFSET - kernelpatch.VXD_SUBMIT_LEAD
+    buf = bytearray(b"\x22" * (start + len(kernelpatch.VXD_SUBMIT_ORIGINAL) + 8))
+    buf[start:start + len(kernelpatch.VXD_SUBMIT_ORIGINAL)] = kernelpatch.VXD_SUBMIT_ORIGINAL
+    return bytes(buf)
+
+
+def test_vxd_patch_changes_only_the_ldrd_offset() -> None:
+    kernel = _vxd_kernel()
+    patched = kernelpatch.patch_vxd_decoder_context(kernel)
+    assert len(patched) == len(kernel)
+    changed = [i for i, (a, b) in enumerate(zip(kernel, patched)) if a != b]
+    # the imm8 byte of ldrd (word offset 0x21 -> 0x22) is the only difference
+    assert changed == [kernelpatch.VXD_SUBMIT_OFFSET + 2]
+    assert patched[changed[0]] == 0x22 and kernel[changed[0]] == 0x21
+
+
+def test_vxd_patch_rejects_a_mismatch() -> None:
+    off = kernelpatch.VXD_SUBMIT_OFFSET
+    with pytest.raises(kernelpatch.KernelPatchError, match=f"{off:#x} does not match"):
+        kernelpatch.patch_vxd_decoder_context(b"\x00" * (off + 32))
+
+
+def test_vxd_patch_refuses_an_already_patched_image() -> None:
+    once = kernelpatch.patch_vxd_decoder_context(_vxd_kernel())
+    with pytest.raises(kernelpatch.KernelPatchError):
+        kernelpatch.patch_vxd_decoder_context(once)
+
+
+def test_vxd_patch_applies_to_the_real_kernel() -> None:
+    path = Path(__file__).resolve().parents[2] / "firmware" / "decrypted" / "kernelcache.release.n90.macho"
+    if not path.exists():
+        pytest.skip("decrypted kernelcache not present")
+    kernel = path.read_bytes()
+    patched = kernelpatch.patch_vxd_decoder_context(kernel)
+    # the kext is prelinked at vma 0x80455000, file 0x412000
+    assert kernelpatch.VXD_SUBMIT_OFFSET == 0x80457A9A - 0x80455000 + 0x412000
+    assert sum(a != b for a, b in zip(kernel, patched)) == 1
+
+
+def test_cli_applies_the_vxd_patch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "k.macho"
+    out = tmp_path / "k2.macho"
+    src.write_bytes(_vxd_kernel())
+    assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out), "--vxd-decoder-context"]) == 0
+    assert "vxd-decoder-context" in capsys.readouterr().out
+    assert out.read_bytes() == kernelpatch.patch_vxd_decoder_context(src.read_bytes())

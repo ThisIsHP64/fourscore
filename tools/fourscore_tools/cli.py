@@ -383,6 +383,9 @@ def cmd_kernel_patch(args: argparse.Namespace) -> int:
     if args.sandbox_allow_all:
         kernel = kernelpatch.patch_sandbox_allow_all(kernel)
         applied.append("sandbox-allow-all")
+    if args.vxd_decoder_context:
+        kernel = kernelpatch.patch_vxd_decoder_context(kernel)
+        applied.append("vxd-decoder-context")
     if not applied:
         print("error: no patch selected", file=sys.stderr)
         return 1
@@ -936,6 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sandbox-allow-all", action="store_true",
                    help="make the sandbox vnode evaluator return allow "
                         "so tweaks load in sandboxed apps")
+    p.add_argument("--vxd-decoder-context", action="store_true",
+                   help="pass the kernel's video decoder object to the emulated vxd375 "
+                        "so it can read the stream's parameter sets")
     p.set_defaults(func=cmd_kernel_patch)
     p = sub.add_parser("trace", help="log registers at guest addresses through qemu's gdb stub (-s -S)")
     p.add_argument("--port", type=int, default=1234)

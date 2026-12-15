@@ -117,3 +117,38 @@ def patch_sandbox_allow_all(kernel: bytes) -> bytes:
     if len(patched) != len(kernel):
         raise KernelPatchError("patched image changed size")
     return patched
+
+
+# the vxd375 kext (com.apple.driver.AppleVXD375) is prelinked at vma 0x80455000, file
+# 0x412000. its submit wrapper at vma 0x80457a88 hands the user client's words +0x84 / +0x88
+# to the message builder as r2 / r3; r2 is never read there and r3 becomes word +0xc of the
+# 0x81 render message, which the real firmware ignores and is always 0. one ldrd immediate
+# moves the pair by one word so r3 is the user client's +0x8c, the in-kernel decoder object
+# (h264 or mpeg-4). the emulated decoder follows that pointer to the parameter sets the
+# kernel parsed, which the command stream does not carry. file offset is 0x412000 +
+# (0x80457a9a - 0x80455000).
+VXD_SUBMIT_OFFSET = 0x414A9A
+# ldr r0,[r5,#0x78] ; ldrd r2,r3,[r5,#0x84] ; ldr r1,[r4,#0x64]
+VXD_SUBMIT_ORIGINAL = bytes.fromhex("a86f" "d5e92123" "616e")
+# the same with ldrd r2,r3,[r5,#0x88]
+VXD_SUBMIT_PATCHED = bytes.fromhex("a86f" "d5e92223" "616e")
+# the stored instruction starts two bytes into the matched span, after the ldr
+VXD_SUBMIT_LEAD = 2
+
+
+def patch_vxd_decoder_context(kernel: bytes) -> bytes:
+    """puts the in-kernel decoder object pointer into word +0xc of every vxd render message.
+
+    without it the emulated decoder sees slice data but not the sequence and picture
+    parameter sets, which the kernel keeps to itself after parsing them.
+    """
+    start = VXD_SUBMIT_OFFSET - VXD_SUBMIT_LEAD
+    got = kernel[start:start + len(VXD_SUBMIT_ORIGINAL)]
+    if got != VXD_SUBMIT_ORIGINAL:
+        raise KernelPatchError(
+            f"vxd submit at {VXD_SUBMIT_OFFSET:#x} does not match: "
+            f"got {got.hex()}, expected {VXD_SUBMIT_ORIGINAL.hex()}")
+    patched = bytes(kernel[:start]) + VXD_SUBMIT_PATCHED + bytes(kernel[start + len(VXD_SUBMIT_PATCHED):])
+    if len(patched) != len(kernel):
+        raise KernelPatchError("patched image changed size")
+    return patched

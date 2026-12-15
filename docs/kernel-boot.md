@@ -1506,3 +1506,28 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
 - Live (copy of the user's state, Vulkan, pipewire): Voice Memos records and plays back correctly (confirmed by ear);
   the guest speaker output (`wavcapture snd0`) stays silent while recording; the capture stream appears and
   disappears with rxcom.
+
+## Session 85: the video decoder (2026-12-14)
+
+- Videos showed nothing because the VXD375 hardware decoder (`/arm-io/vxd`, 0x85000000, irq 48) was missing and
+  iOS 5 has no software H.264 decoder. `s5l8930-vxd375` now emulates its firmware's message protocol and decodes
+  on the host with libavcodec (optional build dependency). Details in `docs/vxd375.md`.
+- New kernel patch `kernel-patch --vxd-decoder-context` (one byte at file 0x414a9c), part of `fourscore setup`:
+  RENDER messages carry the kernel's decoder object so the device can read the SPS / PPS.
+- Decoded video reaches the screen through the display pipe's yuv plane (upright full screen video) or the new
+  `s5l8930-m2scaler` (0x89300000, irq 11, dart2 stream 2) for landscape video and the YouTube app's inline
+  player. Safari clips and YouTube play, upright and turned.
+- Smooth playback: pictures leave the decoder in decode order (green frames and back jumps came from libavcodec's
+  display order output), scaler jobs run on a worker thread, rotated GPU targets move in bulk (landscape went from
+  17 to 30 frames a second), and the display pipe fifo holds the 546 word packets video sends.
+
+## Session 86: smears at scene cuts (2026-12-15)
+
+- Smears that lasted until the next keyframe were pictures the device dropped before decoding: their slice could
+  not be found from the kernel's bitstream record, so every picture referring to them decoded against stand-ins.
+  Two record shapes were missed. A slice of 64 KiB or more (keyframes at scene cuts) carries the clamped size
+  0xffff, and some records point at the slice's first byte rather than past it. `vxd_recover_nal` handles both;
+  details in `docs/vxd375.md`, "Step 4: host decoding".
+- Live (user's phone, Vulkan, landscape YouTube): 9215 render messages, 9215 pictures, 0 decode errors, no gap
+  frames. Host audio never ran short in any run (no PipeWire underrun, no empty transmit fifo, main loop under
+  30 ms late); the occasional audio skips heard earlier did not line up with anything host side.
