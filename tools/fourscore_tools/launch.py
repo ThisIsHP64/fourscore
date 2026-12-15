@@ -44,7 +44,8 @@ RENDERERS = ("cpu", "vulkan")
 # device frames drawn around the screen (assets/skins/<name>/skin.json); none shows the bare panel
 SKINS_DIR = ROOT / "assets" / "skins"
 SKINS = ("black", "white", "none")
-# host audio drivers for the speaker; none still runs the guest audio clock, just silently
+# host audio drivers for the speaker and microphone; none still runs the guest audio clock, with
+# silent playback and recorded silence
 AUDIO_DRIVERS = ("pipewire", "pa", "alsa", "sdl", "none")
 AUDIODEV_ID = "snd0"
 

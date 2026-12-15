@@ -4,8 +4,8 @@ An iPhone 4 (GSM, `iPhone3,1`) emulator for Linux, built on QEMU. It boots iOS 5
 (no iBoot, no restore), and the phone it builds is jailbroken offline if you want Cydia.
 
 What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), touch
-through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, Wi-Fi with real Internet
-(Safari, App Store pages), the clock, persistence between runs, a clean power off, and Cydia.
+through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, the microphone, Wi-Fi with
+real Internet (Safari, App Store pages), the clock, persistence between runs, a clean power off, and Cydia.
 
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, the microphone, and
 keyboard passthrough.

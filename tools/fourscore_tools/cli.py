@@ -1081,7 +1081,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="device frame around the screen whose buttons take mouse clicks: black (default), white, "
                         "or none for the bare screen without buttons")
     p.add_argument("--audio", default="pipewire", choices=launch.AUDIO_DRIVERS,
-                   help="host audio driver for the phone's speaker: pipewire (default), pa, alsa, sdl, "
+                   help="host audio driver for the phone's speaker and microphone (the mic is only opened while "
+                        "the phone records): pipewire (default), pa, alsa, sdl, "
                         "or none for silence")
     p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "

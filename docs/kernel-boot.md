@@ -1485,3 +1485,24 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
   --keybagd-console` added gives a NAND byte identical to `nand-ae.img`. Setup took 51 s with Cydia. The random
   keystore phone boots ephemeral to the Setup welcome screen. 382 pytest, mypy strict clean.
 - New top level `README.md` for users.
+
+## Session 84: the microphone (2026-12-14)
+
+- Path (devicetree `i2s0` `dma-channels`, second pair): CDMA channel 27 (VIC 0x4b) pulls 16 bit stereo from the
+  i2s0 RX FIFO at `0x84500438`. AppleSamsungI2S (0x80a55000) stops receive by writing 0 to rxcom (`+0x34`) next to
+  txcom, each behind its own direction flag, and rxcon is `+0x30`. Live, Voice Memos starts receive with rxcom = 6
+  (enable | DMA request), the same value as transmit.
+- Shared ring: AppleCDMA points channels 26 and 27 at the same 16 pages (one 64 KiB ring). IOKit clips output ahead
+  of the transmit position, and received words land there only after they were sent, which holds on hardware
+  because both directions share the word clock. A first version ran receive on the host microphone's own clock,
+  receive overtook transmit, and the speaker played the microphone back live. `i2s.c` now clocks receive from
+  transmit: every byte the TX DMA moves gives one RX byte, from a host microphone buffer (`mic`, 8 KiB, oldest
+  dropped on overflow) or silence. The RX FIFO is 16 KiB, twice TX, so a full TX burst always fits before channel
+  27 runs. With transmit idle the microphone (or, without an audiodev, a 10 ms silence timer) clocks receive.
+- Privacy: the host capture voice is opened when rxcom starts and closed when it stops, so PipeWire shows a
+  `qemu-system-arm` input stream only while the guest records. `--audio none` records silence.
+- Tests: qtests `i2s/cdma-paced-capture`, `i2s/rx-stop-halts-capture`, `i2s/tx-and-rx-together`,
+  `i2s/rx-trails-tx-on-shared-ring` (132 pass); pytest 414.
+- Live (copy of the user's state, Vulkan, pipewire): Voice Memos records and plays back correctly (confirmed by ear);
+  the guest speaker output (`wavcapture snd0`) stays silent while recording; the capture stream appears and
+  disappears with rxcom.
