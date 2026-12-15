@@ -1531,3 +1531,27 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
 - Live (user's phone, Vulkan, landscape YouTube): 9215 render messages, 9215 pictures, 0 decode errors, no gap
   frames. Host audio never ran short in any run (no PipeWire underrun, no empty transmit fifo, main loop under
   30 ms late); the occasional audio skips heard earlier did not line up with anything host side.
+
+## Session 87: frame pacing (2026-12-15)
+
+- The phone drew 60 frames a second but the window showed about 30: frames reached it on QEMU's GUI refresh
+  timer (10 ms while SDL saw input, 30 ms otherwise, plus drift) rather than the display pipe's 60 Hz vertical
+  blank, and host input was read on the same timer, so finger moves reached iOS at uneven 10 ms steps.
+- The display pipe now presents at its vertical blank while a display listens (`vblank-present`, default on).
+  It composes into a private panel buffer and hands the console only the rows that changed, so an unchanged
+  frame costs no upload. Tiled windows are read one 16 row band per DMA read. Without a listener (qtests,
+  `-display none`) and for screendump the refresh path still composes on demand.
+- A blank composes only when the picture could have changed: a picture register write, the scanout moving to
+  other pages (DART), or a write logged in dram (`memory_region_set_log(..., DIRTY_MEMORY_VGA)`). About half of
+  all blanks are skipped during normal use.
+- The touch controller scans on the vertical blank (`vblank` GPIO out of the pipe, `scan` in, `vblank-scan`):
+  touch down and lift still go out at the host event, moves are sent once per frame with the latest position.
+  SDL polls input every 4 ms while busy and every 16 ms when idle.
+- Counters on the pipe: `composes`, `presents`, `compose-skips`, `compose-us`, `present-gaps` (host gaps between
+  presents: under 12 ms, one frame, two frames, longer).
+- Live (copy of the user's phone, 12 home screen swipes): before, 477 renders and 277 presents, every gap two
+  frames; after, 459 renders and 459 presents, 439 one frame gaps.
+- Tried and reverted: keeping global (nG clear) TLB entries across CONTEXTIDR writes. Correct, but walking the
+  TLBs, which grew to 16k to 90k entries once nothing flushed them, cost about 290 us per switch at about 340
+  switches a second, more than the kept kernel entries saved. Vsync was left out: the host compositor already
+  prevents tearing and a blocking present would stall the main loop.
