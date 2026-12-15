@@ -205,11 +205,27 @@ def state_lock(state_dir: Path) -> Iterator[int]:
 def qemu_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """the environment for qemu, with sdl's window class set unless the caller chose one.
 
-    sdl reads the class from the environment on both wayland (app id) and x11 (wm class)."""
+    sdl reads the class from the environment on both wayland (app id) and x11 (wm class).
+    on a wayland session with xwayland, the window goes through x11 (see _prefer_x11)."""
     env = dict(os.environ if base is None else base)
     for key in ("SDL_VIDEO_WAYLAND_WMCLASS", "SDL_VIDEO_X11_WMCLASS"):
         env.setdefault(key, APP_ID)
+    _prefer_x11(env)
     return env
+
+
+def _prefer_x11(env: dict[str, str]) -> None:
+    """route sdl and mesa egl through xwayland when the session offers it.
+
+    mesa 26.2 segfaults inside its wayland egl platform when sdl2 creates the window, and egl
+    picks wayland from WAYLAND_DISPLAY even when sdl itself is told to use x11, so both are
+    redirected and WAYLAND_DISPLAY is hidden from qemu. a caller who chose an sdl video driver,
+    or a session without xwayland, is left untouched."""
+    if "SDL_VIDEODRIVER" in env or not env.get("WAYLAND_DISPLAY") or not env.get("DISPLAY"):
+        return
+    del env["WAYLAND_DISPLAY"]
+    env["SDL_VIDEODRIVER"] = "x11"
+    env["EGL_PLATFORM"] = "x11"
 
 
 def normalize_hostfwd(rule: str) -> str:

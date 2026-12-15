@@ -375,6 +375,25 @@ def test_qemu_env_sets_window_class_unless_given() -> None:
     assert launch.qemu_env({"SDL_VIDEO_WAYLAND_WMCLASS": "mine"})["SDL_VIDEO_WAYLAND_WMCLASS"] == "mine"
 
 
+def test_qemu_env_uses_xwayland_on_wayland_sessions() -> None:
+    env = launch.qemu_env({"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"})
+    assert "WAYLAND_DISPLAY" not in env
+    assert env["SDL_VIDEODRIVER"] == "x11" and env["EGL_PLATFORM"] == "x11" and env["DISPLAY"] == ":0"
+
+
+def test_qemu_env_keeps_wayland_without_xwayland_or_when_chosen() -> None:
+    # no xwayland to fall back to
+    env = launch.qemu_env({"WAYLAND_DISPLAY": "wayland-0"})
+    assert env["WAYLAND_DISPLAY"] == "wayland-0" and "SDL_VIDEODRIVER" not in env
+    # the caller picked a driver, so the environment is theirs
+    env = launch.qemu_env({"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0", "SDL_VIDEODRIVER": "wayland"})
+    assert env["WAYLAND_DISPLAY"] == "wayland-0" and env["SDL_VIDEODRIVER"] == "wayland"
+    assert "EGL_PLATFORM" not in env
+    # plain x11 sessions are left alone
+    env = launch.qemu_env({"DISPLAY": ":0"})
+    assert "SDL_VIDEODRIVER" not in env and "EGL_PLATFORM" not in env
+
+
 def test_cli_run_notify_reports_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shown: list[tuple[str, str]] = []
     monkeypatch.setattr(cli, "_notify", lambda summary, body: shown.append((summary, body)))
