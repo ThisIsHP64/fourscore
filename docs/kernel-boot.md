@@ -432,7 +432,7 @@ right lpn).
   unstable (no wifi), `AppleCD3282Mikey`, `AppleMPU3100`, `AppleAP3GDL`, `AppleCT700` probe failures (sensors and audio
   codec), nvram CHRP header signature, JPEG reset, `RGBOUT did not reset in 5 msecs` (display, see below).
 
-### High host cpu use while the guest idles (investigated, not fixed)
+### High host cpu use while the guest idles (fixed in session 87)
 
 - `top -H` on qemu shows the `CPU 1/TCG` thread (the iop, the ARM7M io firmware core) at 70 to 80 percent and `CPU 0` at
   25 to 40 percent while the guest is half idle, about 200 percent for the whole process.
@@ -1555,3 +1555,28 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
   TLBs, which grew to 16k to 90k entries once nothing flushed them, cost about 290 us per switch at about 340
   switches a second, more than the kept kernel entries saved. Vsync was left out: the host compositor already
   prevents tearing and a blocking present would stall the main loop.
+- The IOP core no longer spins. Its idle thread calls the scheduler yield (0xe898) in a loop; the yield reads
+  the timebase for accounting (0xbb5c), then returns while the runnable count (0x1c2f4) is zero. Interrupt
+  handlers (0xf098 -> 0xf9f4) only mark threads ready and return, so nothing else can change that count. The IOP
+  model maps a window over the timebase in the core's own address space: on a read whose return address is
+  the yield (lr 0xe8ac), called from the idle loop (saved lr 0xb4c on the IOP stack), with no runnable thread
+  and no pending interrupt, it halts the vCPU as a wait for interrupt would. The next interrupt wakes it before
+  the yield's runnable check. 17 words of the firmware are checked first; other firmware keeps spinning.
+  `-global s5l8930-iop.idle-sleep=off` turns it off. Unlike the earlier
+  nap (see "High host cpu use while the guest idles"), the core answers every interrupt at once, so the kernel fault seen then did not come back.
+- Live (copy of the user's phone, same 12 swipes and 3 Settings launches): IOP thread 26.8 s of CPU before,
+  0.12 s after; app core 7.6 s (unchanged range), Settings 0.53 to 0.78 s; Safari reload over Wi-Fi works.
+- Voice Control played twice too fast: iOS sets the audio rate by writing the i2s0 bit clock to pmgr +0x104
+  (64 clocks per stereo frame: 0x2b1100 = 44.1 kHz, Voice Control 0x158880 = 22.05 kHz; +0x100 = 0x80000c00 is
+  its enable). The I2S model played everything at a fixed 44.1 kHz. `s5l8930-i2s` now has a `pmgr` link and
+  `rate-reg` (0x104 for i2s0) and reopens its host voices at the programmed rate when a stream starts
+  (qtest `i2s/follows-pmgr-bit-clock`). Measured on `jbl_begin.caf` (16 kHz, 550 Hz, 0.24 s): 1100 Hz for
+  0.13 s before, 550 Hz for 0.24 s after.
+- Grainy voice memos: iOS received the microphone samples byte for byte, yet its recording jumped between two
+  alignments (about 78 frames apart) many times a second. iOS times its input reads from how far the transmit
+  DMA has got, and the transmit fifo was refilled in host sized bursts (QEMU's 10 ms audio timer draining an
+  8 KB fifo). The guest's transmit DMA is now paced by the virtual clock: one fifo of lead, then the
+  programmed rate in 1 ms steps; the host drains a 16 KB buffer behind it and drops the oldest samples if it
+  falls a whole buffer behind. Receive stays clocked by transmit. qtest
+  `i2s/dma-moves-every-millisecond`. The microphone also waits for 46 ms of backlog before feeding receive
+  so host bursts do not leave silent gaps. User confirmed memos sound clean.
