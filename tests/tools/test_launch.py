@@ -475,3 +475,23 @@ def test_run_boots_the_located_copy_only_with_a_location(tmp_path: Path, monkeyp
     assert f"boot-bundle={located}," in argvs[-1][argvs[-1].index("-M") + 1]
     # the config the caller holds still names the original bundle
     assert cfg.bundle == bundle
+
+
+def test_build_argv_remote(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skin="none")
+    # off by default: the machine gets no remote options at all
+    assert ",remote-port=" not in launch.build_argv(cfg)[2]
+    cfg.remote_port = 8064
+    cfg.remote_code_file = tmp_path / "remote-code"
+    assert launch.build_argv(cfg)[2].endswith(f",remote-port=8064,remote-token-file={tmp_path / 'remote-code'}")
+
+
+def test_build_argv_remote_refuses_comma_and_missing_code(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, skin="none", remote_port=8064)
+    with pytest.raises(launch.LaunchError, match="access code"):
+        launch.build_argv(cfg)
+    cfg.remote_code_file = tmp_path / "a,b"
+    with pytest.raises(launch.LaunchError, match="comma"):
+        launch.build_argv(cfg)

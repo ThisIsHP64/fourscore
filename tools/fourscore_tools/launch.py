@@ -188,6 +188,9 @@ class LaunchConfig:
     inherit_fds: tuple[int, ...] = ()
     # "LAT,LON" the phone reports this boot; None boots the bundle untouched, which stops any simulation
     location: str | None = None
+    # web remote port and the 0600 file with its access code; None leaves the remote off
+    remote_port: int | None = None
+    remote_code_file: Path | None = None
 
 
 @contextmanager
@@ -292,6 +295,13 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         if "," in str(layout):
             raise LaunchError(f"skin layout path {layout} must not contain a comma")
         machine += f",skin={layout}"
+    if cfg.remote_port is not None:
+        if cfg.remote_code_file is None:
+            raise LaunchError("the web remote needs its access code file")
+        # qemu splits option values at commas, so such a path would silently set the wrong property
+        if "," in str(cfg.remote_code_file):
+            raise LaunchError(f"remote code path {cfg.remote_code_file} must not contain a comma")
+        machine += f",remote-port={cfg.remote_port},remote-token-file={cfg.remote_code_file}"
     argv = [
         str(cfg.qemu),
         "-M", machine,

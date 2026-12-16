@@ -17,7 +17,7 @@ No Apple software ships with this project. You supply the firmware and keys your
 - Linux on x86_64 with about 20 GiB of free disk space (the phone's flash image takes about 15 GiB)
 - Python 3.12 or newer, with tkinter for the setup window (`python3-tk` on Debian and Ubuntu)
 - To build QEMU: gcc or clang, meson, ninja, pkg-config, and the development packages for glib, pixman, SDL2,
-  libslirp, epoxy, Vulkan and PipeWire
+  libslirp, epoxy, Vulkan, PipeWire, and libjpeg-turbo (the last only for the web remote)
 - Optional: a Vulkan capable GPU, used by default (without one the phone draws on the CPU)
 
 ## Build
@@ -111,6 +111,25 @@ accurate to about a city. Leave the box empty for no location.
 A change applies the next time the phone starts. The phone-side helper lives in `tools/guestlocation`; it is built
 from source with `tools/guestlocation/build.sh` and committed, so setup needs no iOS toolchain. A phone built before
 this helper existed needs `./fourscore setup --force` and then `./fourscore --reset`, which erases it.
+
+## Remote
+
+Another phone on the same network can drive the emulated one from its browser. The screen fills that phone,
+touches become fingers, and Home, power, volume, the ringer, and rotation are buttons under the screen.
+
+```
+./fourscore remote on                    # turn it on from the next launch (port 8064)
+./fourscore remote on --port 9000        # on a different port
+./fourscore remote                       # show the link and its QR code
+./fourscore remote --new-code            # replace the access code; old links stop working
+./fourscore remote off
+```
+
+While it is on, each launch opens a small window with the QR code; scan it with the other phone's camera. The link
+holds an access code that stays the same between launches, so a bookmark keeps working. Only addresses on your home
+network may connect. If the phone cannot connect, a firewall may be blocking the port, for example with ufw:
+`sudo ufw allow from 192.168.0.0/16 to any port 8064 proto tcp`. The QR code needs `.venv/bin/pip install segno`.
+The remote shows one finger and has no sound yet.
 
 ## Docs
 

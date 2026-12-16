@@ -17,7 +17,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, location, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
+               kernelps, kernelstack, keybag, keys, launch, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -643,6 +643,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"warning: {exc}; starting without a location", file=sys.stderr)
         chosen = None
 
+    remote_port, remote_file, remote_links = _remote_for_run(args)
+    window = None
+
     try:
         # taken before a reset can delete the image, and held until qemu exits
         with launch.state_lock(state_dir) as lock_fd:
@@ -661,18 +664,125 @@ def cmd_run(args: argparse.Namespace) -> int:
                                       audio=args.audio,
                                       render_cache=Path(args.render_cache) if args.render_cache else None,
                                       extra=extra, inherit_fds=(lock_fd,),
-                                      location=chosen.boot_value() if chosen else None)
+                                      location=chosen.boot_value() if chosen else None,
+                                      remote_port=remote_port, remote_code_file=remote_file)
             if chosen is not None:
                 print(f"the phone will report {chosen.describe()}", file=sys.stderr)
+            if remote_port is not None:
+                window = _open_remote_window(args)
             status = launch.run(cfg)
     except (launch.LaunchError, OSError) as exc:
         return fail(str(exc))
+    finally:
+        if window is not None:
+            window.terminate()
     if status != 0:
         message = f"qemu exited with status {status}, see {state_dir / 'qemu.log'}"
         print(message, file=sys.stderr)
         if args.notify:
             _notify("Fourscore stopped with an error", message)
     return 0 if status == 0 else 1
+
+
+def _remote_for_run(args: argparse.Namespace) -> tuple[int | None, Path | None, list[str]]:
+    """the web remote's port, code file and links for this launch, or Nones when it stays off.
+
+    nothing about the remote may keep the phone from starting, so every problem is a warning."""
+    home = paths.data_home()
+    try:
+        settings = remote.load(home)
+    except remote.RemoteError as exc:
+        print(f"warning: {exc}; starting without the web remote", file=sys.stderr)
+        return None, None, []
+    if not settings.enabled:
+        return None, None, []
+    if not remote.port_free(settings.port):
+        print(f"warning: port {settings.port} is in use, so the web remote is off this time; pick another with "
+              "./fourscore remote on --port N", file=sys.stderr)
+        return None, None, []
+    try:
+        code = remote.ensure_code(home)
+    except OSError as exc:
+        print(f"warning: cannot keep the web remote's access code ({exc}); starting without it", file=sys.stderr)
+        return None, None, []
+    links = [remote.link(addr, settings.port, code) for addr in remote.lan_addresses()]
+    if links:
+        print("web remote: open this on a phone on the same network (./fourscore remote shows its qr code):",
+              file=sys.stderr)
+        for url in links:
+            print(f"  {url}", file=sys.stderr)
+    else:
+        print("warning: the web remote is on, but this computer has no home network address for a phone to reach",
+              file=sys.stderr)
+    return settings.port, remote.code_path(home), links
+
+
+def _open_remote_window(args: argparse.Namespace) -> subprocess.Popen[bytes] | None:
+    """the qr code window, in its own process as tk needs the main thread and the launcher waits on qemu."""
+    if args.display == "none" or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    env = dict(os.environ)
+    tools_dir = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = tools_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    try:
+        return subprocess.Popen([sys.executable, "-m", "fourscore_tools.cli", "remote", "--window-only", "--running"],
+                                env=env, stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"warning: cannot open the web remote's qr code window ({exc})", file=sys.stderr)
+        return None
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    """turns the web remote on or off, replaces its access code, or shows its link and qr code."""
+    home = paths.data_home()
+    settings = remote.load(home)
+    changed = False
+    if args.port is not None:
+        remote.check_port(args.port)
+    if args.state == "on":
+        settings = remote.RemoteSettings(True, args.port if args.port is not None else settings.port)
+        changed = True
+    elif args.state == "off":
+        if args.port is not None:
+            print("error: --port only goes with on", file=sys.stderr)
+            return 1
+        settings = remote.RemoteSettings(False, settings.port)
+        changed = True
+    elif args.port is not None:
+        print("error: --port only goes with on", file=sys.stderr)
+        return 1
+    if changed:
+        remote.save(home, settings)
+    if args.new_code:
+        remote.ensure_code(home, renew=True)
+        print("made a new access code: links and qr codes from before stop working from the next launch")
+    if not settings.enabled:
+        if not args.window_only:
+            print("the web remote is off; ./fourscore remote on turns it on from the next launch")
+        return 0
+    code = remote.ensure_code(home)
+    links = [remote.link(addr, settings.port, code) for addr in remote.lan_addresses()]
+    if not args.window_only:
+        if changed:
+            print(f"the web remote is on at port {settings.port} from the next launch")
+        else:
+            print(f"the web remote is on at port {settings.port}")
+        if links:
+            print("open this on a phone on the same network while the emulator runs:")
+            for url in links:
+                print(f"  {url}")
+        else:
+            print("this computer has no home network address for a phone to reach")
+        print("if the phone cannot connect, a firewall may block the port; with ufw:\n"
+              f"  sudo ufw allow from 192.168.0.0/16 to any port {settings.port} proto tcp")
+    if args.window_only or not args.no_window:
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return 0
+        try:
+            remote.show_window(links, running=args.running)
+        except ImportError:
+            print("the qr code window needs tkinter (python3-tk)", file=sys.stderr)
+    return 0
 
 
 def cmd_location(args: argparse.Namespace) -> int:
@@ -1131,6 +1241,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"look the location up from this computer's ip address (sends it to {location.IP_SERVICE})")
     source.add_argument("--clear", action="store_true", help="report no location")
     p.set_defaults(func=cmd_location)
+    p = sub.add_parser("remote", help="use the phone from another phone's browser on the same network: show "
+                       "the link and qr code, or turn it on or off (applies at the next launch)")
+    p.add_argument("state", nargs="?", choices=("on", "off"), help="turn the web remote on or off")
+    p.add_argument("--port", type=int, default=None,
+                   help=f"port the remote listens on, with on (default {remote.DEFAULT_PORT})")
+    p.add_argument("--new-code", action="store_true",
+                   help="replace the access code, so every link and qr code given out before stops working")
+    p.add_argument("--no-window", action="store_true", help="only print the link, without the qr code window")
+    # used by run to open the window next to the phone
+    p.add_argument("--window-only", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--running", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_remote)
     p = sub.add_parser("install-launcher", help="add an app menu entry that boots the phone without a terminal")
     p.add_argument("--uninstall", action="store_true", help="remove the app menu entry instead")
     p.add_argument("run_args", nargs=argparse.REMAINDER,
@@ -1150,7 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
             bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError, sgxprog.ProgError,
-            pds.PdsError, usse.UsseError, jailbreak.JailbreakError, desktop.DesktopError, setup.SetupError) as exc:
+            pds.PdsError, usse.UsseError, jailbreak.JailbreakError, desktop.DesktopError, setup.SetupError,
+            remote.RemoteError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

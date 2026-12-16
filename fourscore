@@ -3,9 +3,10 @@
 # "./fourscore setup" opens a window that builds the phone once from your own firmware (see README.md).
 # "./fourscore install-launcher" instead adds an app menu entry, so later launches need no terminal.
 # "./fourscore location" shows or sets the location the phone reports from its next boot.
+# "./fourscore remote" shows the link and qr code that open the phone in another phone's browser.
 D=$(dirname "$(realpath "$0")")
 case "$1" in
-    install-launcher|setup|location) CMD= ;;
+    install-launcher|setup|location|remote) CMD= ;;
     *) CMD=run ;;
 esac
 PYTHONPATH="$D/tools${PYTHONPATH:+:$PYTHONPATH}" exec "$D/.venv/bin/python" -m fourscore_tools.cli $CMD "$@"
