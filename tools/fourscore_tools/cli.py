@@ -1088,9 +1088,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hostfwd", action="append", default=[], metavar="RULE",
                    help="forward a host port to the phone, as [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport "
                         "(e.g. tcp::2222-:22); binds to 127.0.0.1 unless hostaddr is given; repeatable")
-    p.add_argument("--renderer", default="cpu", choices=launch.RENDERERS,
-                   help="cpu draws with the software renderer (default), vulkan runs the pixel stage on the "
-                        "host gpu and falls back to the cpu when no device is usable")
+    # vulkan falls back to the cpu on hosts without a usable device, so it is a safe default
+    p.add_argument("--renderer", default="vulkan", choices=launch.RENDERERS,
+                   help="vulkan runs the pixel stage on the host gpu (default) and falls back to the cpu when no "
+                        "device is usable; cpu always draws with the software renderer")
     p.add_argument("--skin", default="black", choices=launch.SKINS,
                    help="device frame around the screen whose buttons take mouse clicks: black (default), white, "
                         "or none for the bare screen without buttons")

@@ -18,7 +18,7 @@ No Apple software ships with this project. You supply the firmware and keys your
 - Python 3.12 or newer, with tkinter for the setup window (`python3-tk` on Debian and Ubuntu)
 - To build QEMU: gcc or clang, meson, ninja, pkg-config, and the development packages for glib, pixman, SDL2,
   libslirp, epoxy, Vulkan and PipeWire
-- Optional: a Vulkan capable GPU for `--renderer vulkan` (the CPU renderer works everywhere)
+- Optional: a Vulkan capable GPU, used by default (without one the phone draws on the CPU)
 
 ## Build
 
@@ -76,7 +76,7 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 
 ```sh
 ./fourscore                      # opens the phone in a window
-./fourscore --renderer vulkan    # draw on the host GPU
+./fourscore --renderer cpu       # draw with the software renderer instead of the GPU
 ./fourscore --skin white         # white frame; none shows the bare screen
 ./fourscore install-launcher     # add Fourscore to the app menu
 ./fourscore --help               # every option

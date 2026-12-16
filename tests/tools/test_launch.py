@@ -235,6 +235,11 @@ def test_cli_run_renderer_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
     assert cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "vulkan"]) == 0
     assert captured[0].renderer == "vulkan"
+    # vulkan is the default and falls back to the cpu by itself; cpu is still there on request
+    assert cli.main(["run", "--base", str(base), "--ephemeral"]) == 0
+    assert captured[1].renderer == "vulkan" and captured[1].render_cache == launch.default_render_cache()
+    assert cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "cpu"]) == 0
+    assert captured[2].renderer == "cpu"
     with pytest.raises(SystemExit):
         cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "opengl"])
 
