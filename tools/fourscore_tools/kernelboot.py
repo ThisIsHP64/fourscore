@@ -332,6 +332,40 @@ def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_l
     return out
 
 
+# where the command line sits in boot_args: the header, the video block, then the device tree words
+COMMAND_LINE_OFFSET = struct.calcsize("<HHIIII") + 24 + 12
+
+
+def command_line_of(bundle: Bundle) -> tuple[int, str]:
+    """index of the boot_args segment and the command line it holds."""
+    for i, seg in enumerate(bundle.segments):
+        if seg.phys == bundle.r0 and len(seg.data) == BOOT_ARGS_BYTES:
+            field_bytes = seg.data[COMMAND_LINE_OFFSET:COMMAND_LINE_OFFSET + COMMAND_LINE_BYTES]
+            return i, field_bytes.split(b"\x00", 1)[0].decode("ascii")
+    raise KernelBootError("bundle has no boot_args segment at its entry argument")
+
+
+def with_boot_arg(bundle: Bundle, key: str, value: str | None) -> Bundle:
+    """a copy of the bundle whose command line has key=value in place of any earlier key=, or no key when None."""
+    if not key or "=" in key or " " in key:
+        raise KernelBootError(f"not a boot argument name: {key!r}")
+    if value is not None and (" " in value or "\x00" in value or not value.isascii()):
+        raise KernelBootError(f"boot argument {key} has a value the command line cannot hold: {value!r}")
+    index, line = command_line_of(bundle)
+    words = [w for w in line.split(" ") if w and not w.startswith(key + "=")]
+    if value is not None:
+        words.append(f"{key}={value}")
+    cmdline = " ".join(words).encode("ascii")
+    if len(cmdline) >= COMMAND_LINE_BYTES:
+        raise KernelBootError("command line too long")
+    old = bundle.segments[index].data
+    data = old[:COMMAND_LINE_OFFSET] + cmdline.ljust(COMMAND_LINE_BYTES, b"\x00") + \
+        old[COMMAND_LINE_OFFSET + COMMAND_LINE_BYTES:]
+    segments = list(bundle.segments)
+    segments[index] = BundleSegment(bundle.segments[index].phys, data)
+    return Bundle(bundle.entry, bundle.r0, segments)
+
+
 def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig()) -> Bundle:
     """lays out kernel, device tree and boot_args, patches the tree, returns the bundle."""
     if kernel.entry is None:

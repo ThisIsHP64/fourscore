@@ -403,3 +403,70 @@ def test_cli_run_notify_reports_errors(tmp_path: Path, monkeypatch: pytest.Monke
     assert not shown
     assert cli.main(["run", "--base", str(missing), "--state-dir", str(state), "--notify"]) == 1
     assert len(shown) == 1 and "not found" in shown[0][1]
+
+
+def _real_bundle(path: Path) -> Path:
+    from fourscore_tools import kernelboot
+
+    seg = kernelboot.BundleSegment(0x40010000, kernelboot.pack_boot_args(0, 0, 0, "-v serial=3"))
+    path.write_bytes(kernelboot.Bundle(0x40002000, 0x40010000, [seg]).serialize())
+    return path
+
+
+def test_located_bundle_carries_the_location(tmp_path: Path) -> None:
+    from fourscore_tools import kernelboot
+
+    bundle = _real_bundle(tmp_path / "boot.fsb")
+    out = launch.located_bundle(bundle, "1.500000,-2.500000", tmp_path / "logs")
+    assert out == tmp_path / "logs" / launch.LOCATED_BUNDLE_NAME
+    line = kernelboot.command_line_of(kernelboot.Bundle.parse(out.read_bytes()))[1]
+    assert line == "-v serial=3 fs_location=1.500000,-2.500000"
+    assert kernelboot.command_line_of(kernelboot.Bundle.parse(bundle.read_bytes()))[1] == "-v serial=3"
+    with pytest.raises(launch.LaunchError, match="cannot add the location"):
+        launch.located_bundle(bundle, "a b", tmp_path / "logs")
+
+
+def test_cli_run_passes_the_saved_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                           isolated_data_home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from fourscore_tools import location
+
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
+    argv = ["run", "--base", str(base), "--state-dir", str(tmp_path / "state")]
+    assert cli.main(argv) == 0 and captured[-1].location is None
+    location.save(isolated_data_home, location.Location(48.8584, 2.2945))
+    assert cli.main(argv) == 0 and captured[-1].location == "48.858400,2.294500"
+    # a damaged file warns and boots without a location instead of refusing to start
+    location.path(isolated_data_home).write_text("{")
+    assert cli.main(argv) == 0 and captured[-1].location is None
+    assert "starting without a location" in capsys.readouterr().err
+
+
+def test_run_boots_the_located_copy_only_with_a_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    qemu = tmp_path / "qemu"
+    qemu.write_text("#!/bin/sh\n")
+    qemu.chmod(0o755)
+    nand = tmp_path / "nand.img"
+    nand.write_bytes(b"n")
+    bundle = _real_bundle(tmp_path / "boot.fsb")
+    argvs: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, argv: list[str], **kw: object) -> None:
+            argvs.append(argv)
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(launch.subprocess, "Popen", FakeProc)
+    cfg = launch.LaunchConfig(qemu=qemu, bundle=bundle, nand=nand, log_dir=tmp_path / "logs", skin="none")
+    assert launch.run(cfg) == 0
+    assert f"boot-bundle={bundle}," in argvs[-1][argvs[-1].index("-M") + 1]
+    cfg.location = "1.000000,2.000000"
+    assert launch.run(cfg) == 0
+    located = tmp_path / "logs" / launch.LOCATED_BUNDLE_NAME
+    assert f"boot-bundle={located}," in argvs[-1][argvs[-1].index("-M") + 1]
+    # the config the caller holds still names the original bundle
+    assert cfg.bundle == bundle

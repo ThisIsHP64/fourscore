@@ -60,7 +60,14 @@ def test_data_home_order(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     assert paths.state_dir() == tmp_path / "phone" / "state"
 
 
-def test_launch_defaults_live_in_data_home() -> None:
+def test_launch_defaults_live_in_data_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    from conftest import ORIGINAL_HOME_ENV
+
+    # the defaults were computed at import, under the environment the session started with
+    if ORIGINAL_HOME_ENV is None:
+        monkeypatch.delenv(paths.HOME_ENV, raising=False)
+    else:
+        monkeypatch.setenv(paths.HOME_ENV, ORIGINAL_HOME_ENV)
     home = paths.data_home()
     assert launch.DEFAULT_BUNDLE.parent == home
     assert launch.DEFAULT_BASE.parent == home
@@ -195,3 +202,82 @@ def test_run_setup_failure_keeps_earlier_phone(tmp_path: Path) -> None:
     assert (home / paths.BASE_IMAGE_NAME).read_bytes() == b"old base"
     assert (home / "state" / "nand.img").read_bytes() == b"saved phone"
     assert sorted(p.name for p in home.iterdir()) == ["nand-base.img", "state"]
+
+
+def test_recipe_installs_the_location_helper(tmp_path: Path) -> None:
+    parser = cli.build_parser()
+    for payload in (None, tmp_path / "payload"):
+        steps = setup.recipe(_inputs(tmp_path, payload), tmp_path / "work", tmp_path / "b", tmp_path / "n")
+        nand = parser.parse_args(steps[-1].argv)
+        assert nand.data_file == [f"{setup.LOCATION_HELPER}:{setup.LOCATION_HELPER_GUEST}:755"]
+        assert nand.boot_job == setup.LOCATION_HELPER_GUEST
+        # the spec must survive nand-build's own parsing
+        host, guest, mode = cli.parse_data_file(nand.data_file[0])
+        assert host == setup.LOCATION_HELPER and guest == "/root/fslocate" and mode == 0o755
+
+
+def test_check_helper(tmp_path: Path) -> None:
+    setup.check_helper()
+    with pytest.raises(setup.SetupError, match="missing"):
+        setup.check_helper(tmp_path / "fslocate")
+    odd = tmp_path / "a:b" / "tools" / "guestlocation" / "fslocate"
+    odd.parent.mkdir(parents=True)
+    odd.write_bytes(b"x")
+    with pytest.raises(setup.SetupError, match="colon"):
+        setup.check_helper(odd)
+
+
+def _fake_build(argv: list[str]) -> int:
+    if argv[0] in ("kernel-prep", "nand-build"):
+        Path(argv[argv.index("--out") + 1]).write_bytes(argv[0].encode())
+    return 0
+
+
+def test_run_setup_records_the_location_choice(tmp_path: Path) -> None:
+    import dataclasses
+
+    from fourscore_tools import location
+
+    home = tmp_path / "home"
+    paris = location.Location(48.8584, 2.2945, "geoclue", 30.0)
+    chosen = dataclasses.replace(_inputs(tmp_path), location=paris, set_location=True)
+    setup.run_setup(chosen, home, _fake_build, log=lambda m: None)
+    assert location.load(home) == paris
+    # leaving the choice out keeps it, as a rebuild from flags without location options should
+    setup.run_setup(_inputs(tmp_path), home, _fake_build, log=lambda m: None)
+    assert location.load(home) == paris
+    setup.run_setup(dataclasses.replace(_inputs(tmp_path), set_location=True), home, _fake_build, log=lambda m: None)
+    assert location.load(home) is None
+
+
+def test_run_setup_failure_keeps_the_old_location(tmp_path: Path) -> None:
+    import dataclasses
+
+    from fourscore_tools import location
+
+    home = tmp_path / "home"
+    old = location.Location(1.0, 2.0)
+    location.save(home, old)
+    new = dataclasses.replace(_inputs(tmp_path), location=location.Location(3.0, 4.0), set_location=True)
+    with pytest.raises(setup.SetupError):
+        setup.run_setup(new, home, lambda argv: 1, log=lambda m: None)
+    assert location.load(home) == old
+
+
+def test_location_from_setup_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fourscore_tools import location
+
+    parser = cli.build_parser()
+
+    def flags(*extra: str) -> tuple[location.Location | None, bool]:
+        return setup.location_from_args(parser.parse_args(["setup", *extra]))
+
+    assert flags() == (None, False)
+    assert flags("--no-location") == (None, True)
+    assert flags("--location", "48.8584, 2.2945") == (location.Location(48.8584, 2.2945), True)
+    monkeypatch.setattr(location, "from_geoclue", lambda: location.Location(5.0, 6.0, "geoclue"))
+    assert flags("--location-here") == (location.Location(5.0, 6.0, "geoclue"), True)
+    with pytest.raises(location.LocationError):
+        flags("--location", "north")
+    with pytest.raises(SystemExit):
+        flags("--location", "1, 2", "--no-location")

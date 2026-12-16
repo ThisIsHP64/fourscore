@@ -13,12 +13,12 @@ import os
 import re
 import signal
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterator
 from contextlib import contextmanager
 
-from . import paths
+from . import kernelboot, paths
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
@@ -30,6 +30,10 @@ SETUP_HINT = "no phone built yet, run ./fourscore setup (see README.md)"
 STATE_IMAGE_NAME = "nand.img"
 # held for as long as a run uses a state directory; two qemus writing one nand image would corrupt it
 STATE_LOCK_NAME = "run.lock"
+# the boot bundle copy that carries this run's location, written next to the run logs
+LOCATED_BUNDLE_NAME = "boot-located.fsb"
+# kernel argument the guest location helper reads (see location.py, tools/guestlocation)
+LOCATION_BOOT_ARG = "fs_location"
 # window class of the qemu window, matched by the desktop launcher's StartupWMClass
 APP_ID = "fourscore"
 
@@ -182,6 +186,8 @@ class LaunchConfig:
     extra: list[str] = field(default_factory=list)
     # descriptors qemu inherits, such as the state lock, so they live exactly as long as qemu does
     inherit_fds: tuple[int, ...] = ()
+    # "LAT,LON" the phone reports this boot; None boots the bundle untouched, which stops any simulation
+    location: str | None = None
 
 
 @contextmanager
@@ -330,6 +336,21 @@ def check_inputs(cfg: LaunchConfig) -> None:
         raise LaunchError(f"qmp socket path {cfg.qmp} is longer than the 107 byte unix socket limit")
 
 
+def located_bundle(bundle: Path, location: str, out_dir: Path) -> Path:
+    """writes a copy of the bundle whose kernel command line carries the location, and returns its path."""
+    try:
+        parsed = kernelboot.Bundle.parse(bundle.read_bytes())
+        located = kernelboot.with_boot_arg(parsed, LOCATION_BOOT_ARG, location)
+    except kernelboot.KernelBootError as exc:
+        raise LaunchError(f"cannot add the location to {bundle}: {exc}") from exc
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / LOCATED_BUNDLE_NAME
+    tmp = out.with_name(out.name + ".partial")
+    tmp.write_bytes(located.serialize())
+    os.replace(tmp, out)
+    return out
+
+
 def run(cfg: LaunchConfig) -> int:
     """start qemu in the foreground and return its exit status.
 
@@ -340,6 +361,8 @@ def run(cfg: LaunchConfig) -> int:
         cfg.render_cache.parent.mkdir(parents=True, exist_ok=True)
     if cfg.qmp is not None:
         cfg.qmp.unlink(missing_ok=True)
+    if cfg.location is not None:
+        cfg = replace(cfg, bundle=located_bundle(cfg.bundle, cfg.location, cfg.log_dir))
     proc = subprocess.Popen(build_argv(cfg), env=qemu_env(), pass_fds=cfg.inherit_fds)
     # qemu gets ctrl+c from the terminal itself and shuts down cleanly; ignoring it
     # here keeps the launcher alive long enough to report the exit status

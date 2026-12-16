@@ -23,7 +23,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Callable, Union
 
-from . import desktop, paths, setup
+from . import desktop, location, paths, setup
 
 IPSW_PAGE = "https://ipsw.me/iPhone3,1"
 KEYS_URL = "https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208"
@@ -113,7 +113,24 @@ class BuildFinished:
     message: str
 
 
-Event = Union[RowChanged, _IpswProgress, _IpswResult, StepStarted, LogLine, BuildFinished]
+@dataclass(frozen=True)
+class LocationChanged:
+    pass
+
+
+@dataclass(frozen=True)
+class _LookupResult:
+    generation: int
+    kind: str
+    found: location.Location | None
+    error: str | None
+
+
+# the two automatic sources: this computer's location service, or a lookup of its ip address
+HERE, BY_IP = "here", "ip"
+
+Event = Union[RowChanged, _IpswProgress, _IpswResult, StepStarted, LogLine, BuildFinished, LocationChanged,
+              _LookupResult]
 
 
 def search_dirs() -> list[Path]:
@@ -248,6 +265,18 @@ class SetupModel:
     apps_dir: Path | None = None
     rows: dict[str, Row] = field(default_factory=lambda: {IPSW: Row(), KEYS: Row(), PAYLOAD: Row()})
     cydia: bool = False
+    # "latitude, longitude" as shown in the location box; empty reports no location
+    location_text: str = ""
+    # where the boxed text came from, while it still matches what that source found
+    location_found: location.Location | None = None
+    # the automatic lookup running now (HERE or BY_IP), or None
+    looking_up: str | None = None
+    lookup_message: str = ""
+    # the ip lookup is offered once this computer's location service gave nothing
+    offer_ip: bool = False
+    locate_here: Callable[[], location.Location] = field(default=location.from_geoclue)
+    locate_by_ip: Callable[[], location.Location] = field(default=location.from_ip)
+    _lookup_generation: int = 0
     building: bool = False
     events: Queue[Event] = field(default_factory=Queue)
     _runner: Any = None
@@ -314,9 +343,61 @@ class SetupModel:
     def set_cydia(self, on: bool) -> None:
         self.cydia = on
 
+    # the location
+
+    def prefill_location(self) -> None:
+        """shows the location an earlier setup or ./fourscore location chose, so a rebuild keeps it."""
+        try:
+            saved = location.load(self.home)
+        except location.LocationError:
+            saved = None
+        if saved is not None:
+            self.location_text = _format(saved)
+            self.location_found = saved
+
+    def set_location_text(self, text: str) -> None:
+        self.location_text = text
+        # an edit invalidates a lookup still running, so its answer cannot overwrite what was typed
+        self._lookup_generation += 1
+        self.looking_up = None
+
+    def chosen_location(self) -> location.Location | None:
+        """the location the boxed text names, None for an empty box; raises LocationError for bad text."""
+        text = self.location_text.strip()
+        if not text:
+            return None
+        typed = location.parse(text)
+        found = self.location_found
+        if found is not None and _format(found) == _format(typed):
+            return found
+        return typed
+
+    def location_status(self) -> tuple[RowState, str]:
+        if self.looking_up == HERE:
+            return RowState.CHECKING, "asking this computer's location service; your desktop may ask you to allow it"
+        if self.looking_up == BY_IP:
+            return RowState.CHECKING, f"looking up this computer's ip address at {location.IP_SERVICE}"
+        try:
+            chosen = self.chosen_location()
+        except location.LocationError as exc:
+            return RowState.BAD, str(exc)
+        if chosen is None:
+            note = f"{self.lookup_message}. " if self.lookup_message else ""
+            return RowState.EMPTY, note + "No location: apps on the phone will not find one"
+        origin = {"geoclue": " from this computer", "ip": f" from {location.IP_SERVICE}"}.get(chosen.source, "")
+        return RowState.OK, f"The phone reports {chosen.describe()}{origin}"
+
+    def start_lookup(self, kind: str) -> None:
+        self._lookup_generation += 1
+        self.looking_up = kind
+        self.lookup_message = ""
+        locate = self.locate_here if kind == HERE else self.locate_by_ip
+        self._start(self._lookup, kind, locate, self._lookup_generation)
+
     def ready(self) -> bool:
         needed = [IPSW, KEYS] + ([PAYLOAD] if self.cydia else [])
-        return (not self.building and self.space_error() is None
+        return (not self.building and self.space_error() is None and self.looking_up is None
+                and self.location_status()[0] is not RowState.BAD
                 and all(self.rows[n].state is RowState.OK for n in needed))
 
     def inputs(self) -> setup.SetupInputs:
@@ -327,7 +408,8 @@ class SetupModel:
             chosen = self.rows[PAYLOAD].path
             assert chosen is not None
             payload = setup.resolve_payload(chosen)
-        return setup.SetupInputs(ipsw.path, keys.path, payload, setup.IPSW_SHA1)
+        return setup.SetupInputs(ipsw.path, keys.path, payload, setup.IPSW_SHA1,
+                                 location=self.chosen_location(), set_location=True)
 
     # the app menu entry
 
@@ -381,6 +463,15 @@ class SetupModel:
         else:
             self.events.put(_IpswResult(generation, digest, None))
 
+    def _lookup(self, kind: str, locate: Callable[[], location.Location], generation: int) -> None:
+        try:
+            found = locate()
+        except Exception as exc:
+            # any failure has to reach the window, or the box would stay busy forever
+            self.events.put(_LookupResult(generation, kind, None, str(exc)))
+        else:
+            self.events.put(_LookupResult(generation, kind, found, None))
+
     def _build(self, inputs: setup.SetupInputs, runner: Callable[[list[str]], int]) -> None:
         post = self.events.put
 
@@ -420,6 +511,17 @@ class SetupModel:
                     else:
                         row.state, row.message = RowState.BAD, event.error
                     out.append(RowChanged(IPSW))
+            elif isinstance(event, _LookupResult):
+                if event.generation == self._lookup_generation:
+                    self.looking_up = None
+                    if event.found is not None:
+                        self.location_found = event.found
+                        self.location_text = _format(event.found)
+                    else:
+                        self.lookup_message = event.error or "no location found"
+                        if event.kind == HERE:
+                            self.offer_ip = True
+                    out.append(LocationChanged())
             else:
                 if isinstance(event, BuildFinished):
                     self.building = False
@@ -430,6 +532,10 @@ class SetupModel:
         """joins the workers; tests use it to make the asynchronous steps deterministic."""
         for thread in list(self._threads):
             thread.join(timeout)
+
+
+def _format(loc: location.Location) -> str:
+    return f"{loc.lat:.{location.DECIMALS}f}, {loc.lon:.{location.DECIMALS}f}"
 
 
 ROW_TEXT = {
@@ -532,6 +638,7 @@ class SetupWindow:
         holder.pack(fill="x")
         self.payload_frame = ttk.Frame(holder)
         self._build_row(self.payload_frame, PAYLOAD)
+        self._build_location(page)
 
         ttk.Separator(page).pack(fill="x", pady=PAD)
         self.where_label = self._label(page, "", "Muted.TLabel")
@@ -566,6 +673,35 @@ class SetupWindow:
         link = self._link(status_line, link_text, url)
         link.pack(side="right", anchor="e")
         self.row_widgets[name] = {"var": var, "entry": entry, "status": status, "bar": bar, "button": button}
+
+    def _build_location(self, parent: Any) -> None:
+        ttk = self.ttk
+        frame = ttk.Frame(parent)
+        frame.pack(fill="x", pady=(PAD, 0))
+        self._label(frame, "Location", "Bold.TLabel").pack(anchor="w")
+        self._label(frame, "The phone has no GPS, so it reports the place you choose here as latitude, longitude. "
+                           "Leave it empty for no location. ./fourscore location changes it later; a change applies "
+                           "when the phone next starts.", "Muted.TLabel").pack(anchor="w")
+        line = ttk.Frame(frame)
+        line.pack(fill="x", pady=(4, 0))
+        self.location_var = self.tk.StringVar(value=self.model.location_text)
+        self.location_entry = ttk.Entry(line, textvariable=self.location_var)
+        self.location_entry.pack(side="left", fill="x", expand=True)
+        self.here_button = ttk.Button(line, text="Use this computer's location",
+                                      command=lambda: self.on_lookup(HERE))
+        self.here_button.pack(side="left", padx=(8, 0))
+        # offered only after this computer's location service found nothing, since it reveals the ip address
+        self.ip_frame = ttk.Frame(frame)
+        self.ip_button = ttk.Button(self.ip_frame, text="Look up by IP address", command=lambda: self.on_lookup(BY_IP))
+        self.ip_button.pack(side="left")
+        self._label(self.ip_frame, f"Sends this computer's public IP address to {location.IP_SERVICE}.",
+                    "Muted.TLabel", wrap=420).pack(side="left", padx=(8, 0))
+        self.ip_holder = ttk.Frame(frame)
+        self.ip_holder.pack(fill="x")
+        self.location_status_label = self._label(frame, "", "Muted.TLabel")
+        self.location_status_label.pack(anchor="w", pady=(2, 0))
+        self._syncing_location = False
+        self.location_var.trace_add("write", lambda *_: self.on_location_typed())
 
     def _build_progress_page(self) -> None:
         ttk, tk = self.ttk, self.tk
@@ -676,7 +812,27 @@ class SetupWindow:
         else:
             self.existing_label.configure(text="")
             self.build_button.configure(text="Build")
+        self.refresh_location()
         self.build_button.configure(state="normal" if model.ready() else "disabled")
+
+    def refresh_location(self) -> None:
+        model = self.model
+        if self.location_var.get() != model.location_text:
+            # a lookup filled the box; writing it must not count as typing
+            self._syncing_location = True
+            self.location_var.set(model.location_text)
+            self._syncing_location = False
+        state, text = model.location_status()
+        style = {RowState.OK: "Ok.TLabel", RowState.BAD: "Bad.TLabel"}.get(state, "Muted.TLabel")
+        self.location_status_label.configure(text=("✓ " + text) if state is RowState.OK else text, style=style)
+        busy = "disabled" if model.looking_up is not None else "normal"
+        self.here_button.configure(state=busy)
+        self.ip_button.configure(state=busy)
+        self.location_entry.configure(state=busy)
+        if model.offer_ip:
+            self.ip_frame.pack(in_=self.ip_holder, fill="x", pady=(4, 0))
+        else:
+            self.ip_frame.pack_forget()
 
     def append_log(self, text: str, transient: bool) -> None:
         log = self.log
@@ -694,7 +850,7 @@ class SetupWindow:
     def poll(self) -> None:
         rows_changed = False
         for event in self.model.pump():
-            if isinstance(event, RowChanged):
+            if isinstance(event, (RowChanged, LocationChanged)):
                 rows_changed = True
             elif isinstance(event, StepStarted):
                 self.step_bar.configure(maximum=event.total, value=event.number - 1)
@@ -727,6 +883,16 @@ class SetupWindow:
         if chosen:
             self.model.choose(name, Path(chosen))
             self.refresh_rows()
+
+    def on_location_typed(self) -> None:
+        if self._syncing_location:
+            return
+        self.model.set_location_text(self.location_var.get())
+        self.refresh_rows()
+
+    def on_lookup(self, kind: str) -> None:
+        self.model.start_lookup(kind)
+        self.refresh_rows()
 
     def on_cydia(self) -> None:
         self.model.set_cydia(self.cydia_var.get())
@@ -823,5 +989,6 @@ def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | 
         raise GuiUnavailable("no display to open the setup window on")
     model = SetupModel(home if home is not None else paths.data_home())
     model.prefill(ipsw, keys, payload)
+    model.prefill_location()
     window = SetupWindow(model, start_after)
     return window.run()

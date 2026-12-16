@@ -408,3 +408,114 @@ def test_done_page_adds_to_the_app_menu(tmp_path: Path) -> None:
         assert window.launcher_button.cget("text") == "Added to app menu"
     finally:
         window.root.destroy()
+
+
+def _ready_model(downloads: Path, home: Path, **kw: object) -> setup_gui.SetupModel:
+    model = _model(home)
+    for name, value in kw.items():
+        setattr(model, name, value)
+    model.prefill(None, None, None, dirs=[downloads])
+    _settle(model)
+    assert model.ready()
+    return model
+
+
+def test_location_starts_empty_and_typing_checks_it(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    model = _ready_model(downloads, tmp_path / "home")
+    state, text = model.location_status()
+    assert state is setup_gui.RowState.EMPTY and "No location" in text
+    assert model.inputs().location is None and model.inputs().set_location
+    model.set_location_text("48.8584, 2.2945")
+    assert model.location_status()[0] is setup_gui.RowState.OK and model.ready()
+    assert model.inputs().location == location.Location(48.8584, 2.2945)
+    model.set_location_text("somewhere nice")
+    assert model.location_status()[0] is setup_gui.RowState.BAD and not model.ready()
+    model.set_location_text("   ")
+    assert model.ready() and model.inputs().location is None
+
+
+def test_location_prefills_the_saved_choice(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    home = tmp_path / "home"
+    saved = location.Location(41.4, -73.3, "geoclue", 25000.0)
+    location.save(home, saved)
+    model = _model(home)
+    model.prefill_location()
+    assert model.location_text == "41.400000, -73.300000"
+    # an untouched box keeps the source and accuracy the saved choice had
+    assert model.chosen_location() == saved
+    model.set_location_text("41.4, -73.31")
+    assert model.chosen_location() == location.Location(41.4, -73.31)
+
+
+def test_geoclue_lookup_fills_the_box(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    found = location.Location(41.4141, -73.3036, "geoclue", 25000.0)
+    release = threading.Event()
+
+    def here() -> location.Location:
+        release.wait(10)
+        return found
+
+    model = _ready_model(downloads, tmp_path / "home", locate_here=here)
+    model.start_lookup(setup_gui.HERE)
+    assert model.location_status()[0] is setup_gui.RowState.CHECKING and not model.ready()
+    release.set()
+    assert setup_gui.LocationChanged() in _settle(model)
+    assert model.looking_up is None and model.location_text == "41.414100, -73.303600"
+    state, text = model.location_status()
+    assert state is setup_gui.RowState.OK and "from this computer" in text and "25 km" in text
+    assert model.inputs().location == found and not model.offer_ip
+
+
+def test_failed_geoclue_offers_the_ip_lookup(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    def here() -> location.Location:
+        raise location.LocationError("geoclue gave no location: denied")
+
+    ip = location.Location(10.0, 20.0, "ip")
+    model = _ready_model(downloads, tmp_path / "home", locate_here=here, locate_by_ip=lambda: ip)
+    model.start_lookup(setup_gui.HERE)
+    _settle(model)
+    assert model.offer_ip and model.location_text == ""
+    assert "denied" in model.location_status()[1] and model.ready()
+    model.start_lookup(setup_gui.BY_IP)
+    _settle(model)
+    assert model.inputs().location == ip and location.IP_SERVICE in model.location_status()[1]
+
+
+def test_typing_during_a_lookup_wins(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    release = threading.Event()
+
+    def here() -> location.Location:
+        release.wait(10)
+        return location.Location(1.0, 1.0, "geoclue")
+
+    model = _ready_model(downloads, tmp_path / "home", locate_here=here)
+    model.start_lookup(setup_gui.HERE)
+    model.set_location_text("5, 6")
+    release.set()
+    _settle(model)
+    assert model.inputs().location == location.Location(5.0, 6.0)
+
+
+def test_build_saves_the_chosen_location(downloads: Path, tmp_path: Path) -> None:
+    from fourscore_tools import location
+
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    model = _model(home, runner=runner)
+    model.prefill(None, None, None, dirs=[downloads])
+    _settle(model)
+    model.set_location_text("48.8584, 2.2945")
+    model.start_build()
+    events = _settle(model)
+    assert any(isinstance(e, setup_gui.BuildFinished) and e.ok for e in events)
+    assert location.load(home) == location.Location(48.8584, 2.2945)

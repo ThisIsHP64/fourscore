@@ -16,8 +16,8 @@ import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
 
-from . import (bootlogo, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
+from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
+               kernelps, kernelstack, keybag, keys, launch, location, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -84,6 +84,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
 def cmd_dt(args: argparse.Namespace) -> int:
     root = devicetree.parse(args.file.read_bytes())
     sys.stdout.write(devicetree.peripheral_map_markdown(root))
+    return 0
+
+
+def cmd_codesign(args: argparse.Namespace) -> int:
+    entitlements: dict[str, object] = {name: True for name in args.entitlement}
+    codesign.sign_file(args.file, args.identifier, entitlements)
+    print(f"signed {args.file} as {args.identifier} with {len(entitlements)} entitlement(s)")
     return 0
 
 
@@ -630,6 +637,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"\rcopying base image: {pct}% of {total >> 20} MiB", end="", file=sys.stderr, flush=True)
 
     try:
+        chosen = location.load(paths.data_home())
+    except location.LocationError as exc:
+        # a damaged location file must not keep the phone from starting
+        print(f"warning: {exc}; starting without a location", file=sys.stderr)
+        chosen = None
+
+    try:
         # taken before a reset can delete the image, and held until qemu exits
         with launch.state_lock(state_dir) as lock_fd:
             if args.ephemeral:
@@ -646,7 +660,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                                       hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin,
                                       audio=args.audio,
                                       render_cache=Path(args.render_cache) if args.render_cache else None,
-                                      extra=extra, inherit_fds=(lock_fd,))
+                                      extra=extra, inherit_fds=(lock_fd,),
+                                      location=chosen.boot_value() if chosen else None)
+            if chosen is not None:
+                print(f"the phone will report {chosen.describe()}", file=sys.stderr)
             status = launch.run(cfg)
     except (launch.LaunchError, OSError) as exc:
         return fail(str(exc))
@@ -656,6 +673,36 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.notify:
             _notify("Fourscore stopped with an error", message)
     return 0 if status == 0 else 1
+
+
+def cmd_location(args: argparse.Namespace) -> int:
+    """shows or changes the location the phone reports; a change applies at the next boot."""
+    home = paths.data_home()
+    if args.coordinates and (args.clear or args.here or args.ip):
+        print("error: give coordinates or one of --here, --ip and --clear, not both", file=sys.stderr)
+        return 2
+    if args.clear:
+        if location.clear(home):
+            print("the location is cleared; the phone reports none from its next boot")
+        else:
+            print("no location was set")
+        return 0
+    if args.here:
+        print("asking this computer's location service (geoclue); your desktop may ask you to allow it", file=sys.stderr)
+        chosen = location.from_geoclue()
+    elif args.ip:
+        print(f"looking the location up from this computer's ip address at {location.IP_SERVICE}", file=sys.stderr)
+        chosen = location.from_ip()
+    elif args.coordinates:
+        chosen = location.parse(" ".join(args.coordinates))
+    else:
+        current = location.load(home)
+        print(f"the phone reports {current.describe()} (from {current.source})" if current
+              else "no location is set; the phone reports none")
+        return 0
+    location.save(home, chosen)
+    print(f"the phone will report {chosen.describe()} from its next boot")
+    return 0
 
 
 def cmd_install_launcher(args: argparse.Namespace) -> int:
@@ -799,6 +846,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keys", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(func=cmd_extract)
+    p = sub.add_parser("codesign", help="ad-hoc sign a guest executable whose signature space codesign_allocate "
+                                        "reserved, with boolean entitlements")
+    p.add_argument("file", type=Path)
+    p.add_argument("--identifier", required=True)
+    p.add_argument("--entitlement", action="append", default=[], help="entitlement set to true (repeatable)")
+    p.set_defaults(func=cmd_codesign)
     p = sub.add_parser("dt", help="print the peripheral map of a decrypted device tree")
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_dt)
@@ -1062,7 +1115,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="g1lbertJB checkout (or its payload folder) to install Cydia; leave out for a stock phone")
     p.add_argument("--force", action="store_true", help="rebuild even if a phone is already built (saved state is kept)")
     p.add_argument("--keep-work", action="store_true", help="keep the decrypted intermediate files")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--location", default=None, metavar="'LAT, LON'",
+                       help="location the phone reports, in decimal degrees (change it later with ./fourscore location)")
+    where.add_argument("--location-here", action="store_true", help="report this computer's location from geoclue")
+    where.add_argument("--no-location", action="store_true", help="report no location")
     p.set_defaults(func=cmd_setup)
+    p = sub.add_parser("location", help="show or set the location the phone reports (applies at its next boot)")
+    p.add_argument("coordinates", nargs="*", metavar="LAT, LON",
+                   help="latitude and longitude in decimal degrees, such as 48.8584, 2.2945")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--here", action="store_true", help="use this computer's location from geoclue")
+    source.add_argument("--ip", action="store_true",
+                        help=f"look the location up from this computer's ip address (sends it to {location.IP_SERVICE})")
+    source.add_argument("--clear", action="store_true", help="report no location")
+    p.set_defaults(func=cmd_location)
     p = sub.add_parser("install-launcher", help="add an app menu entry that boots the phone without a terminal")
     p.add_argument("--uninstall", action="store_true", help="remove the app menu entry instead")
     p.add_argument("run_args", nargs=argparse.REMAINDER,
@@ -1077,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result: int = args.func(args)
         return result
-    except (OSError, zipfile.BadZipFile, img3.Img3Error, keys.KeyDatabaseError,
+    except (OSError, zipfile.BadZipFile, img3.Img3Error, codesign.CodeSignError, location.LocationError, keys.KeyDatabaseError,
             gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,

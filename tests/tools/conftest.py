@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 FIRMWARE = ROOT / "firmware"
 IPSW = FIRMWARE / "iPhone3,1_5.1.1_9B208_Restore.ipsw"
 KEYS = FIRMWARE / "keys" / "iPhone3,1_9B208.json"
+# the data home override the session started with, before isolated_data_home replaces it per test
+ORIGINAL_HOME_ENV = os.environ.get("FOURSCORE_HOME")
 
 
 @pytest.fixture
@@ -19,3 +22,11 @@ def real_firmware() -> tuple[Path, Path]:
     if not IPSW.is_file() or not KEYS.is_file():
         pytest.skip("ipsw or key file not present in firmware/")
     return IPSW, KEYS
+
+
+@pytest.fixture(autouse=True)
+def isolated_data_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """keeps every test away from the user's real phone, such as its saved location."""
+    home = tmp_path_factory.mktemp("data-home")
+    monkeypatch.setenv("FOURSCORE_HOME", str(home))
+    return home

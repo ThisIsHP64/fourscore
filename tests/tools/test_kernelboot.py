@@ -263,3 +263,39 @@ def test_real_bundle_without_absent_hardware() -> None:
     for path in ("/arm-io/i2c0/audio0", "/arm-io/i2s0/audio0", "/arm-io/i2s1/audio1", "/arm-io/i2s2/highland-park",
                  "/arm-io/sdio", "/arm-io/flash-controller0/disk", "/arm-io/uart3"):
         assert tree.find(path) is not None, path
+
+
+def test_with_boot_arg_adds_replaces_and_removes() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree())
+    index, line = kb.command_line_of(bundle)
+    assert line == kb.DEFAULT_COMMAND_LINE
+    located = kb.with_boot_arg(bundle, "fs_location", "1.000000,2.000000")
+    assert kb.command_line_of(located) == (index, line + " fs_location=1.000000,2.000000")
+    moved = kb.with_boot_arg(located, "fs_location", "3.5,-4.5")
+    assert kb.command_line_of(moved)[1] == line + " fs_location=3.5,-4.5"
+    assert kb.command_line_of(kb.with_boot_arg(moved, "fs_location", None))[1] == line
+    # only boot_args changes; the original bundle is left alone and everything else matches byte for byte
+    assert kb.command_line_of(bundle)[1] == line
+    for i, (a, b) in enumerate(zip(bundle.segments, moved.segments)):
+        assert a.phys == b.phys and len(a.data) == len(b.data)
+        if i != index:
+            assert a.data == b.data
+    assert kb.Bundle.parse(moved.serialize()).segments[index].data == moved.segments[index].data
+    # the words around the command line keep their values
+    old, new = bundle.segments[index].data, moved.segments[index].data
+    assert old[:kb.COMMAND_LINE_OFFSET] == new[:kb.COMMAND_LINE_OFFSET]
+    assert old[kb.COMMAND_LINE_OFFSET + kb.COMMAND_LINE_BYTES:] == new[kb.COMMAND_LINE_OFFSET + kb.COMMAND_LINE_BYTES:]
+
+
+def test_with_boot_arg_errors() -> None:
+    bundle = kb.build_bundle(_kernel(), _tree())
+    for key in ("", "a=b", "a b"):
+        with pytest.raises(kb.KernelBootError, match="name"):
+            kb.with_boot_arg(bundle, key, "1")
+    for value in ("a b", "x\x00", "é"):
+        with pytest.raises(kb.KernelBootError, match="cannot hold"):
+            kb.with_boot_arg(bundle, "k", value)
+    with pytest.raises(kb.KernelBootError, match="too long"):
+        kb.with_boot_arg(bundle, "k", "x" * 200)
+    with pytest.raises(kb.KernelBootError, match="boot_args"):
+        kb.with_boot_arg(kb.Bundle(1, 2, [kb.BundleSegment(3, b"x")]), "k", "1")

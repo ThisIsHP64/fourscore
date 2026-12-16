@@ -1580,3 +1580,32 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
   falls a whole buffer behind. Receive stays clocked by transmit. qtest
   `i2s/dma-moves-every-millisecond`. The microphone also waits for 46 ms of backlog before feeding receive
   so host bursts do not leave silent gaps. User confirmed memos sound clean.
+
+## Session 88: USB removed, a location for the phone (2026-12-16)
+
+- The early USB code is gone: the dwc2 OTG model (`otg.c`), its USB/IP server, the host client and the
+  `usbip-probe`/`usbip-shell` commands. The OTG window at 0x86100000 now falls to the iotrace catch all. The
+  kernel touches it 26 times at boot and never polls; `AppleSynopsysOTGDevice::doCoreInit` logs "AHB not idle
+  afterwards" (GRSTCTL reads 0) and carries on. The boot is unaffected.
+- Location: the iPhone 4's GPS is a Broadcom BCM4750 on uart4 (`/arm-io/uart4/gps`, `gps,bcm4750`), which
+  speaks Broadcom's undocumented binary protocol, so it stays unmodelled. iOS 5.1.1 has Xcode's location
+  simulation built in instead: CoreLocation's `CLSimulationManager` talks MIG to locationd's
+  `com.apple.locationd.simulation` mach service (listed in locationd's launchd plist), and locationd's handlers
+  (`CLSimulationDaemon*`, with the caller's audit token) require the caller's `com.apple.locationd.simulation`
+  entitlement (`SecTaskCopyValueForEntitlement`).
+- `tools/guestlocation/fslocate` is a boot job (the reused sharktrace slot) that reads `fs_location=LAT,LON`
+  from `kern.bootargs` and calls `stopLocationSimulation`, `clearSimulatedLocations`,
+  `appendSimulatedLocation:` (a `CLLocation` from `initWithLatitude:longitude:`) and `startLocationSimulation`.
+  Without the argument it stops the simulation. It is ad-hoc signed with the entitlement by
+  `fourscore-tools codesign` (code directory 0x20001, SHA1 pages, empty requirements; no ldid needed). With
+  `amfi_get_out_of_my_way=1` the signature is not validated, but the kernel still loads the blob, so the
+  entitlement reaches locationd.
+- Found live: a location set while Location Services was off (during Setup Assistant on a new phone) was gone
+  once Setup turned it on, and Maps showed no dot. After a reboot with the service already on, Maps showed the
+  chosen place. locationd also restarted twice during the first boot. The helper therefore stays in a run
+  loop and applies the location again on the Darwin notifications `com.apple.locationd.started` and
+  `com.apple.locationd.status`.
+- Host side: `location.py` keeps the choice in `location.json` in the data home. Each run writes
+  `state/boot-located.fsb`, a copy of the boot bundle whose command line carries the location
+  (`kernelboot.with_boot_arg`). Sources: typed, GeoClue (the system python's gi bindings, desktop id
+  `fourscore`; on this machine it answered within 25 km), or ipinfo.io only when asked.

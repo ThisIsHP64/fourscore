@@ -10,6 +10,7 @@ g1lbertJB payload.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from . import jailbreak, keys, paths
+from . import jailbreak, keys, location, paths
 
 IPSW_NAME = "iPhone3,1_5.1.1_9B208_Restore.ipsw"
 IPSW_SHA1 = "1209f57051f675d0328c08a894b073589f9eeb20"
@@ -37,6 +38,10 @@ KERNEL_NAME = "kernelcache.release.n90.macho"
 DEVICETREE_NAME = "DeviceTree.n90ap.img3.dec"
 LOGO_NAME = "applelogo@2x.s5l8930x.img3.dec"
 PARTIAL_SUFFIX = ".partial"
+# the guest helper that gives the phone the location chosen on the host (tools/guestlocation); it is
+# committed prebuilt, so setup needs no ios toolchain. it runs at every boot from the reused sharktrace job
+LOCATION_HELPER = Path(__file__).resolve().parents[1] / "guestlocation" / "fslocate"
+LOCATION_HELPER_GUEST = "/var/root/fslocate"
 _HASH_CHUNK = 8 << 20
 
 # runs one subcommand argv and returns its exit status
@@ -57,6 +62,10 @@ class SetupInputs:
     # the folder holding common/Cydia.tar and debs/, or None for a stock phone
     payload: Path | None
     ipsw_sha1: str
+    # the location the phone reports from its first boot; None reports none
+    location: location.Location | None = None
+    # False leaves an earlier location choice as it was
+    set_location: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,6 +137,15 @@ def check_keys(keys_path: Path) -> None:
         raise SetupError(f"key file {keys_path} has no entry for {', '.join(missing)}")
 
 
+def check_helper(helper: Path = LOCATION_HELPER) -> None:
+    if not helper.is_file():
+        raise SetupError(f"the location helper {helper} is missing from this checkout (tools/guestlocation/build.sh "
+                         "builds it)")
+    # nand-build's --data-file splits its argument at colons
+    if ":" in str(helper):
+        raise SetupError(f"the checkout path {helper.parents[2]} must not contain a colon")
+
+
 def check_space(home: Path, free_bytes: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free) -> None:
     where = _existing_parent(home)
     free = free_bytes(where)
@@ -150,6 +168,7 @@ def check_inputs(ipsw: Path, keys_path: Path, payload: Path | None, home: Path, 
                  progress: Callable[[int, int], None] | None = None) -> SetupInputs:
     """validates everything before a byte is written; the slow ipsw hash goes last."""
     check_existing(home, force)
+    check_helper()
     if not ipsw.is_file():
         raise SetupError(f"ipsw {ipsw} not found")
     check_keys(keys_path)
@@ -166,7 +185,8 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     rootfs_dir = work / "rootfs"
     kernel = work / "kernel.macho"
     nand = ["nand-build", "--rootfs", str(rootfs_dir / "rootfs.hfs"), "--data-size", DATA_SIZE_GIB,
-            "--patch-file", LOCKDOWND_PATCH]
+            "--patch-file", LOCKDOWND_PATCH,
+            "--data-file", f"{LOCATION_HELPER}:{LOCATION_HELPER_GUEST}:755", "--boot-job", LOCATION_HELPER_GUEST]
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
     nand += [*extra_nand_args, "--out", str(nand_out)]
@@ -231,6 +251,11 @@ def run_setup(inputs: SetupInputs, home: Path, run_command: RunCommand, keep_wor
             "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         }
         (home / paths.SETUP_RECORD_NAME).write_text(json.dumps(record, indent=1) + "\n")
+        if inputs.set_location:
+            if inputs.location is not None:
+                location.save(home, inputs.location)
+            else:
+                location.clear(home)
         succeeded = True
     finally:
         for p in partials:
@@ -260,6 +285,18 @@ def _hash_progress() -> Callable[[int, int], None]:
     return report
 
 
+def location_from_args(args: argparse.Namespace) -> tuple[location.Location | None, bool]:
+    """the location the setup flags ask for, and whether they ask for one at all."""
+    if args.no_location:
+        return None, True
+    if args.location_here:
+        print("asking this computer's location service (geoclue); your desktop may ask you to allow it", file=sys.stderr)
+        return location.from_geoclue(), True
+    if args.location is not None:
+        return location.parse(args.location), True
+    return None, False
+
+
 def cmd_setup(args: argparse.Namespace, run_command: RunCommand,
               start_phone: Callable[[], int] | None = None) -> int:
     """builds from flags, or opens the setup window when the flags leave the files out."""
@@ -267,14 +304,23 @@ def cmd_setup(args: argparse.Namespace, run_command: RunCommand,
     if args.ipsw is None or args.keys is None:
         return _cmd_setup_window(args, home, start_phone)
     try:
+        chosen, set_location = location_from_args(args)
         inputs = check_inputs(args.ipsw, args.keys, args.jailbreak, home, force=args.force,
                               progress=_hash_progress())
+        inputs = dataclasses.replace(inputs, location=chosen, set_location=set_location)
         print(file=sys.stderr)
         run_setup(inputs, home, run_command, keep_work=args.keep_work)
-    except SetupError as exc:
+    except (SetupError, location.LocationError) as exc:
         print(f"\nerror: {exc}", file=sys.stderr)
         return 1
     print(f"\nthe phone is ready in {home}")
+    chosen_now = None
+    try:
+        chosen_now = location.load(home)
+    except location.LocationError:
+        pass
+    print(f"it reports {chosen_now.describe()} as its location; change it with ./fourscore location" if chosen_now
+          else "it reports no location; give it one with ./fourscore location")
     state_image = home / paths.STATE_DIR_NAME / "nand.img"
     if state_image.exists():
         print(f"your existing phone ({state_image}) was kept; ./fourscore --reset erases it and starts "

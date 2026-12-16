@@ -69,7 +69,7 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 
 ```sh
 ./fourscore setup --ipsw path/to/iPhone3,1_5.1.1_9B208_Restore.ipsw --keys path/to/keys.json \
-    [--jailbreak path/to/g1lbertJB] [--force]
+    [--jailbreak path/to/g1lbertJB] [--force] [--location "LAT, LON" | --location-here | --no-location]
 ```
 
 ## Run
@@ -88,6 +88,29 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 - Power off from inside iOS (hold Sleep/Wake, then slide), or simply close the window.
 - To reach the phone's SSH server (Cydia installs OpenSSH), add `--hostfwd tcp::2222-:22`, then
   `ssh -p 2222 root@localhost` (password `alpine`; change it).
+
+## Location
+
+The phone has no GPS, cell radio, or real Wi-Fi networks to find itself with, so it reports a place you choose. Each
+time the phone starts, it hands that place to iOS's built-in location simulation, the feature Xcode uses, and every
+app sees it as the phone's position. Location Services has to be on in Settings.
+
+The setup window's **Location** box takes a latitude and longitude in decimal degrees (copy them from any map site),
+or fills them in with **Use this computer's location**, which asks GeoClue, the desktop's location service. If
+GeoClue finds nothing, **Look up by IP address** appears. It sends your public IP address to ipinfo.io and is only
+accurate to about a city. Leave the box empty for no location.
+
+```sh
+./fourscore location                     # show the current location
+./fourscore location 48.8584, 2.2945     # set one
+./fourscore location --here              # this computer's location (GeoClue)
+./fourscore location --ip                # look it up from your IP address (sends it to ipinfo.io)
+./fourscore location --clear             # report no location
+```
+
+A change applies the next time the phone starts. The phone-side helper lives in `tools/guestlocation`; it is built
+from source with `tools/guestlocation/build.sh` and committed, so setup needs no iOS toolchain. A phone built before
+this helper existed needs `./fourscore setup --force` and then `./fourscore --reset`, which erases it.
 
 ## Docs
 
