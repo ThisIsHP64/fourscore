@@ -7,7 +7,7 @@ What works: the full Setup flow, the home screen and the stock apps, GPU renderi
 through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, the microphone, Wi-Fi with
 real Internet (Safari, App Store pages), the clock, persistence between runs, a clean power off, and Cydia.
 
-What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, the microphone, and
+What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
 keyboard passthrough.
 
 No Apple software ships with this project. You supply the firmware and keys yourself.
