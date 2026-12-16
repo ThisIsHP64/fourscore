@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import desktop, ios5, launchprefs, location, remote, setup_gui
+from . import desktop, ios5, launch, launchprefs, location, remote, setup_gui
 from .setup_gui import GuiUnavailable, SetupFlow, SetupModel
 
 RENDERER_LABELS = {"vulkan": "Vulkan", "cpu": "Software"}
@@ -370,7 +370,8 @@ def open_launcher(home: Path, prefs: launchprefs.LaunchPrefs, needs_setup: bool,
         raise GuiUnavailable("no display to open the launcher on")
     state = LauncherState(home, prefs, ephemeral, reset, has_saved_phone)
     try:
-        app = ios5.App("Fourscore", class_name="fourscore-launcher")
+        # the app menu entry claims windows of the phone's class, so the dock shows its icon for this one too
+        app = ios5.App("Fourscore", class_name=launch.APP_ID)
     except Exception as exc:  # tk raises TclError, which needs tkinter imported to name
         raise GuiUnavailable(f"cannot open a window: {exc}") from exc
     setup_gui.set_icon(app)

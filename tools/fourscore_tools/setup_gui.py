@@ -22,7 +22,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Callable, Union
 
-from . import desktop, ios5, location, paths, setup
+from . import desktop, ios5, launch, location, paths, setup
 
 IPSW_PAGE = "https://ipsw.me/iPhone3,1"
 KEYS_URL = "https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208"
@@ -1028,7 +1028,8 @@ def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | 
     model.prefill(ipsw, keys, payload)
     model.prefill_location()
     try:
-        app = ios5.App("Fourscore Setup", class_name="fourscore-setup")
+        # the app menu entry claims windows of the phone's class, so the dock shows its icon for this one too
+        app = ios5.App("Fourscore Setup", class_name=launch.APP_ID)
     except Exception as exc:  # tk raises TclError, which needs tkinter imported to name
         raise GuiUnavailable(f"cannot open a window: {exc}") from exc
     outcome = [Outcome.CLOSED]
