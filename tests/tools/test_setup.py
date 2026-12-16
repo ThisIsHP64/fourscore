@@ -141,7 +141,7 @@ def test_recipe_parses_with_the_real_cli(tmp_path: Path) -> None:
         for step in steps:
             parser.parse_args(step.argv)
         nand = parser.parse_args(steps[-1].argv)
-        assert nand.patch_file == [setup.LOCKDOWND_PATCH]
+        assert nand.patch_file == [setup.LOCKDOWND_PATCH, setup.SPRINGBOARD_PUSH_PATCH]
         assert nand.jailbreak == payload
         assert nand.keystore_seed == 1
         assert not nand.keybagd_console

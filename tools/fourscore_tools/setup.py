@@ -30,6 +30,10 @@ IPSW_SHA1 = "1209f57051f675d0328c08a894b073589f9eeb20"
 REQUIRED_KEY_IMAGES = ("Kernelcache", "DeviceTree", "AppleLogo", "RootFS")
 # activation skips the albert server check, which the emulated phone can never reach
 LOCKDOWND_PATCH = "/usr/libexec/lockdownd:b956:3ff471af:00bf00bf"
+# without the push certificate that activation hands out, springboard answers every push registration of the
+# frontmost app with a "connect to itunes" alert; games that register on each activation then loop on it. the
+# branch after the push connection's hasidentity check (vm 0xe49aa) is made unconditional, so registration goes on
+SPRINGBOARD_PUSH_PATCH = "/System/Library/CoreServices/SpringBoard.app/SpringBoard:e39aa:5dd1:5de0"
 # the whole data partition, so the phone shows its full 16 GB capacity
 DATA_SIZE_GIB = "11.96875"
 # 15 GiB nand image plus the decrypted rootfs and the rebuilt system volume in the work dir
@@ -185,7 +189,7 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     rootfs_dir = work / "rootfs"
     kernel = work / "kernel.macho"
     nand = ["nand-build", "--rootfs", str(rootfs_dir / "rootfs.hfs"), "--data-size", DATA_SIZE_GIB,
-            "--patch-file", LOCKDOWND_PATCH,
+            "--patch-file", LOCKDOWND_PATCH, "--patch-file", SPRINGBOARD_PUSH_PATCH,
             "--data-file", f"{LOCATION_HELPER}:{LOCATION_HELPER_GUEST}:755", "--boot-job", LOCATION_HELPER_GUEST]
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
