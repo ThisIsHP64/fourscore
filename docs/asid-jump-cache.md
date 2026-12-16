@@ -53,3 +53,43 @@ called function sits in a jump cache hash block no test code uses, so a stale
 entry cannot be evicted by a collision and hide a bug. Mutation checked: no
 lazy clear on switch, page clear of the active member only, and no swap at
 all each fail it.
+
+## Softmmu TLBs per ASID
+
+The softmmu TLB is untagged too, so every switch used to empty it: in Subway
+Surfers that is 1,200 to 4,600 switches a second and about 220 refills after
+each, around 21% of the guest CPU. `accel/tcg/cputlb.c` now keeps up to 8 TLBs
+(`CPUTLBSet`), one per ASID, for the MMU indices the ASID tags.
+`tlb_flush_asid_switch` takes those indices from the target. On ARM they are
+PL1 and PL0 of the security state the switch is in: E3, E30_0 and E30_3_PAN
+with an AArch32 EL3 (how the phone's kernel runs in secure SVC), else E10_1,
+E10_0 and E10_1_PAN. The other indices are still flushed. The CPU property
+`asid-tlb` (default on) turns it off.
+
+- A switch saves the live descriptors of those indices in the outgoing slot
+  and restores the incoming one, or starts empty, reusing the least recently
+  used slot. A measured 99.5% of switches land on one of the last 8 ASIDs.
+- Every invalidation reaches the saved slots: page and range flushes are
+  applied to each (the locked helpers work on a descriptor pair), a full
+  flush (TLBIALL, TLBIASID, memory map changes) marks them stale so they are
+  flushed when restored, and `tlb_reset_dirty` walks them, so a write through
+  a saved entry to a page that has translated code still invalidates it.
+- Slot state is guarded by `tlb_c.lock`, since `tlb_reset_dirty` runs on
+  other threads.
+
+Session 87 kept only the global entries and walked the whole TLB on every
+switch, which cost more than it saved; swapping descriptors is O(1).
+
+**Measured** (in game, toggled every 15 s on one boot): TLB fill and flush
+fell from 21.4% to 14.3% of guest CPU, JIT code went from 57-62% to 66%, and
+frames rose about 8% (24.8 vs 23.0 a second, noisy). Emulator RSS 1.4 GB.
+
+**Test:** `tests/baremetal/asid_tlb` (run by `tests/tools/test_asid_tlb.py`,
+sharing the jump cache test's reset code and link script) loads through a
+per ASID mapping on the `virt` board, with and without EL3 and with
+`asid-tlb` on and off: round robin over 20 ASIDs, TLBIMVA and TLBIMVAA (a
+global page) while the ASID concerned is saved, TLBIASID and TLBIALL, and a
+code page written through a saved ASID's cached write entry after another
+ASID translated it. Mutation checked: page flushes skipping saved slots, full
+flushes not marking them stale, dirty resets skipping them, and a reused slot
+not flushed each fail it.
