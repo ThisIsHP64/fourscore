@@ -1490,6 +1490,70 @@ static void case_code_heap(void)
     failures += bad != 0;
 }
 
+/*
+ * case 45: linear fog the way unity games write it, a vertex distance subtracted from a uniform end and scaled
+ * (the compiler makes it an efo add with a negated source), then a lowp mix by that factor's alpha (a sop3).
+ * the clip w comes out of a matrix as in a real vertex shader; four distances, each in its own column. top
+ * half: the factors (fog ramps 700 to 200, fade 1000 to 700); bottom half: mix(c, b, fog)
+ */
+static void case_fog(void)
+{
+    static const char *const vs_fmt =
+        "attribute vec4 pos;\nuniform mat4 m;\nuniform vec4 u;\nvarying %s vec4 v;\n"
+        "void main() {\n"
+        " vec4 p = m * pos;\n"
+        " gl_Position = p;\n"
+        " float fog = clamp((u.y - p.w) * u.z, 0.0, 1.0);\n"
+        " float fade = clamp((u.x - p.w) * u.w, 0.0, 1.0);\n"
+        " v = vec4(fog, fade, 0.0, fog);\n"
+        "}\n";
+    static const char *const fs_factors =
+        "precision mediump float;\nvarying mediump vec4 v;\n"
+        "void main() { gl_FragColor = vec4(v.x, v.y, 0.0, 1.0); }\n";
+    static const char *const fs_mix =
+        "precision lowp float;\nuniform vec4 b, c;\nvarying lowp vec4 v;\n"
+        "void main() { gl_FragColor = vec4(mix(c.rgb, b.rgb, v.a), 1.0); }\n";
+    static const float dist[4] = {100.0f, 450.0f, 650.0f, 900.0f};
+    /* fog = clamp((700 - d) / 500), fade = clamp((1000 - d) / 300); mix of c = (0, 1, 0.25) to b = (1, 0, 0.5) */
+    static const unsigned want_factors[4] = {0xffff00ffu, 0x80ff00ffu, 0x1aff00ffu, 0x005500ffu};
+    static const unsigned want_mix[4] = {0xff0080ffu, 0x808060ffu, 0x1ae646ffu, 0x00ff40ffu};
+    static char vs[320];
+    GLuint progs[2];
+
+    make_fbo(0, 1);
+    begin(45, "fog", 0);
+    snprintf(vs, sizeof vs, vs_fmt, "mediump");
+    progs[0] = link_prog(vs, fs_factors, 0);
+    snprintf(vs, sizeof vs, vs_fmt, "lowp");
+    progs[1] = link_prog(vs, fs_mix, 0);
+    for (int half = 0; half < 2; half++) {
+        GLuint prog = progs[half];
+
+        glUseProgram(prog);
+        glUniform4f(glGetUniformLocation(prog, "u"), 1000.0f, 700.0f, 1.0f / 500.0f, 1.0f / 300.0f);
+        if (half) {
+            glUniform4f(glGetUniformLocation(prog, "b"), 1.0f, 0.0f, 0.5f, 1.0f);
+            glUniform4f(glGetUniformLocation(prog, "c"), 0.0f, 1.0f, 0.25f, 1.0f);
+        }
+        for (int k = 0; k < 4; k++) {
+            /* scales x, y and w alike, so the quad stays where it is drawn and only clip w changes */
+            const GLfloat m[16] = {dist[k], 0, 0, 0, 0, dist[k], 0, 0, 0, 0, 0, 0, 0, 0, 0, dist[k]};
+
+            glUniformMatrix4fv(glGetUniformLocation(prog, "m"), 1, 0, m);
+            quad(-1.0f + (float)k / 2, half ? -1.0f : 0.0f, -1.0f + (float)(k + 1) / 2, half ? 0.0f : 1.0f, 0);
+        }
+    }
+    read_back();
+    for (int k = 0; k < 4; k++) {
+        char label[32];
+
+        snprintf(label, sizeof label, "factors d%d", (int)dist[k]);
+        expect(label, 16 * k + 8, 48, want_factors[k], 3);
+        snprintf(label, sizeof label, "mix d%d", (int)dist[k]);
+        expect(label, 16 * k + 8, 16, want_mix[k], 3);
+    }
+}
+
 struct probe_case {
     const char *name;
     void (*run)(void);
@@ -1536,6 +1600,7 @@ static const struct probe_case CASES[] = {
     {"binary-formats", case_binary_formats},
     {"vertex-colour", case_vertex_colour},
     {"code-heap", case_code_heap},
+    {"fog", case_fog},
 };
 
 int main(int argc, char **argv)

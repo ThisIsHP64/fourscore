@@ -232,6 +232,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum ifmt, GLsizei w, 
                             GLsizei size, const void *data);
 void glUniform1fv(GLint loc, GLsizei n, const GLfloat *v);
 void glUniform3f(GLint loc, GLfloat a, GLfloat b, GLfloat c);
+void glUniformMatrix4fv(GLint loc, GLsizei n, GLboolean transpose, const GLfloat *v);
 void glRenderbufferStorageMultisampleAPPLE(GLenum target, GLsizei samples, GLenum fmt, GLsizei w, GLsizei h);
 void glResolveMultisampleFramebufferAPPLE(void);
 

@@ -336,8 +336,9 @@ def _dec_move(f: _Fields) -> str:
 
 
 def _efo_src2(f: _Fields) -> str:
-    num, bank, e = f.l(0, 6), f.l(28, 29), f.h(7)
-    return reg(SRC_KINDS[(bank, e)], num)
+    # the 535 has no bank extension here: h7 belongs to src0's modifier
+    num, bank = f.l(0, 6), f.l(28, 29)
+    return reg(SRC_KINDS[(bank, 0)], num)
 
 
 def _dec_efo(f: _Fields) -> str:
@@ -349,11 +350,12 @@ def _dec_efo(f: _Fields) -> str:
     a = ["a0=m0+m1,a1=i1+i0", "a0=m0+s0,a1=i1+i0", "a0=m0+i0,a1=i1+m1", "a0=s0+s2,a1=s1+s2"][f.h(16, 17)]
     m = ["m0=s0*s2,m1=s1*s2", "m0=s2*s1,m1=s2*s2", "m0=s1*s0,m1=s2*s2", "m0=s1*i0,m1=s2*i1"][f.h(14, 15)]
     extra += [f"d={d}", f"i={i}", f"a={a}", f"m={m}"]
-    extra += _flags(f, ("wi0", 10), ("wi1", 9), ("a0rneg", 26), ("a0lneg", 22), ("f3_10", 8))
+    extra += _flags(f, ("wi0", 10), ("wi1", 9), ("a0rneg", 26), ("a0lneg", 22))
     if rpt > 1:
         extra.append(f"rpt={rpt}")
-    ops = [op_dst(f, ext=False), _mods(f, 5, None, op_src0(f, ext_bit=6)),
-           _mods(f, 4, None, op_src(f, 1, ext=False)), _mods(f, 3, None, _efo_src2(f))]
+    # the 535's 2 bit modifiers (negate, abs): src0 h7-8, src1 h5-6, src2 h3-4 (glprobe case 45)
+    ops = [op_dst(f, ext=False), _mods(f, 7, 8, op_src0(f)),
+           _mods(f, 5, 6, op_src(f, 1, ext=False)), _mods(f, 3, 4, _efo_src2(f))]
     return _fmt(pred, "efo", ops, extra)
 
 
