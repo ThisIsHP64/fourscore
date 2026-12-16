@@ -17,7 +17,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, usbip_client, userspace,
+               kernelps, kernelstack, keybag, keys, launch, lwvm, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -275,39 +275,6 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
             source.close()
         print(f"yaftl: {lay.pages} logical pages in {lay.user_blocks} user blocks")
     print(f"wrote boot area and vfl structures to {args.out}")
-    return 0
-
-
-def cmd_usbip_probe(args: argparse.Namespace) -> int:
-    with usbip_client.UsbipClient(args.host, args.port, args.busid) as dev:
-        info = dev.device
-        assert info is not None
-        print(f"device {info.vendor:04x}:{info.product:04x} bcd {info.bcd_device:04x}, "
-              f"{info.num_configs} config(s), {info.num_interfaces} interface(s)")
-        desc = dev.get_descriptor(usbip_client.USB_DT_DEVICE, length=18)
-        print(f"device descriptor: {desc.hex()}")
-        for idx in (1, 2, 3, 4):
-            try:
-                print(f"string {idx}: {dev.get_string(idx)}")
-            except usbip_client.UsbipError as exc:
-                print(f"string {idx}: {exc}")
-    return 0
-
-
-def cmd_usbip_shell(args: argparse.Namespace) -> int:
-    """sends recovery commands and prints what iboot writes back on its bulk in endpoint."""
-    chunks: list[bytes] = []
-    with usbip_client.UsbipClient(args.host, args.port, args.busid, timeout=args.wait) as dev:
-        dev.set_configuration(1)
-        dev.set_interface(1, 1)
-        for command in args.cmd:
-            dev.control_out(0x40, 0, 0, 0, command.encode("ascii") + b"\0")
-        while True:
-            data = dev.bulk_in(0x81, 0x1000)
-            if not data:
-                break
-            chunks.append(data)
-    sys.stdout.write(b"".join(chunks).decode("utf-8", "replace"))
     return 0
 
 
@@ -892,18 +859,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-whitening", action="store_true",
                    help="store plain metadata (the signature page still announces whitening)")
     p.set_defaults(func=cmd_nand_build)
-    p = sub.add_parser("usbip-probe", help="read descriptors from the emulator's usb/ip server")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=3240)
-    p.add_argument("--busid", default="1-1")
-    p.set_defaults(func=cmd_usbip_probe)
-    p = sub.add_parser("usbip-shell", help="send recovery commands and print iboot's console output")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=3240)
-    p.add_argument("--busid", default="1-1")
-    p.add_argument("--cmd", action="append", default=[], help="recovery command, repeatable")
-    p.add_argument("--wait", type=float, default=3.0, help="seconds of silence that end the read")
-    p.set_defaults(func=cmd_usbip_shell)
     p = sub.add_parser("rootfs-extract", help="decrypt the ipsw root filesystem and unpack its hfs+ image")
     p.add_argument("--ipsw", type=Path, required=True)
     p.add_argument("--keys", type=Path, required=True)
@@ -1123,7 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
         result: int = args.func(args)
         return result
     except (OSError, zipfile.BadZipFile, img3.Img3Error, keys.KeyDatabaseError,
-            usbip_client.UsbipError, gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
+            gdbtrace.RspError, rootfs.RootfsError, kernelboot.KernelBootError, devicetree.DeviceTreeError,
             macho.MachOError, zlib.error, hfsplus.HfsError, hfsplus_writer.HfsWriteError,
             lwvm.LwvmError, yaftl.YaftlError, kernelpatch.KernelPatchError, kernelps.ProcWalkError,
             bootlogo.BootLogoError, kernelstack.StackError, sgxdump.DumpError, sgxprog.ProgError,
