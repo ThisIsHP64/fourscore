@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import pytest
 
@@ -200,7 +200,7 @@ def test_build_reports_steps_and_writes_the_phone(downloads: Path, tmp_path: Pat
     events = _settle(model)
     steps = [e for e in events if isinstance(e, setup_gui.StepStarted)]
     assert [(e.number, e.total) for e in steps] == [(n, 5) for n in range(1, 6)]
-    assert "with Cydia" in steps[-1].title
+    assert "with the jailbreak" in steps[-1].title
     assert isinstance(events[-1], setup_gui.BuildFinished) and events[-1].ok
     assert not model.building
     assert (home / paths.BUNDLE_NAME).read_bytes() == b"kernel-prep"
@@ -353,30 +353,48 @@ def test_run_goes_on_after_setup_builds(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert started and started[0].nand.read_bytes() == b"base"
 
 
+def _app() -> Any:
+    from fourscore_tools import ios5
+
+    try:
+        app = ios5.App("test")
+    except Exception as exc:
+        pytest.skip(f"no window: {exc}")
+    app.root.withdraw()
+    return app
+
+
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="needs a display")
 def test_window_builds_and_draws(downloads: Path, tmp_path: Path) -> None:
     model = _model(tmp_path / "home")
     model.prefill(None, None, None, dirs=[downloads])
+    app = _app()
     try:
-        window = setup_gui.SetupWindow(model, start_after=False)
-    except setup_gui.GuiUnavailable as exc:
-        pytest.skip(str(exc))
-    try:
-        window.root.withdraw()
+        flow = setup_gui.SetupFlow(app, model, lambda: None, "hint")
         model.wait()
-        window.poll()
-        window.root.update()
-        assert str(window.build_button.cget("state")) == "normal"
-        assert window.row_widgets[setup_gui.IPSW]["status"].cget("text").endswith("verified")
-        window.append_log("10%", True)
-        window.append_log("20%", True)
-        window.append_log("done", False)
-        assert window.log.get("1.0", "end-1c") == "done\n"
-        for page in ("progress", "failed", "done", "choose"):
-            window.show(page)
-            window.root.update()
+        flow.poll()
+        review = setup_gui.ReviewScreen(flow)
+        screens = [setup_gui.WelcomeScreen(flow), setup_gui.FileScreen(flow, setup_gui.IPSW),
+                   setup_gui.FileScreen(flow, setup_gui.KEYS), setup_gui.JailbreakScreen(flow), review]
+        for screen in screens:
+            app.push(screen, animate=False)
+            app.root.update()
+        assert review.right_button().enabled
+        assert model.rows[setup_gui.IPSW].message.endswith("verified")
+        flow.append_log("10%", True)
+        flow.append_log("20%", True)
+        flow.append_log("done", False)
+        assert flow.log_text() == "done\n"
+        flow.details = True
+        app.push(setup_gui.BuildingScreen(flow), animate=False)
+        app.root.update()
+        flow.result = setup_gui.BuildFinished(False, False, "it broke")
+        app.push(setup_gui.FailedScreen(flow), animate=False)
+        app.root.update()
+        log = next(w for w in flow._logs if w.winfo_exists())
+        assert log.text.get("1.0", "end-1c") == "done\n"
     finally:
-        window.root.destroy()
+        app.close()
 
 
 def test_install_launcher_writes_the_default_entry(tmp_path: Path) -> None:
@@ -393,21 +411,18 @@ def test_install_launcher_writes_the_default_entry(tmp_path: Path) -> None:
 @pytest.mark.skipif(not os.environ.get("DISPLAY"), reason="needs a display")
 def test_done_page_adds_to_the_app_menu(tmp_path: Path) -> None:
     model = setup_gui.SetupModel(tmp_path / "home", apps_dir=tmp_path / "apps")
+    app = _app()
     try:
-        window = setup_gui.SetupWindow(model, start_after=False)
-    except setup_gui.GuiUnavailable as exc:
-        pytest.skip(str(exc))
-    try:
-        window.root.withdraw()
-        window.on_finished(setup_gui.BuildFinished(True, False, ""))
-        window.root.update()
-        assert str(window.launcher_button.cget("state")) == "normal"
-        window.on_add_launcher()
+        flow = setup_gui.SetupFlow(app, model, lambda: None, "hint")
+        thanks = setup_gui.ThankYouScreen(flow)
+        app.push(thanks, animate=False)
+        app.root.update()
+        assert not model.launcher_installed()
+        thanks.add_launcher()
         assert model.launcher_installed()
-        assert str(window.launcher_button.cget("state")) == "disabled"
-        assert window.launcher_button.cget("text") == "Added to app menu"
+        app.root.update()
     finally:
-        window.root.destroy()
+        app.close()
 
 
 def _ready_model(downloads: Path, home: Path, **kw: object) -> setup_gui.SetupModel:

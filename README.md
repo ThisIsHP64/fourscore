@@ -1,11 +1,11 @@
 # Fourscore
 
 An iPhone 4 (GSM, `iPhone3,1`) emulator for Linux, built on QEMU. It boots iOS 5.1.1 straight into its kernel
-(no iBoot, no restore), and the phone it builds is jailbroken offline if you want Cydia.
+(no iBoot, no restore), and the phone it builds is jailbroken offline if you want.
 
 What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), touch
 through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, the microphone, Wi-Fi with
-real Internet (Safari, App Store pages), the clock, persistence between runs, a clean power off, and Cydia.
+real Internet (Safari, App Store pages), the clock, persistence between runs, a clean power off, and the jailbreak.
 
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
 keyboard passthrough.
@@ -47,7 +47,7 @@ Put these anywhere you like:
    other file.
 2. **The firmware keys for that build** as JSON. Save the response of
    `https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208` to a file, such as `keys.json`.
-3. **Optional, for Cydia:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the Cydia bootstrap).
+3. **Optional, for the jailbreak:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the jailbreak bootstrap).
    Leave it out for a stock phone.
 
 ## Set up the phone (once)
@@ -56,14 +56,16 @@ Put these anywhere you like:
 ./fourscore setup
 ```
 
-A window opens and asks for the files above. It looks for them in the current folder, this folder, Downloads,
-Desktop, and your home folder first, and checks each one as soon as it is chosen. Check **Install Cydia** to add the
-jailbreak. Then click **Build**. Building takes a minute or two: it decrypts the firmware, patches the kernel, and
-builds the boot bundle and the phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use
-another folder). The decrypted intermediate files are deleted when it finishes.
+A window styled after the phone's own Setup Assistant walks through it one step at a time: slide to set up, the
+firmware, its keys, the jailbreak, the location, and a last look before **Build**. It looks for the files in the current
+folder, this folder, Downloads, Desktop, and your home folder first, and checks each one as soon as it is chosen.
+Building takes a minute or two: it decrypts the firmware, patches the kernel, and builds the boot bundle and the
+phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use another folder). The decrypted
+intermediate files are deleted when it finishes.
 
-Running `./fourscore` before setup, or clicking the app menu icon, opens the same window and boots the phone once
-it is built. Run `./fourscore setup` again to rebuild, for example to add Cydia later. Your saved phone is kept.
+Running `./fourscore` before setup, or clicking the app menu icon, opens the same steps and goes on to the options
+screen once the phone is built. To rebuild, for example to add the jailbreak later, use **Rebuild iPhone** on the options
+screen or run `./fourscore setup` again. Your saved phone is kept.
 
 Without a display (over SSH, or in a script), pass the files as flags instead:
 
@@ -75,19 +77,27 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 ## Run
 
 ```sh
-./fourscore                      # opens the phone in a window
+./fourscore                      # the options screen, then the phone in a window
+./fourscore --no-launcher        # boot at once with the saved options
 ./fourscore --renderer cpu       # draw with the software renderer instead of the GPU
 ./fourscore --skin white         # white frame; none shows the bare screen
 ./fourscore install-launcher     # add Fourscore to the app menu
 ./fourscore --help               # every option
 ```
 
+Every launch first opens an options screen in the style of the phone's Settings app: the renderer, the device
+frame, the audio output, the Internet and SSH switches, the location, and the web remote. Press **Start** to boot.
+What is on screen then is remembered for the next launch (in `launcher.json`, beside the phone). A flag such as
+`--renderer cpu` fills in that option for the launch. **Don't Save Changes** and **Erase iPhone** apply to one start
+only. Closing the window starts nothing. Runs with `--qmp` or `--display none`, and runs without a display, skip the
+screen and use the saved options.
+
 - Click the frame's buttons for Home, Sleep/Wake, volume, and the mute switch. Drag on the screen to swipe.
 - The phone keeps its state between runs in `~/.local/share/fourscore/state`. `./fourscore --reset` erases it and
   starts again from the freshly built image. `--ephemeral` runs without saving anything.
 - Power off from inside iOS (hold Sleep/Wake, then slide), or simply close the window.
-- To reach the phone's SSH server (Cydia installs OpenSSH), add `--hostfwd tcp::2222-:22`, then
-  `ssh -p 2222 root@localhost` (password `alpine`; change it).
+- To reach the phone's SSH server (the jailbreak installs OpenSSH), turn on **SSH Access** (or add
+  `--hostfwd tcp::2222-:22`), then `ssh -p 2222 root@localhost` (password `alpine`; change it).
 
 ## Location
 
@@ -95,10 +105,10 @@ The phone has no GPS, cell radio, or real Wi-Fi networks to find itself with, so
 time the phone starts, it hands that place to iOS's built-in location simulation, the feature Xcode uses, and every
 app sees it as the phone's position. Location Services has to be on in Settings.
 
-The setup window's **Location** box takes a latitude and longitude in decimal degrees (copy them from any map site),
-or fills them in with **Use this computer's location**, which asks GeoClue, the desktop's location service. If
-GeoClue finds nothing, **Look up by IP address** appears. It sends your public IP address to ipinfo.io and is only
-accurate to about a city. Leave the box empty for no location.
+The **Location** step of setup, and the Location page of the options screen, take a latitude and longitude in decimal degrees (copy them from any map site),
+or fill them in with **Use This Computer's Location**, which asks GeoClue, the desktop's location service. If
+GeoClue finds nothing, **Look Up by IP Address** appears. It sends your public IP address to ipinfo.io and is only
+accurate to about a city. **No Location** empties the box.
 
 ```sh
 ./fourscore location                     # show the current location
@@ -116,6 +126,9 @@ this helper existed needs `./fourscore setup --force` and then `./fourscore --re
 
 Another phone on the same network can drive the emulated one from its browser. The screen fills that phone,
 touches become fingers, and Home, power, volume, the ringer, and rotation are buttons under the screen.
+
+Turn it on and pick its port with the **Web Remote** switch on the options screen, where **Show QR Code** also shows
+the link. The same settings are on the command line:
 
 ```
 ./fourscore remote on                    # turn it on from the next launch (port 8064)

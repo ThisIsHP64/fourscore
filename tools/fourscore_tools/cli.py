@@ -17,7 +17,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
+               kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 
 
@@ -585,6 +585,24 @@ def _needs_setup(args: argparse.Namespace) -> bool:
     return defaults and not (launch.DEFAULT_BUNDLE.is_file() and launch.DEFAULT_BASE.is_file())
 
 
+def _shows_launcher(args: argparse.Namespace) -> bool:
+    """the options window opens unless asked not to, or the run is scripted or headless."""
+    from . import setup_gui
+
+    return (not args.no_launcher and args.display != "none" and args.qmp is None
+            and setup_gui.gui_available())
+
+
+def _upgrade_app_menu_entry() -> None:
+    """an app menu entry from before the launcher pinned the renderer; it is rewritten once so the saved
+    option wins. a failure here only means the old entry stays."""
+    try:
+        if desktop.upgrade_old_entry():
+            print("updated the app menu entry so the launcher's options apply", file=sys.stderr)
+    except (desktop.DesktopError, OSError) as exc:
+        print(f"warning: could not update the app menu entry ({exc})", file=sys.stderr)
+
+
 def _setup_before_run() -> str | None:
     """opens the setup window for a first launch; returns why the phone cannot start, or None to go on."""
     from . import setup_gui
@@ -600,7 +618,8 @@ def _setup_before_run() -> str | None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """boots the phone in a window; the nand image persists between runs unless --ephemeral."""
-    state_dir = Path(args.state_dir)
+    # looked up now rather than at import, so FOURSCORE_HOME set after loading still counts
+    state_dir = Path(args.state_dir) if args.state_dir else paths.state_dir()
 
     def fail(message: str) -> int:
         print(f"error: {message}", file=sys.stderr)
@@ -617,14 +636,44 @@ def cmd_run(args: argparse.Namespace) -> int:
         return fail("--hostfwd needs a network, it cannot go with --net none")
     try:
         # checked before the state image is touched, so a typo costs nothing
-        launch.nic_option(launch.LaunchConfig(net=args.net, hostfwd=list(args.hostfwd)))
+        launch.nic_option(launch.LaunchConfig(net=args.net or "user", hostfwd=list(args.hostfwd)))
     except launch.LaunchError as exc:
         return fail(str(exc))
 
-    if _needs_setup(args):
+    home = paths.data_home()
+    _upgrade_app_menu_entry()
+    try:
+        saved = launchprefs.load(home)
+    except launchprefs.PrefsError as exc:
+        # damaged options must not keep the phone from starting
+        print(f"warning: {exc}; using the default options", file=sys.stderr)
+        saved = launchprefs.LaunchPrefs()
+    prefs = launchprefs.merged(saved, args.renderer, args.skin, args.audio, args.net)
+    ephemeral, reset = args.ephemeral, args.reset
+
+    opened = False
+    if _shows_launcher(args):
+        from . import launcher_gui, setup_gui
+
+        try:
+            choice = launcher_gui.open_launcher(home, prefs, needs_setup=_needs_setup(args), ephemeral=ephemeral,
+                                                reset=reset,
+                                                has_saved_phone=(state_dir / launch.STATE_IMAGE_NAME).exists())
+            opened = True
+        except setup_gui.GuiUnavailable as exc:
+            print(f"warning: {exc}; starting with the saved options", file=sys.stderr)
+        else:
+            if choice is None:
+                print("the launcher was closed, the phone was not started", file=sys.stderr)
+                return 0
+            prefs, ephemeral, reset = choice.prefs, choice.ephemeral, choice.reset
+    if not opened and _needs_setup(args):
         message = _setup_before_run()
         if message is not None:
             return fail(message)
+    hostfwd = list(args.hostfwd) + [rule for rule in prefs.hostfwd() if rule not in args.hostfwd]
+    if hostfwd and prefs.net == "none":
+        return fail("--hostfwd needs a network, it cannot go with --net none")
 
     shown = [-1]
 
@@ -649,19 +698,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         # taken before a reset can delete the image, and held until qemu exits
         with launch.state_lock(state_dir) as lock_fd:
-            if args.ephemeral:
+            if ephemeral:
                 nand = Path(args.base)
             else:
-                nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=args.reset, progress=report)
+                nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=reset, progress=report)
                 if fresh:
                     print(f"\ncreated persistent nand image {nand} from {args.base}", file=sys.stderr)
                 else:
                     print(f"using persistent nand image {nand}", file=sys.stderr)
             cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
-                                      ephemeral=args.ephemeral, display=args.display,
-                                      qmp=Path(args.qmp) if args.qmp else None, net=args.net,
-                                      hostfwd=list(args.hostfwd), renderer=args.renderer, skin=args.skin,
-                                      audio=args.audio,
+                                      ephemeral=ephemeral, display=args.display,
+                                      qmp=Path(args.qmp) if args.qmp else None, net=prefs.net,
+                                      hostfwd=hostfwd, renderer=prefs.renderer, skin=prefs.skin,
+                                      audio=prefs.audio,
                                       render_cache=Path(args.render_cache) if args.render_cache else None,
                                       extra=extra, inherit_fds=(lock_fd,),
                                       location=chosen.boot_value() if chosen else None,
@@ -779,7 +828,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
             return 0
         try:
-            remote.show_window(links, running=args.running)
+            remote.show_window(links, above_phone=args.running)
         except ImportError:
             print("the qr code window needs tkinter (python3-tk)", file=sys.stderr)
     return 0
@@ -1007,8 +1056,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="run this command line as root at boot, output on the uart console (reuses the unused "
                         "sharktrace launchd job), such as '/var/root/glprobe --delay 200'")
     p.add_argument("--jailbreak", type=Path, default=None, metavar="PAYLOAD_DIR",
-                   help="lay g1lbertJB's bootstrap into the image offline: Cydia.tar, writable suid root, afc2, "
-                        "openssl/openssh/substrate/safe mode queued for cydia's first boot autoinstall "
+                   help="lay g1lbertJB's bootstrap into the image offline: the bootstrap tarball, writable suid root, afc2, "
+                        "openssl/openssh/substrate/safe mode queued for the first boot autoinstall "
                         "(PAYLOAD_DIR is g1lbertJB's payload folder)")
     p.add_argument("--system-free-mib", type=int, default=1024,
                    help="free space left on the rebuilt system volume for packages (default 1024, with --jailbreak)")
@@ -1180,7 +1229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
     p.add_argument("--base", default=str(launch.DEFAULT_BASE),
                    help="built nand image the persistent copy starts from (default from ./fourscore setup, under $FOURSCORE_HOME or ~/.local/share/fourscore)")
-    p.add_argument("--state-dir", default=str(launch.DEFAULT_STATE_DIR),
+    p.add_argument("--state-dir", default=None,
                    help="directory for the persistent nand.img and run logs (default the state folder next to the base image)")
     p.add_argument("--reset", action="store_true",
                    help="discard the persistent image and start again from the base image (erases the phone)")
@@ -1192,20 +1241,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sdl opens a window (default), none runs headless")
     p.add_argument("--qmp", default=None, metavar="SOCKET",
                    help="also serve qmp on this unix socket path (at most 107 bytes) for scripted input")
-    p.add_argument("--net", default="user", choices=launch.NET_MODES,
+    # the next four default to None so a flag can be told apart from the options saved by the launcher
+    p.add_argument("--net", default=None, choices=launch.NET_MODES,
                    help="user bridges the emulated wi-fi access point to the host's connection through slirp "
                         "(default), none leaves the phone offline")
     p.add_argument("--hostfwd", action="append", default=[], metavar="RULE",
                    help="forward a host port to the phone, as [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport "
                         "(e.g. tcp::2222-:22); binds to 127.0.0.1 unless hostaddr is given; repeatable")
     # vulkan falls back to the cpu on hosts without a usable device, so it is a safe default
-    p.add_argument("--renderer", default="vulkan", choices=launch.RENDERERS,
+    p.add_argument("--renderer", default=None, choices=launch.RENDERERS,
                    help="vulkan runs the pixel stage on the host gpu (default) and falls back to the cpu when no "
                         "device is usable; cpu always draws with the software renderer")
-    p.add_argument("--skin", default="black", choices=launch.SKINS,
+    p.add_argument("--skin", default=None, choices=launch.SKINS,
                    help="device frame around the screen whose buttons take mouse clicks: black (default), white, "
                         "or none for the bare screen without buttons")
-    p.add_argument("--audio", default="pipewire", choices=launch.AUDIO_DRIVERS,
+    p.add_argument("--audio", default=None, choices=launch.AUDIO_DRIVERS,
                    help="host audio driver for the phone's speaker and microphone (the mic is only opened while "
                         "the phone records): pipewire (default), pa, alsa, sdl, "
                         "or none for silence")
@@ -1214,6 +1264,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "an empty value turns it off")
     p.add_argument("--notify", action="store_true",
                    help="also show launch errors as desktop notifications, for runs without a terminal")
+    p.add_argument("--no-launcher", action="store_true",
+                   help="boot at once with the saved options instead of showing the options window first "
+                        "(also implied by --qmp and --display none)")
     p.add_argument("qemu_args", nargs=argparse.REMAINDER,
                    help="extra qemu arguments after --, such as -- -d unimp")
     p.set_defaults(func=cmd_run)
@@ -1223,7 +1276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keys", type=Path, default=None,
                    help="firmware key list for iPhone3,1 build 9B208 as json (the ipsw.me keys api format)")
     p.add_argument("--jailbreak", type=Path, default=None, metavar="G1LBERTJB_DIR",
-                   help="g1lbertJB checkout (or its payload folder) to install Cydia; leave out for a stock phone")
+                   help="g1lbertJB checkout (or its payload folder) to jailbreak the phone; leave out for a stock phone")
     p.add_argument("--force", action="store_true", help="rebuild even if a phone is already built (saved state is kept)")
     p.add_argument("--keep-work", action="store_true", help="keep the decrypted intermediate files")
     where = p.add_mutually_exclusive_group()

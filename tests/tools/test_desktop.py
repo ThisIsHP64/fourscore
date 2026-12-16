@@ -81,7 +81,7 @@ def test_cli_install_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     entry = tmp_path / "applications" / desktop.DESKTOP_FILE_NAME
     assert cli.main(["install-launcher"]) == 0
-    assert _keys(entry.read_text())["Exec"].endswith("fourscore --renderer vulkan --notify")
+    assert _keys(entry.read_text())["Exec"].endswith("fourscore --notify")
     assert cli.main(["install-launcher", "--", "--skin", "white"]) == 0
     assert _keys(entry.read_text())["Exec"].endswith("fourscore --skin white --notify")
     # a typo is refused at install time and leaves the working entry alone

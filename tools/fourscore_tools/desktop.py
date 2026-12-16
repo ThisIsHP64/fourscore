@@ -15,8 +15,10 @@ from . import launch
 DESKTOP_FILE_NAME = f"{launch.APP_ID}.desktop"
 LAUNCHER_SCRIPT = launch.ROOT / "fourscore"
 ICON = launch.ROOT / "assets" / "icon.png"
-# the renderer falls back to the cpu on hosts without a usable vulkan device, so it is a safe default
-DEFAULT_RUN_ARGS = ("--renderer", "vulkan")
+# the launcher window picks and remembers the options, so the entry pins none
+DEFAULT_RUN_ARGS: tuple[str, ...] = ()
+# what entries pinned before the launcher existed; such an entry would override the saved renderer
+OLD_DEFAULT_RUN_ARGS = ("--renderer", "vulkan")
 
 # characters the exec key reserves inside a quoted argument (spec section "the exec key")
 _EXEC_ESCAPED = ('\\', '"', "`", "$")
@@ -117,3 +119,17 @@ def uninstall(apps_dir: Path | None = None) -> Path | None:
         return None
     path.unlink()
     return path
+
+
+def upgrade_old_entry(apps_dir: Path | None = None, script: Path = LAUNCHER_SCRIPT, icon: Path = ICON) -> bool:
+    """rewrites an installed entry that holds exactly the old default options; True when it did.
+
+    an entry the user installed with options of their own is left alone."""
+    path = entry_path(apps_dir)
+    if not path.is_file() or not script.is_file() or not icon.is_file():
+        return False
+    old = desktop_entry(script.resolve(), icon.resolve(), entry_args(list(OLD_DEFAULT_RUN_ARGS)))
+    if path.read_text(encoding="utf-8") != old:
+        return False
+    install(entry_args(list(DEFAULT_RUN_ARGS)), apps_dir=apps_dir, script=script, icon=icon)
+    return True

@@ -30,3 +30,13 @@ def isolated_data_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     home = tmp_path_factory.mktemp("data-home")
     monkeypatch.setenv("FOURSCORE_HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def no_launcher_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """runs boot straight away in tests, and leave the user's real app menu entry alone; launcher tests
+    patch these back in themselves."""
+    from fourscore_tools import cli
+
+    monkeypatch.setattr(cli, "_shows_launcher", lambda args: False)
+    monkeypatch.setattr(cli, "_upgrade_app_menu_entry", lambda: None)

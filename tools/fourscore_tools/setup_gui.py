@@ -17,13 +17,12 @@ import signal
 import subprocess
 import sys
 import threading
-import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Callable, Union
 
-from . import desktop, location, paths, setup
+from . import desktop, ios5, location, paths, setup
 
 IPSW_PAGE = "https://ipsw.me/iPhone3,1"
 KEYS_URL = "https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208"
@@ -334,7 +333,7 @@ class SetupModel:
                 row.message = "keys for iOS 5.1.1 (9B208)"
             else:
                 payload = setup.resolve_payload(path)
-                row.message = f"Cydia bootstrap found in {payload}"
+                row.message = f"jailbreak bootstrap found in {payload}"
             row.state = RowState.OK
         except (setup.SetupError, OSError) as exc:
             row.state = RowState.BAD
@@ -432,6 +431,10 @@ class SetupModel:
         factory = self.make_runner or (lambda on_line: ChildRunner(on_line))
         self._runner = factory(lambda text, transient: post(LogLine(text, transient)))
         self._start(self._build, inputs, self._runner)
+
+    def stopping(self) -> bool:
+        """true from a cancel until the build has cleaned up."""
+        return self.building and self._cancel_requested
 
     def cancel(self) -> None:
         if not self.building:
@@ -539,456 +542,531 @@ def _format(loc: location.Location) -> str:
 
 
 ROW_TEXT = {
-    IPSW: ("Firmware", f"iOS 5.1.1 (9B208) for iPhone 4 (GSM), {setup.IPSW_NAME}",
-           "Get it from ipsw.me", IPSW_PAGE),
-    KEYS: ("Firmware keys", "Firmware keys for iOS 5.1.1 (9B208) for iPhone 4 (GSM), in JSON form",
-           "Get it from ipsw.me", KEYS_URL),
-    PAYLOAD: ("g1lbertJB folder", "A copy of the g1lbertJB repository",
+    IPSW: ("Firmware", "Fourscore builds the phone from Apple's iOS 5.1.1 restore image for the "
+                       f"iPhone 4 (GSM), {setup.IPSW_NAME}.", "Get it from ipsw.me", IPSW_PAGE),
+    KEYS: ("Firmware Keys", "The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
+                            "save the page, for example as keys.json.", "Get the keys from ipsw.me", KEYS_URL),
+    PAYLOAD: ("g1lbertJB", "A copy of the g1lbertJB repository holds the jailbreak bootstrap.",
               "Get it on GitHub", G1LBERTJB_PAGE),
 }
-COLORS = {"ok": "#2e7d32", "bad": "#c62828", "muted": "#5f6368", "link": "#1a5fb4"}
-PAD = 12
+COLORS = ios5.COLORS
+# the build log keeps the phone's dark look rather than the linen
+LOG_COLORS = {"background": "#1c1d20", "foreground": "#d6d6d8"}
 
 
-class SetupWindow:
-    """the tk view; reads the model after every event and never decides anything itself."""
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:] if text else text
 
-    def __init__(self, model: SetupModel, start_after: bool) -> None:
-        try:
-            import tkinter as tk
-            from tkinter import filedialog, font, messagebox, ttk
-        except ImportError as exc:
-            raise GuiUnavailable(f"tkinter is not installed: {exc}") from exc
-        self.tk, self.ttk, self.filedialog, self.messagebox = tk, ttk, filedialog, messagebox
-        self.model = model
-        self.start_after = start_after
-        self.outcome = Outcome.CLOSED
-        try:
-            self.root = tk.Tk(className="fourscore-setup")
-        except tk.TclError as exc:
-            raise GuiUnavailable(f"cannot open a window: {exc}") from exc
-        self.root.title("Fourscore Setup")
-        self.root.minsize(640, 0)
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self._set_icon()
-        style = ttk.Style(self.root)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        base = font.nametofont("TkDefaultFont")
-        self.heading_font = base.copy()
-        self.heading_font.configure(size=base.cget("size") + 5, weight="bold")
-        self.bold_font = base.copy()
-        self.bold_font.configure(weight="bold")
-        self.link_font = base.copy()
-        self.link_font.configure(underline=True)
-        style.configure("Ok.TLabel", foreground=COLORS["ok"])
-        style.configure("Bad.TLabel", foreground=COLORS["bad"])
-        style.configure("Muted.TLabel", foreground=COLORS["muted"])
-        style.configure("Link.TLabel", foreground=COLORS["link"], font=self.link_font)
-        style.configure("Heading.TLabel", font=self.heading_font)
-        style.configure("Bold.TLabel", font=self.bold_font)
 
-        self.pages: dict[str, Any] = {}
-        self._build_choose_page()
-        self._build_progress_page()
-        self._build_done_page()
-        self._build_failed_page()
-        self.show("choose")
-        self.refresh_rows()
-        self.root.after(POLL_MS, self.poll)
+def _gib(n: int) -> str:
+    return f"{n / (1 << 30):.0f} GB"
 
-    def _set_icon(self) -> None:
-        from .desktop import ICON
-        try:
-            self._icon = self.tk.PhotoImage(file=str(ICON))
-            self.root.iconphoto(True, self._icon)
-        except (self.tk.TclError, OSError):
-            # a missing icon must not stop setup
-            pass
 
-    def _label(self, parent: Any, text: str = "", style: str = "TLabel", wrap: int = 600) -> Any:
-        return self.ttk.Label(parent, text=text, style=style, wraplength=wrap, justify="left")
+class SetupFlow:
+    """the wizard over one SetupModel inside an ios5.App; on_done runs from the Thank You screen.
 
-    def _link(self, parent: Any, text: str, url: str) -> Any:
-        link = self._label(parent, text, "Link.TLabel")
-        link.configure(cursor="hand2")
-        link.bind("<Button-1>", lambda e: webbrowser.open(url))
-        return link
+    rebuild starts at the firmware screen instead of the welcome slider, for a phone
+    that is already built. base holds the screens that stay under the Thank You screen."""
 
-    # pages
-
-    def _page(self, name: str) -> Any:
-        frame = self.ttk.Frame(self.root, padding=PAD * 2)
-        self.pages[name] = frame
-        return frame
-
-    def _build_choose_page(self) -> None:
-        ttk, tk = self.ttk, self.tk
-        page = self._page("choose")
-        self._label(page, "Set up Fourscore", "Heading.TLabel").pack(anchor="w")
-        self._label(page, "Fourscore needs you to provide files to set up the device.", "Muted.TLabel").pack(anchor="w", pady=(4, PAD))
-        self.row_widgets: dict[str, dict[str, Any]] = {}
-        for name in (IPSW, KEYS):
-            self._build_row(page, name)
-        self.cydia_var = tk.BooleanVar(value=self.model.cydia)
-        ttk.Checkbutton(page, text="Install Cydia", variable=self.cydia_var,
-                        command=self.on_cydia).pack(anchor="w", pady=(PAD, 0))
-        # the holder keeps the payload row's place under the checkbox while it is hidden
-        holder = ttk.Frame(page)
-        holder.pack(fill="x")
-        self.payload_frame = ttk.Frame(holder)
-        self._build_row(self.payload_frame, PAYLOAD)
-        self._build_location(page)
-
-        ttk.Separator(page).pack(fill="x", pady=PAD)
-        self.where_label = self._label(page, "", "Muted.TLabel")
-        self.where_label.pack(anchor="w")
-        self.existing_label = self._label(page, "", "TLabel")
-        self.existing_label.pack(anchor="w", pady=(4, 0))
-        buttons = ttk.Frame(page)
-        buttons.pack(fill="x", pady=(PAD, 0))
-        self.build_button = ttk.Button(buttons, text="Build", command=self.on_build, default="active")
-        self.build_button.pack(side="right")
-        ttk.Button(buttons, text="Quit", command=self.on_close).pack(side="right", padx=(0, 8))
-
-    def _build_row(self, parent: Any, name: str) -> None:
-        ttk = self.ttk
-        title, help_text, link_text, url = ROW_TEXT[name]
-        frame = ttk.Frame(parent)
-        frame.pack(fill="x", pady=(PAD, 0))
-        self._label(frame, title, "Bold.TLabel").pack(anchor="w")
-        self._label(frame, help_text, "Muted.TLabel").pack(anchor="w")
-        line = ttk.Frame(frame)
-        line.pack(fill="x", pady=(4, 0))
-        var = self.tk.StringVar()
-        entry = ttk.Entry(line, textvariable=var, state="readonly")
-        entry.pack(side="left", fill="x", expand=True)
-        button = ttk.Button(line, text="Choose...", command=lambda: self.on_choose(name))
-        button.pack(side="left", padx=(8, 0))
-        status_line = ttk.Frame(frame)
-        status_line.pack(fill="x", pady=(2, 0))
-        status = self._label(status_line, "", "Muted.TLabel", wrap=440)
-        status.pack(side="left", anchor="w")
-        bar = ttk.Progressbar(status_line, length=140, maximum=1.0, mode="determinate")
-        link = self._link(status_line, link_text, url)
-        link.pack(side="right", anchor="e")
-        self.row_widgets[name] = {"var": var, "entry": entry, "status": status, "bar": bar, "button": button}
-
-    def _build_location(self, parent: Any) -> None:
-        ttk = self.ttk
-        frame = ttk.Frame(parent)
-        frame.pack(fill="x", pady=(PAD, 0))
-        self._label(frame, "Location", "Bold.TLabel").pack(anchor="w")
-        self._label(frame, "The phone has no GPS, so it reports the place you choose here as latitude, longitude. "
-                           "Leave it empty for no location. ./fourscore location changes it later; a change applies "
-                           "when the phone next starts.", "Muted.TLabel").pack(anchor="w")
-        line = ttk.Frame(frame)
-        line.pack(fill="x", pady=(4, 0))
-        self.location_var = self.tk.StringVar(value=self.model.location_text)
-        self.location_entry = ttk.Entry(line, textvariable=self.location_var)
-        self.location_entry.pack(side="left", fill="x", expand=True)
-        self.here_button = ttk.Button(line, text="Use this computer's location",
-                                      command=lambda: self.on_lookup(HERE))
-        self.here_button.pack(side="left", padx=(8, 0))
-        # offered only after this computer's location service found nothing, since it reveals the ip address
-        self.ip_frame = ttk.Frame(frame)
-        self.ip_button = ttk.Button(self.ip_frame, text="Look up by IP address", command=lambda: self.on_lookup(BY_IP))
-        self.ip_button.pack(side="left")
-        self._label(self.ip_frame, f"Sends this computer's public IP address to {location.IP_SERVICE}.",
-                    "Muted.TLabel", wrap=420).pack(side="left", padx=(8, 0))
-        self.ip_holder = ttk.Frame(frame)
-        self.ip_holder.pack(fill="x")
-        self.location_status_label = self._label(frame, "", "Muted.TLabel")
-        self.location_status_label.pack(anchor="w", pady=(2, 0))
-        self._syncing_location = False
-        self.location_var.trace_add("write", lambda *_: self.on_location_typed())
-
-    def _build_progress_page(self) -> None:
-        ttk, tk = self.ttk, self.tk
-        page = self._page("progress")
-        self._label(page, "Building the phone", "Heading.TLabel").pack(anchor="w")
-        self._label(page, "This will take some time.",
-                    "Muted.TLabel").pack(anchor="w", pady=(4, PAD))
-        self.step_label = self._label(page, "Starting")
-        self.step_label.pack(anchor="w")
-        self.step_bar = ttk.Progressbar(page, mode="determinate", maximum=1)
-        self.step_bar.pack(fill="x", pady=(6, PAD))
-        self.details_var = tk.BooleanVar(value=False)
-        controls = ttk.Frame(page)
-        controls.pack(fill="x")
-        ttk.Checkbutton(controls, text="Show details", variable=self.details_var,
-                        command=self.on_details).pack(side="left")
-        self.cancel_button = ttk.Button(controls, text="Cancel", command=self.on_cancel)
-        self.cancel_button.pack(side="right")
-        # a child of the root, so the same log can be packed into the progress or the failed page
-        self.log_frame = ttk.Frame(self.root)
-        self.log = tk.Text(self.log_frame, height=14, width=76, wrap="none", state="disabled",
-                           font="TkFixedFont", relief="flat", borderwidth=1)
-        scroll = ttk.Scrollbar(self.log_frame, command=self.log.yview)
-        self.log.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.log.pack(side="left", fill="both", expand=True)
+    def __init__(self, app: Any, model: SetupModel, on_done: Callable[[], None], done_hint: str,
+                 base: list[Any] | None = None) -> None:
+        self.app, self.model = app, model
+        self.base = list(base or [])
+        self.on_done = on_done
+        self.done_hint = done_hint
+        self.step = (0, 0, "Starting")
+        self.details = False
+        self.result: BuildFinished | None = None
+        self.log_lines: list[str] = []
         self._transient_tail = False
+        self._logs: list[Any] = []
+        self._close_after = False
+        self.finished_closing: Callable[[], None] | None = None
+        self.app.root.after(POLL_MS, self.poll)
 
-    def _build_done_page(self) -> None:
-        ttk = self.ttk
-        page = self._page("done")
-        self._label(page, "The phone is ready", "Heading.TLabel").pack(anchor="w")
-        self.done_label = self._label(page, "")
-        self.done_label.pack(anchor="w", pady=(4, PAD))
-        buttons = ttk.Frame(page)
-        buttons.pack(fill="x")
-        self.launcher_button = ttk.Button(buttons, text="Add to app menu", command=self.on_add_launcher)
-        self.launcher_button.pack(side="left")
-        ttk.Button(buttons, text="Start the phone", command=self.on_start, default="active").pack(side="right")
-        if not self.start_after:
-            ttk.Button(buttons, text="Close", command=self.on_close).pack(side="right", padx=(0, 8))
+    def screens(self, welcome: bool) -> list[Any]:
+        return [WelcomeScreen(self)] if welcome else [FileScreen(self, IPSW)]
 
-    def _build_failed_page(self) -> None:
-        ttk = self.ttk
-        page = self._page("failed")
-        self.failed_heading = self._label(page, "Setup did not finish", "Heading.TLabel")
-        self.failed_heading.pack(anchor="w")
-        self.failed_label = self._label(page, "", "Bad.TLabel")
-        self.failed_label.pack(anchor="w", pady=(4, PAD))
-        # packed at the bottom first, so the log shown later fills the space above the buttons
-        buttons = ttk.Frame(page)
-        buttons.pack(side="bottom", fill="x", pady=(PAD, 0))
-        ttk.Button(buttons, text="Back", command=self.on_back, default="active").pack(side="right")
-        ttk.Button(buttons, text="Quit", command=self.on_close).pack(side="right", padx=(0, 8))
-
-    def show(self, name: str) -> None:
-        for frame in self.pages.values():
-            frame.pack_forget()
-        self.log_frame.pack_forget()
-        if name == "failed":
-            # the log stays readable under the error, it holds the tool output that explains it
-            self.log_frame.pack(in_=self.pages["failed"], fill="both", expand=True)
-        elif name == "progress":
-            if self.details_var.get():
-                self.log_frame.pack(in_=self.pages["progress"], fill="both", expand=True, pady=(PAD, 0))
-        self.pages[name].pack(fill="both", expand=True)
-        # the log was created before the later pages, so it would draw underneath them
-        self.log_frame.lift(self.pages[name])
-        self.current = name
-
-    # drawing the model
-
-    def refresh_rows(self) -> None:
-        model = self.model
-        for name, w in self.row_widgets.items():
-            row = model.rows[name]
-            w["var"].set(str(row.path) if row.path is not None else "")
-            # the file name at the end of a long path is the part worth seeing
-            w["entry"].xview_moveto(1.0)
-            style = {RowState.OK: "Ok.TLabel", RowState.BAD: "Bad.TLabel"}.get(row.state, "Muted.TLabel")
-            text = row.message or "not chosen yet"
-            if row.state is RowState.OK:
-                text = "✓ " + text
-            if row.state is RowState.CHECKING:
-                text = f"{text}, {int(row.progress * 100)}%"
-                w["bar"].configure(value=row.progress)
-                w["bar"].pack(side="left", padx=(8, 0))
-            else:
-                w["bar"].pack_forget()
-            w["status"].configure(text=text, style=style)
-        if self.cydia_var.get():
-            self.payload_frame.pack(fill="x")
-        else:
-            self.payload_frame.pack_forget()
-        free = model.free() >> 30
-        need = setup.MIN_FREE_BYTES >> 30
-        space = model.space_error()
-        if space is not None:
-            self.where_label.configure(text=f"Not enough space: {space}. Free some space, or set FOURSCORE_HOME "
-                                            "to a folder on a bigger disk.", style="Bad.TLabel")
-        else:
-            self.where_label.configure(text=f"The phone is built in {model.home} ({free} GiB free, "
-                                            f"{need} GiB needed while building).", style="Muted.TLabel")
-        if model.existing():
-            self.existing_label.configure(text="A phone is already built there. Building will replace it. "
-                                               "Your saved phone and data are kept.")
-            self.build_button.configure(text="Rebuild")
-        else:
-            self.existing_label.configure(text="")
-            self.build_button.configure(text="Build")
-        self.refresh_location()
-        self.build_button.configure(state="normal" if model.ready() else "disabled")
-
-    def refresh_location(self) -> None:
-        model = self.model
-        if self.location_var.get() != model.location_text:
-            # a lookup filled the box; writing it must not count as typing
-            self._syncing_location = True
-            self.location_var.set(model.location_text)
-            self._syncing_location = False
-        state, text = model.location_status()
-        style = {RowState.OK: "Ok.TLabel", RowState.BAD: "Bad.TLabel"}.get(state, "Muted.TLabel")
-        self.location_status_label.configure(text=("✓ " + text) if state is RowState.OK else text, style=style)
-        busy = "disabled" if model.looking_up is not None else "normal"
-        self.here_button.configure(state=busy)
-        self.ip_button.configure(state=busy)
-        self.location_entry.configure(state=busy)
-        if model.offer_ip:
-            self.ip_frame.pack(in_=self.ip_holder, fill="x", pady=(4, 0))
-        else:
-            self.ip_frame.pack_forget()
-
-    def append_log(self, text: str, transient: bool) -> None:
-        log = self.log
-        log.configure(state="normal")
-        if self._transient_tail:
-            log.delete("end-2l linestart", "end-1c")
-        log.insert("end", text + "\n")
-        self._transient_tail = transient
-        lines = int(log.index("end-1c").split(".")[0])
-        if lines > MAX_LOG_LINES:
-            log.delete("1.0", f"{lines - MAX_LOG_LINES}.0")
-        log.see("end")
-        log.configure(state="disabled")
+    # worker events
 
     def poll(self) -> None:
-        rows_changed = False
+        changed = False
         for event in self.model.pump():
             if isinstance(event, (RowChanged, LocationChanged)):
-                rows_changed = True
+                changed = True
             elif isinstance(event, StepStarted):
-                self.step_bar.configure(maximum=event.total, value=event.number - 1)
-                self.step_label.configure(text=f"Step {event.number} of {event.total}: "
-                                               f"{event.title[:1].upper()}{event.title[1:]}")
+                self.step = (event.number, event.total, event.title)
+                changed = True
             elif isinstance(event, LogLine):
                 self.append_log(event.text, event.transient)
             elif isinstance(event, BuildFinished):
                 self.on_finished(event)
-        if rows_changed and self.current == "choose":
-            self.refresh_rows()
+        top = self.app.top
+        ours = (isinstance(top, _FlowScreen) and top.flow is self) or (isinstance(top, LocationScreen)
+                                                                      and top.model is self.model)
+        if changed and ours and top is not None:
+            top.refresh()
         try:
-            self.root.after(POLL_MS, self.poll)
-        except self.tk.TclError:
+            self.app.root.after(POLL_MS, self.poll)
+        except self.app.tk.TclError:
             # the window is already gone
             pass
 
+    def append_log(self, text: str, transient: bool) -> None:
+        if self._transient_tail and self.log_lines:
+            self.log_lines.pop()
+        self.log_lines.append(text)
+        self._transient_tail = transient
+        if len(self.log_lines) > MAX_LOG_LINES:
+            del self.log_lines[:len(self.log_lines) - MAX_LOG_LINES]
+        self._logs = [w for w in self._logs if w.winfo_exists()]
+        for widget in self._logs:
+            self._fill_log(widget)
+
+    def log_text(self) -> str:
+        return "\n".join(self.log_lines) + ("\n" if self.log_lines else "")
+
+    def make_log(self, parent: Any) -> Any:
+        tk = self.app.tk
+        frame = tk.Frame(parent, background=LOG_COLORS["background"], highlightthickness=0, borderwidth=0)
+        text = tk.Text(frame, wrap="none", state="disabled", font="TkFixedFont", relief="flat", borderwidth=0,
+                       highlightthickness=0, padx=6, pady=4, **LOG_COLORS)
+        scroll = tk.Scrollbar(frame, command=text.yview, width=10, relief="flat", borderwidth=0,
+                              background="#3a3b3e", troughcolor=LOG_COLORS["background"])
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        frame.text = text  # type: ignore[attr-defined]
+        self._logs.append(frame)
+        self._fill_log(frame)
+        return frame
+
+    def _fill_log(self, frame: Any) -> None:
+        text = frame.text
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        text.insert("end", self.log_text())
+        text.see("end")
+        text.configure(state="disabled")
+
     # actions
 
-    def on_choose(self, name: str) -> None:
-        current = self.model.rows[name].path
-        start = str(current.parent if current is not None else Path.home())
-        if name == PAYLOAD:
-            chosen = self.filedialog.askdirectory(parent=self.root, title="Choose the g1lbertJB folder",
-                                                  initialdir=start, mustexist=True)
-        else:
-            types = [("Firmware", "*.ipsw")] if name == IPSW else [("Key list", "*.json")]
-            chosen = self.filedialog.askopenfilename(parent=self.root, title=f"Choose the {ROW_TEXT[name][0].lower()}",
-                                                     initialdir=start, filetypes=[*types, ("All files", "*")])
-        if chosen:
-            self.model.choose(name, Path(chosen))
-            self.refresh_rows()
-
-    def on_location_typed(self) -> None:
-        if self._syncing_location:
+    def start_build(self) -> None:
+        model = self.model
+        if not model.ready():
             return
-        self.model.set_location_text(self.location_var.get())
-        self.refresh_rows()
-
-    def on_lookup(self, kind: str) -> None:
-        self.model.start_lookup(kind)
-        self.refresh_rows()
-
-    def on_cydia(self) -> None:
-        self.model.set_cydia(self.cydia_var.get())
-        self.refresh_rows()
-
-    def on_details(self) -> None:
-        self.show("progress")
-
-    def on_build(self) -> None:
-        if not self.model.ready():
-            return
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.configure(state="disabled")
+        self.log_lines = []
         self._transient_tail = False
-        self.step_bar.configure(value=0)
-        self.step_label.configure(text="Starting")
-        self.cancel_button.configure(state="normal", text="Cancel")
-        self.show("progress")
+        self.step = (0, 0, "Starting")
+        self.result = None
+        building = BuildingScreen(self)
+        self.app.push(building)
         try:
-            self.model.start_build()
+            model.start_build()
         except setup.SetupError as exc:
             self.on_finished(BuildFinished(False, False, str(exc)))
 
-    def on_cancel(self) -> bool:
-        """asks before stopping a build; returns whether the build is being stopped."""
-        if not self.model.building:
-            return True
-        if not self.messagebox.askyesno("Stop building?", "Stop building the phone? Nothing is changed.", parent=self.root):
-            return False
-        self.cancel_button.configure(state="disabled", text="Stopping")
-        self.step_label.configure(text="Stopping and cleaning up")
-        self.model.cancel()
-        return True
+    def confirm_cancel(self, then: Callable[[], None] | None = None) -> None:
+        def stop() -> None:
+            self._close_after = then is not None
+            self.finished_closing = then
+            self.model.cancel()
+            top = self.app.top
+            if top is not None:
+                top.refresh()
+        self.app.alert("Stop building?", "The phone is left as it was.",
+                       [ios5.AlertButton("Keep Building"), ios5.AlertButton("Stop", stop, preferred=True)])
 
     def on_finished(self, event: BuildFinished) -> None:
-        if self._closing:
-            self.root.destroy()
+        self.result = event
+        if self._close_after and self.finished_closing is not None:
+            self.finished_closing()
             return
         if event.ok:
-            self.outcome = Outcome.BUILT
-            self.step_bar.configure(value=self.step_bar.cget("maximum"))
-            start_hint = ("" if self.start_after else
-                          " Start it from your app menu or with ./fourscore.")
-            self.done_label.configure(text=f"Device saved in {self.model.home}.{start_hint}")
-            self.refresh_launcher()
-            self.show("done")
+            self.app.replace([*self.base, ThankYouScreen(self)])
         else:
-            self.failed_heading.configure(text="Setup was cancelled" if event.cancelled else "Setup did not finish")
-            self.failed_label.configure(text=event.message[:1].upper() + event.message[1:])
-            self.show("failed")
+            self.app.push(FailedScreen(self))
 
-    def refresh_launcher(self) -> None:
-        if self.model.launcher_installed():
-            self.launcher_button.configure(text="Added to app menu", state="disabled")
+    def back_to_review(self) -> None:
+        review = next((s for s in self.app.stack if isinstance(s, ReviewScreen)), None)
+        if review is not None:
+            self.app.pop_to(review)
+
+
+class _FlowScreen(ios5.Screen):
+    style = ios5.SETUP
+
+    def __init__(self, flow: SetupFlow) -> None:
+        super().__init__()
+        self.flow = flow
+
+    @property
+    def model(self) -> SetupModel:
+        return self.flow.model
+
+    def next_button(self, make: Callable[[], ios5.Screen], enabled: bool, label: str = "Next") -> ios5.BarButton:
+        return ios5.BarButton(label, lambda: self.flow.app.push(make()), kind="done", enabled=enabled)
+
+
+# the height in points of the phone's bottom bar
+BOTTOM_BAR = 95
+
+
+class WelcomeScreen(_FlowScreen):
+    """the slide to set up screen."""
+    title = ""
+    has_bar = False
+
+    def content(self, form: ios5.Form) -> None:
+        form.gap(130)
+        form.big_title("Fourscore")
+        form.paragraph("Welcome to 2011 again.", 18)
+        # the slider sits across the bar's gloss break, which is halfway down it
+        form.bottom_bar(BOTTOM_BAR)
+        form.gap((BOTTOM_BAR - ios5.SLIDER_H) / 2)
+        form.slider("slide to set up", self.on_return)
+        # the page ends at the window's bottom, so there is nothing to scroll
+        form.y = ios5.SCREEN_H - ios5.NAV_H - 10
+
+    def on_return(self) -> None:
+        self.flow.app.push(FileScreen(self.flow, IPSW))
+
+
+class FileScreen(_FlowScreen):
+    """one of the two firmware files."""
+
+    def __init__(self, flow: SetupFlow, name: str) -> None:
+        super().__init__(flow)
+        self.name = name
+        self.title = ROW_TEXT[name][0]
+
+    def content(self, form: ios5.Form) -> None:
+        _, explain, link_text, url = ROW_TEXT[self.name]
+        form.paragraph(explain, 15)
+        form.gap(10)
+        form.group(file_cells(self, self.name, "Choose File..."))
+        form.link(link_text, url)
+
+    def right_button(self) -> ios5.BarButton:
+        ok = self.model.rows[self.name].state is RowState.OK
+        if self.name == IPSW:
+            return self.next_button(lambda: FileScreen(self.flow, KEYS), ok)
+        return self.next_button(lambda: JailbreakScreen(self.flow), ok)
+
+
+def file_cells(screen: _FlowScreen, name: str, choose_label: str) -> list[ios5.Cell]:
+    row = screen.model.rows[name]
+    cells: list[ios5.Cell] = []
+    if row.path is not None:
+        color = {RowState.OK: COLORS["ok"], RowState.BAD: COLORS["bad"]}.get(row.state, "")
+        message = _sentence(row.message)
+        if row.state is RowState.CHECKING:
+            message = f"{message}, {int(row.progress * 100)}%"
+        cells.append(ios5.Cell(row.path.name, subtitle=message, subtitle_color=color,
+                               progress=row.progress if row.state is RowState.CHECKING else None,
+                               accessory="check" if row.state is RowState.OK else "", on=True))
+    else:
+        cells.append(ios5.Cell("Not Chosen", subtitle="Not found in Downloads, Desktop, or this folder",
+                               enabled=False))
+    cells.append(ios5.Cell(choose_label, accessory="chevron", action=lambda: choose_file(screen, name)))
+    return cells
+
+
+def choose_file(screen: _FlowScreen, name: str) -> None:
+    from tkinter import filedialog
+
+    model = screen.model
+    current = model.rows[name].path
+    start = str(current.parent if current is not None else Path.home())
+    root = screen.flow.app.root
+    if name == PAYLOAD:
+        chosen = filedialog.askdirectory(parent=root, title="Choose the g1lbertJB folder", initialdir=start,
+                                         mustexist=True)
+    else:
+        types = [("Firmware", "*.ipsw")] if name == IPSW else [("Key list", "*.json")]
+        chosen = filedialog.askopenfilename(parent=root, title=f"Choose the {ROW_TEXT[name][0].lower()}",
+                                            initialdir=start, filetypes=[*types, ("All files", "*")])
+    if chosen:
+        model.choose(name, Path(chosen))
+        screen.refresh()
+
+
+class JailbreakScreen(_FlowScreen):
+    title = "Jailbreak"
+
+    def content(self, form: ios5.Form) -> None:
+        model = self.model
+        form.paragraph("Fourscore can jailbreak the phone while it builds.", 15)
+        form.gap(10)
+        form.group([ios5.Cell("Install Jailbreak", accessory="check", on=model.cydia, chosen=model.cydia,
+                              action=lambda: self.pick(True)),
+                    ios5.Cell("Don't Install", accessory="check", on=not model.cydia, chosen=not model.cydia,
+                              action=lambda: self.pick(False))])
+        if model.cydia:
+            form.header("g1lbertJB Folder")
+            form.group(file_cells(self, PAYLOAD, "Choose Folder..."))
+            form.link(ROW_TEXT[PAYLOAD][2], ROW_TEXT[PAYLOAD][3])
+
+    def pick(self, on: bool) -> None:
+        self.model.set_cydia(on)
+        self.refresh()
+
+    def right_button(self) -> ios5.BarButton:
+        ok = not self.model.cydia or self.model.rows[PAYLOAD].state is RowState.OK
+        return self.next_button(lambda: LocationScreen(self.flow.app, self.model, ios5.SETUP,
+                                                       next_screen=lambda: ReviewScreen(self.flow)), ok)
+
+
+class LocationScreen(ios5.Screen):
+    """where the phone says it is; shared by the wizard and the options screen.
+
+    next_screen makes the wizard's following screen; without it the screen saves the
+    choice when left, as the options screen wants."""
+
+    title = "Location"
+
+    def __init__(self, app: Any, model: SetupModel, style: str,
+                 next_screen: Callable[[], ios5.Screen] | None = None,
+                 on_leave: Callable[[], None] | None = None) -> None:
+        super().__init__()
+        self.app = app
+        self.model = model
+        self.style = style
+        self.next_screen = next_screen
+        self.on_leave = on_leave
+
+    def content(self, form: ios5.Form) -> None:
+        model = self.model
+        busy = model.looking_up is not None
+        form.paragraph("The phone has no GPS, so the device will use the location you set here.", 15)
+        form.gap(10)
+        cells = [ios5.Cell("Use This Computer's Location", accessory="spinner" if model.looking_up == HERE else "",
+                           action=lambda: self.lookup(HERE), enabled=not busy)]
+        if model.offer_ip or model.looking_up == BY_IP:
+            cells.append(ios5.Cell("Look Up by IP Address", accessory="spinner" if model.looking_up == BY_IP else "",
+                                   action=self.confirm_ip, enabled=not busy))
+        form.group(cells)
+        form.header("Latitude, Longitude")
+        form.group([ios5.Cell(entry=ios5.Entry("coordinates", model.location_text, self.typed, enabled=not busy))])
+        state, message = model.location_status()
+        form.footer(message, COLORS["bad"] if state is RowState.BAD else "")
+        form.group([ios5.Cell("No Location", centered=True, action=lambda: self.typed(""),
+                              enabled=not busy and bool(model.location_text.strip()))])
+
+    def lookup(self, kind: str) -> None:
+        self.model.start_lookup(kind)
+        self.refresh()
+
+    def confirm_ip(self) -> None:
+        assert self.app is not None
+        self.app.alert("Look Up by IP Address?", f"This sends this computer's public IP address to "
+                                                 f"{location.IP_SERVICE}. It is accurate to about a city.",
+                       [ios5.AlertButton("Cancel"), ios5.AlertButton("Look Up", lambda: self.lookup(BY_IP),
+                                                                     preferred=True)])
+
+    def typed(self, text: str) -> None:
+        self.model.set_location_text(text)
+        self.refresh()
+
+    def valid(self) -> bool:
+        return self.model.looking_up is None and self.model.location_status()[0] is not RowState.BAD
+
+    def right_button(self) -> ios5.BarButton | None:
+        if self.next_screen is None:
+            return None
+        make = self.next_screen
+        return ios5.BarButton("Next", lambda: self.app.push(make()) if self.app else None, kind="done",
+                              enabled=self.valid())
+
+    def left_button(self) -> ios5.BarButton | None:
+        back = super().left_button()
+        if back is None or self.on_leave is None:
+            return back
+        leave = self.on_leave
+        # an unfinished entry keeps the user here rather than silently dropping it
+        return ios5.BarButton(back.label, leave, kind="back", enabled=self.valid())
+
+
+class ReviewScreen(_FlowScreen):
+    title = "Ready"
+
+    def content(self, form: ios5.Form) -> None:
+        model = self.model
+        try:
+            chosen = model.chosen_location()
+        except location.LocationError:
+            chosen = None
+        form.paragraph("Fourscore builds the phone with these choices. It takes a minute or two.", 15)
+        form.gap(10)
+        form.group([ios5.Cell("Firmware", "iOS 5.1.1"),
+                    ios5.Cell("Firmware Keys", "9B208"),
+                    ios5.Cell("Jailbreak", "Install" if model.cydia else "Off"),
+                    ios5.Cell("Location", _format(chosen) if chosen else "None")])
+        form.header("Storage")
+        form.group([ios5.Cell("Folder", str(model.home)),
+                    ios5.Cell("Free Space", _gib(model.free()))])
+        space = model.space_error()
+        if space is not None:
+            form.footer(f"Not enough space: {space}. Free some space, or set FOURSCORE_HOME to a folder on a "
+                        "bigger disk.", COLORS["bad"])
         else:
-            self.launcher_button.configure(text="Add to app menu", state="normal")
+            form.footer(f"Building needs {_gib(setup.MIN_FREE_BYTES)} free while it runs.")
+        if model.existing():
+            form.footer("A phone is already built here. Building replaces it; your saved phone and its data "
+                        "are kept.")
 
-    def on_add_launcher(self) -> None:
+    def right_button(self) -> ios5.BarButton:
+        return ios5.BarButton("Build", self.build, kind="done", enabled=self.model.ready())
+
+    def build(self) -> None:
+        if not self.model.existing():
+            self.flow.start_build()
+            return
+        self.flow.app.alert("Rebuild the phone?", "Your saved phone and its data are kept.",
+                            [ios5.AlertButton("Cancel"),
+                             ios5.AlertButton("Rebuild", self.flow.start_build, preferred=True)])
+
+
+class BuildingScreen(_FlowScreen):
+    title = "Setting Up"
+
+    def content(self, form: ios5.Form) -> None:
+        number, total, title = self.flow.step
+        stopping = self.model.stopping()
+        form.gap(36)
+        form.spinner()
+        if stopping:
+            text = "Stopping and cleaning up"
+        elif total:
+            text = f"Step {number} of {total}: {_sentence(title)}"
+        else:
+            text = "Starting"
+        form.paragraph(text, 17, bold=True)
+        form.gap(8)
+        form.progress((number - 1) / total if total else 0.0)
+        form.paragraph("This takes a minute or two.", 15)
+        form.gap(18)
+        form.group([ios5.Cell("Show Details", accessory="switch", on=self.flow.details, action=self.toggle)])
+        if self.flow.details:
+            form.widget("log", self.flow.make_log, 150)
+
+    def toggle(self) -> None:
+        self.flow.details = not self.flow.details
+        self.refresh()
+
+    def left_button(self) -> ios5.BarButton | None:
+        if not self.model.building or self.model.stopping():
+            return None
+        return ios5.BarButton("Cancel", self.flow.confirm_cancel)
+
+    def on_escape(self) -> None:
+        if self.model.building and not self.model.stopping():
+            self.flow.confirm_cancel()
+
+
+class FailedScreen(_FlowScreen):
+    def __init__(self, flow: SetupFlow) -> None:
+        super().__init__(flow)
+        cancelled = flow.result is not None and flow.result.cancelled
+        self.title = "Cancelled" if cancelled else "Setup Failed"
+
+    def content(self, form: ios5.Form) -> None:
+        result = self.flow.result
+        form.paragraph(_sentence(result.message if result else ""), 16, bold=True)
+        form.gap(10)
+        form.widget("log", self.flow.make_log, 250)
+
+    def left_button(self) -> ios5.BarButton:
+        return ios5.BarButton("Back", self.flow.back_to_review, kind="back")
+
+    def on_escape(self) -> None:
+        self.flow.back_to_review()
+
+
+class ThankYouScreen(_FlowScreen):
+    title = "Thank You"
+
+    def content(self, form: ios5.Form) -> None:
+        model = self.model
+        form.gap(4)
+        form.paragraph("Your iPhone is now set up.", 17, bold=True)
+        form.paragraph(self.flow.done_hint, 16)
+        form.gap(12)
+        form.image(self.flow.app.look.set_up_phone())
+        installed = model.launcher_installed()
+        form.group([ios5.Cell("Add to App Menu", accessory="check", on=installed, chosen=installed,
+                              action=None if installed else self.add_launcher)])
+        form.button("Start Using iPhone", self.flow.on_done)
+
+    def add_launcher(self) -> None:
         try:
             self.model.install_launcher()
         except (desktop.DesktopError, OSError) as exc:
-            self.messagebox.showerror("Could not add to the app menu", str(exc), parent=self.root)
+            self.flow.app.alert("Could Not Add to App Menu", str(exc), [ios5.AlertButton("OK", preferred=True)])
             return
-        self.refresh_launcher()
+        self.refresh()
 
-    def on_back(self) -> None:
-        self.show("choose")
-        self.refresh_rows()
+    def right_button(self) -> None:
+        return None
 
-    def on_start(self) -> None:
-        self.outcome = Outcome.START
-        self.root.destroy()
+    def left_button(self) -> None:
+        return None
 
-    _closing = False
-
-    def on_close(self) -> None:
-        if self.model.building:
-            # the window waits for the cleanup to finish, then on_finished closes it
-            if self.on_cancel():
-                self._closing = True
-            return
-        self.root.destroy()
-
-    def run(self) -> Outcome:
-        self.root.mainloop()
-        return self.outcome
+    def on_return(self) -> None:
+        self.flow.on_done()
 
 
 def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | None = None,
                payload: Path | None = None, start_after: bool = False) -> Outcome:
-    """shows the setup window until it is closed; raises GuiUnavailable when there is no display."""
+    """shows the setup wizard until it is closed; raises GuiUnavailable when there is no display.
+
+    start_after only changes the wording: the caller starts the phone on Outcome.START."""
     if not gui_available():
         raise GuiUnavailable("no display to open the setup window on")
-    model = SetupModel(home if home is not None else paths.data_home())
+    home = home if home is not None else paths.data_home()
+    model = SetupModel(home)
     model.prefill(ipsw, keys, payload)
     model.prefill_location()
-    window = SetupWindow(model, start_after)
-    return window.run()
+    try:
+        app = ios5.App("Fourscore Setup", class_name="fourscore-setup")
+    except Exception as exc:  # tk raises TclError, which needs tkinter imported to name
+        raise GuiUnavailable(f"cannot open a window: {exc}") from exc
+    outcome = [Outcome.CLOSED]
+
+    def done() -> None:
+        outcome[0] = Outcome.START
+        app.close()
+
+    hint = ("Start it now." if start_after else "Start it now, or later from the app menu or with ./fourscore.")
+    flow = SetupFlow(app, model, done, hint)
+    set_icon(app)
+    install_close(app, lambda: flow, outcome)
+    app.replace(flow.screens(welcome=not model.existing()), animate=False)
+    app.run()
+    if outcome[0] is Outcome.CLOSED and flow.result is not None and flow.result.ok:
+        return Outcome.BUILT
+    return outcome[0]
+
+
+def set_icon(app: Any) -> None:
+    try:
+        icon = app.tk.PhotoImage(master=app.root, file=str(desktop.ICON))
+        app.keep.append(icon)
+        app.root.iconphoto(True, icon)
+    except (app.tk.TclError, OSError):
+        # a missing icon must not stop the window
+        pass
+
+
+def install_close(app: Any, active: Callable[[], SetupFlow | None], outcome: list[Any],
+                  closed: Any = Outcome.CLOSED) -> None:
+    """closing the window mid build asks first, then waits for the cleanup before it goes."""
+    def on_close() -> None:
+        flow = active()
+        if flow is not None and flow.model.building:
+            if not app.alert_open():
+                flow.confirm_cancel(then=app.close)
+            return
+        outcome[0] = closed
+        app.close()
+    app.root.protocol("WM_DELETE_WINDOW", on_close)

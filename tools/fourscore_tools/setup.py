@@ -207,7 +207,7 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
         Step("building the boot bundle",
              ["kernel-prep", "--kernel", str(kernel), "--devicetree", str(decrypted / DEVICETREE_NAME),
               "--logo", str(decrypted / LOGO_NAME), "--out", str(bundle_out)]),
-        Step("building the phone's flash" + (" with Cydia" if inputs.payload else ""), nand),
+        Step("building the phone's flash" + (" with the jailbreak" if inputs.payload else ""), nand),
     ]
 
 

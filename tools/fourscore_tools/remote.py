@@ -177,14 +177,18 @@ def qr_png(text: str, scale: int = 6) -> bytes:
     return buf.getvalue()
 
 
-def show_window(links: list[str], running: bool) -> None:
-    """a small window with the qr code of the first link, every link as copyable text, and how to use it."""
+def show_window(links: list[str], above_phone: bool) -> None:
+    """a small window with the qr code of the first link and every link as copyable text.
+
+    above_phone keeps it over the phone's window, which opens after it and would otherwise cover it."""
     import tkinter as tk
     from tkinter import ttk
 
     root = tk.Tk()
     root.title("Fourscore remote")
     root.resizable(False, False)
+    if above_phone:
+        root.attributes("-topmost", True)
     frame = ttk.Frame(root, padding=16)
     frame.grid()
     row = 0
@@ -203,10 +207,7 @@ def show_window(links: list[str], running: bool) -> None:
             label.image = image  # type: ignore[attr-defined]  # tk drops images nobody keeps a reference to
             label.grid(row=row, column=0)
         row += 1
-        what = "Scan this with the other phone's camera" if running else "Scan this once the phone is running"
-        ttk.Label(frame, text=f"{what}. Both must be on the same network.\n"
-                              "Anyone with this link can use the phone; ./fourscore remote --new-code replaces it.",
-                  justify="center").grid(row=row, column=0, pady=(8, 8))
+        ttk.Label(frame, text="Scan to control this phone.", justify="center").grid(row=row, column=0, pady=(8, 8))
         row += 1
         for url in links:
             entry = ttk.Entry(frame, width=max(40, len(url)))
