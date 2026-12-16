@@ -12,10 +12,6 @@ keyboard passthrough.
 
 No Apple software ships with this project. You supply the firmware and keys yourself.
 
-## AI usage disclosure
-
-Claude Code was used throughout the development process, particularly during reverse engineering stages. If you do not want to use Fourscore because of this, I entirely understand. All features have been thoroughly tested and visually inspected.
-
 ## Requirements
 
 - Linux on x86_64 with about 20 GiB of free disk space (the phone's flash image takes about 15 GiB)
