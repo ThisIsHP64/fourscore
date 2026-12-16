@@ -3,9 +3,10 @@
 An iPhone 4 (GSM, `iPhone3,1`) emulator for Linux, built on QEMU. It boots iOS 5.1.1 straight into its kernel
 (no iBoot, no restore), and the phone it builds is jailbroken offline if you want.
 
-What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), touch
-through the mouse, the hardware buttons on a clickable device frame, rotation, sound out, the microphone, Wi-Fi with
-real Internet (Safari, App Store pages), the clock, persistence between runs, a clean power off, and the jailbreak.
+What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), 3D games,
+video in Safari and YouTube, touch through the mouse, the hardware buttons on a clickable device frame, rotation,
+sound out, the microphone, Wi-Fi with real Internet (Safari, App Store pages), a location you choose, the clock,
+persistence between runs, a clean power off, the jailbreak, and a web remote for driving it from another phone.
 
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
 keyboard passthrough.
@@ -14,8 +15,9 @@ No Apple software ships with this project. You supply the firmware and keys your
 
 ## Requirements
 
-- Linux on x86_64 with about 20 GiB of free disk space (the phone's flash image takes about 15 GiB)
-- Python 3.12 or newer, with tkinter for the setup window (`python3-tk` on Debian and Ubuntu)
+- Linux on x86_64 with about 20 GiB of free disk space to build (the phone's flash image takes about 15 GiB), plus
+  room for the saved phone, which grows as it is used
+- Python 3.12 or newer, with tkinter for the setup and options windows (`python3-tk` on Debian and Ubuntu)
 - To build QEMU: gcc or clang, meson, ninja, pkg-config, and the development packages for glib, pixman, SDL2,
   libslirp, epoxy, Vulkan, PipeWire, and libjpeg-turbo (the last only for the web remote)
 - Optional: a Vulkan capable GPU, used by default (without one the phone draws on the CPU)
@@ -146,8 +148,8 @@ The remote shows one finger and has no sound yet.
 
 ## Docs
 
-`docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, and `docs/nand-a4.md` the
-flash.
+`docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, `docs/vxd375.md` the video
+decoder, `docs/nand-a4.md` the flash, and `docs/asid-jump-cache.md` how address translations survive process switches.
 
 ## AI Usage Disclosure
 I built Fourscore with the assistance of Claude Code. If you do not want to use it because of this, I entirely understand. I thoroughly tested every feature by hand before adding it.
