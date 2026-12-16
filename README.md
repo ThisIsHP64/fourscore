@@ -98,6 +98,9 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 `docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, and `docs/nand-a4.md` the
 flash.
 
+## AI Usage Disclosure
+I built Fourscore with the assistance of Claude Code. If you do not want to use it because of this, I entirely understand. I thoroughly tested every feature by hand before adding it.
+
 ## License
 
 Copyright (C) 2026 Hunter Pageau (ThisIsHP64)
