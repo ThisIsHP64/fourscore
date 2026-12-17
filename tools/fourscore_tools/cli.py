@@ -648,7 +648,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # damaged options must not keep the phone from starting
         print(f"warning: {exc}; using the default options", file=sys.stderr)
         saved = launchprefs.LaunchPrefs()
-    prefs = launchprefs.merged(saved, args.renderer, args.skin, args.audio, args.net)
+    prefs = launchprefs.merged(saved, args.renderer, args.skin, args.audio, args.net, args.headphones)
     ephemeral, reset = args.ephemeral, args.reset
 
     opened = False
@@ -710,7 +710,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                                       ephemeral=ephemeral, display=args.display,
                                       qmp=Path(args.qmp) if args.qmp else None, net=prefs.net,
                                       hostfwd=hostfwd, renderer=prefs.renderer, skin=prefs.skin,
-                                      audio=prefs.audio,
+                                      audio=prefs.audio, headphones=prefs.headphones,
                                       render_cache=Path(args.render_cache) if args.render_cache else None,
                                       extra=extra, inherit_fds=(lock_fd,),
                                       location=chosen.boot_value() if chosen else None,
@@ -1259,6 +1259,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="host audio driver for the phone's speaker and microphone (the mic is only opened while "
                         "the phone records): pipewire (default), pa, alsa, sdl, "
                         "or none for silence")
+    p.add_argument("--headphones", default=None, action=argparse.BooleanOptionalAction,
+                   help="report headphones in the phone's jack, so ios plays full range stereo instead of tuning "
+                        "the sound for its small built in speaker (default on); --no-headphones plays as the "
+                        "speaker")
     p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
                         "an empty value turns it off")

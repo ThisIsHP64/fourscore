@@ -180,6 +180,8 @@ class LaunchConfig:
     renderer: str = "cpu"
     skin: str = "black"
     audio: str = "pipewire"
+    # whether the headset controller reports headphones in the jack, which moves ios to its headphone route
+    headphones: bool = False
     skins_dir: Path = SKINS_DIR
     # pipeline cache file of the vulkan renderer; its spir-v sits next to it in <path>-spv
     render_cache: Path | None = None
@@ -317,6 +319,8 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         "-D", str(cfg.log_dir / "qemu.log"),
     ]
     argv += ["-audiodev", f"{cfg.audio},id={AUDIODEV_ID}"]
+    if cfg.headphones:
+        argv += ["-global", "cd3282-mikey.headphones=on"]
     if cfg.qmp is not None:
         argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
     argv += nic_option(cfg)

@@ -52,6 +52,24 @@ def test_flags_override_saved_prefs() -> None:
     assert (merged.renderer, merged.skin, merged.net) == ("vulkan", "white", "none")
 
 
+def test_headphones_default_on_and_flag_overrides() -> None:
+    assert launchprefs.LaunchPrefs().headphones
+    saved = launchprefs.LaunchPrefs(headphones=False)
+    assert not launchprefs.merged(saved).headphones
+    assert launchprefs.merged(saved, headphones=True).headphones
+    assert not launchprefs.merged(launchprefs.LaunchPrefs(), headphones=False).headphones
+    with pytest.raises(launchprefs.PrefsError):
+        launchprefs.LaunchPrefs(headphones="yes")  # type: ignore[arg-type]
+
+
+def test_headphones_saved_and_older_file_defaults_on(tmp_path: Path) -> None:
+    launchprefs.save(tmp_path, launchprefs.LaunchPrefs(headphones=False))
+    assert not launchprefs.load(tmp_path).headphones
+    # a launcher.json from before the switch existed has no key and gets the default
+    launchprefs.path(tmp_path).write_text('{"renderer": "cpu"}')
+    assert launchprefs.load(tmp_path).headphones
+
+
 def test_ssh_forward_needs_a_network() -> None:
     assert launchprefs.LaunchPrefs(ssh=True).hostfwd() == [launchprefs.SSH_FORWARD]
     assert launchprefs.LaunchPrefs(ssh=True, net="none").hostfwd() == []

@@ -1609,3 +1609,33 @@ room. The LwVM system partition grows to fit (`lwvm.system_chunks_for`, 16 MiB c
   `state/boot-located.fsb`, a copy of the boot bundle whose command line carries the location
   (`kernelboot.with_boot_arg`). Sources: typed, GeoClue (the system python's gi bindings, desktop id
   `fourscore`; on this machine it answered within 25 km), or ipinfo.io only when asked.
+
+## Session 93: headphones in the jack (2026-12-17)
+
+- Symptom: the same song sounded thin and flat on the phone. Recordings of the qemu PipeWire stream showed
+  stereo intact (left/right correlation 0.72) but bass 80 to 200 Hz about 20 dB lower relative to 1 to 2 kHz
+  than the host copy, a squashed level envelope, and the whole stream 20 dB quieter. Cause: Mikey read as
+  "nothing plugged", so iOS used the built in speaker route with its speaker tuning. A guest probe calling
+  `AudioSessionGetProperty('rout')` (AudioToolbox stub from `fourscore-tools dyld tbd`) printed `Speaker`.
+- Mikey (`AppleCD3282Mikey`, kext 0x80a86000) registers, from the disassembly: 0x00 mode (the mode table at
+  0x80a87470 writes 0x01 idle, 0x25 when a jack is seen, 0xbf to identify the plug); 0x08/0x09 inverted enables
+  for events 0x0d (buttons) and 0x0e (bits 1:0 plug changes, bits 4:3 identify results); 0x0c status (bit 3 jack
+  occupied, bit 0 headphones without a mic, bit 1 single button remote); 0x0a bits 6:4 remote tone type. Bit 7
+  of the register address byte is the auto increment flag: the interrupt handler (0x80a872e0) reads 0x0a to 0x0c
+  in one burst addressed as 0x8a.
+- N90 has no `function-headset_switch`, so AppleEmbeddedAudio's headset present query (0x80a77ae8) asks Mikey's
+  bit 3 getter (vtable 0x3cc). With bit 3 set at boot the driver moves Mikey to the identify mode and unmasks
+  events 4:3; the identify result handler (0x80a7e8bc) turns status bit 0 into the `HeadphonesOnly` state (the
+  state names are OSSymbols built at 0x80a7eed0: Detached, MikeyTone1 to 4, HeadphonesOnly, HeadphonesWaiting,
+  SingleButton, WaitingForMic).
+- Mikey's interrupt is pmu event 0x17 (status register 3 bit 7, mask 0x0e bit 7), numbered as gpio event
+  15 + n for the device tree's `event_name-gpio8 mikey`; the PMU driver unmasks it once Mikey enables events.
+- Model: `cd3282-mikey.headphones` reports status 0x09 and answers the identify mode once (event 0x0e bit 3) when
+  the driver unmasks events 4:3, again after a reset command. The pmu has 48 `event` input lines that latch on a
+  rising edge, and the soc wires Mikey's line to event 0x17. The register file base gained `addr_mask` and a
+  `post_read` hook (events clear on read). With it the probe prints `Headphone`, the internal microphone stays
+  available, and the same song recorded 15 dB louder with the dynamics and about 6 dB of bass back.
+- Launcher: a Headphones switch under Sound, saved as `headphones` in launcher.json (default on, older files get
+  the default), and `./fourscore run --headphones/--no-headphones`.
+- Tests: qtests mikey-headphones (status, 0x8a burst, one identify result, reset), mikey-headset-event-pmu, and
+  mikey-no-headset-no-event; tool tests for the argv, the flag and the saved switch.

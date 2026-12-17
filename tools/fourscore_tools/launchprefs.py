@@ -31,6 +31,8 @@ class LaunchPrefs:
     audio: str = "pipewire"
     net: str = "user"
     ssh: bool = False
+    # headphones in the jack: ios plays full range stereo instead of tuning for the built in speaker
+    headphones: bool = True
 
     def __post_init__(self) -> None:
         for name, allowed in (("renderer", launch.RENDERERS), ("skin", launch.SKINS),
@@ -38,8 +40,9 @@ class LaunchPrefs:
             value = getattr(self, name)
             if value not in allowed:
                 raise PrefsError(f"{name} {value!r} is not one of {', '.join(allowed)}")
-        if not isinstance(self.ssh, bool):
-            raise PrefsError("ssh must be true or false")
+        for name in ("ssh", "headphones"):
+            if not isinstance(getattr(self, name), bool):
+                raise PrefsError(f"{name} must be true or false")
 
     def hostfwd(self) -> list[str]:
         """the port forwards these options add; none without a network to carry them."""
@@ -85,7 +88,7 @@ def save(home: Path, prefs: LaunchPrefs) -> Path:
 
 
 def merged(saved: LaunchPrefs, renderer: str | None = None, skin: str | None = None, audio: str | None = None,
-           net: str | None = None) -> LaunchPrefs:
+           net: str | None = None, headphones: bool | None = None) -> LaunchPrefs:
     """the saved options with the flags given on the command line laid over them."""
     return replace(saved, renderer=renderer or saved.renderer, skin=skin or saved.skin, audio=audio or saved.audio,
-                   net=net or saved.net)
+                   net=net or saved.net, headphones=saved.headphones if headphones is None else headphones)

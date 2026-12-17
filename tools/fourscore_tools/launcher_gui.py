@@ -145,7 +145,11 @@ class OptionsScreen(ios5.Screen):
         form.header("Sound")
         form.group([self._pick("Audio", "audio", AUDIO_LABELS,
                                "The phone's speaker and microphone. The microphone is only opened while the phone "
-                               "records.")])
+                               "records."),
+                    ios5.Cell("Headphones", accessory="switch", on=prefs.headphones,
+                              action=lambda: self._change(headphones=not prefs.headphones))])
+        form.footer("With Headphones on, the phone plays full stereo sound. Off sounds like its small built in "
+                    "speaker.")
         form.header("Network")
         online = prefs.net != "none"
         form.group([ios5.Cell("Internet", accessory="switch", on=online,

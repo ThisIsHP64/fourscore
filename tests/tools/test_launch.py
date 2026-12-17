@@ -244,6 +244,29 @@ def test_cli_run_renderer_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         cli.main(["run", "--base", str(base), "--ephemeral", "--renderer", "opengl"])
 
 
+def test_build_argv_headphones(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path)
+    assert "cd3282-mikey.headphones=on" not in launch.build_argv(cfg)
+    cfg.headphones = True
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("cd3282-mikey.headphones=on") - 1] == "-global"
+
+
+def test_cli_run_headphones_option(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = tmp_path / "base.img"
+    _sparse_file(base, 1 << 20, {0: b"base"})
+    captured: list[launch.LaunchConfig] = []
+    monkeypatch.setattr(launch, "run", lambda cfg: captured.append(cfg) or 0)
+    # on by default, off on request
+    assert cli.main(["run", "--base", str(base), "--ephemeral"]) == 0
+    assert captured[0].headphones
+    assert cli.main(["run", "--base", str(base), "--ephemeral", "--no-headphones"]) == 0
+    assert not captured[1].headphones
+    assert cli.main(["run", "--base", str(base), "--ephemeral", "--headphones"]) == 0
+    assert captured[2].headphones
+
+
 def test_build_argv_render_cache(tmp_path: Path) -> None:
     cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
                               log_dir=tmp_path, render_cache=tmp_path / "c" / "sgx-vk")
