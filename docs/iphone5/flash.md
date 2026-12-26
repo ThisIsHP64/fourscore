@@ -135,6 +135,17 @@ but the last 8, which the kernel keeps free on the iPhone 4. With the stock syst
 The kernel needs no patch: with `rd=disk0s1` and the same `root-matching` as on the iPhone 4 it mounts `disk0s1s1` read only,
 and launchd mounts `disk0s1s2` at `/private/var`.
 
+## Effaceable storage and the system keybag
+
+The effaceable unit is the iPhone 4's (`effaceable.py`), stored as an SLC boot page. The driver scans pages 16 to 111 of the four
+plog blocks and takes the newest generation; `nand-build` writes generation 1 to page 16 of each. The image carries the BAG1
+locker only. The kernel adds the data volume's key locker (Dkey) itself on the first boot.
+
+`/keybags/systembag.kb` has the iPhone 4's layout as well, with one difference: the keybag version is 4. From version 4 on
+the SIGN hmac takes its key and message in their places (the check at 0x80bc918e), while up to version 3 AppleKeyStore
+passes them swapped. A version 3 keybag signed the plain way fails with `kb_deserialize=e00002ce`. The device key comes from the
+emulator's made-up uid key, 128 bits, selector 0, as on the iPhone 4.
+
 ## Differences from the leads
 
 OrchardLinux describes iOS 8.4.1 media from an iPad mini. On 7.0.6 and this package:

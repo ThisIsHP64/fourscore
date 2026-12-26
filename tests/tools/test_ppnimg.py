@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from fourscore_tools import ppnimg as pi
+from fourscore_tools import effaceable as ef, ppnimg as pi
 from fourscore_tools.nandimg import fletcher16
 
 SALT = bytes(range(12))
@@ -47,6 +47,19 @@ def test_boot_page_bytes_land_where_the_package_puts_them(tmp_path: Path) -> Non
         assert page.data[:0x5F0] == raw[:0x400] + raw[0x410:]
         assert img.read_boot_page(0, 0, 0) == raw
         assert img.read_boot_page(1, 0, 0) is None
+
+
+def test_effaceable_unit_lands_in_every_plog_block(tmp_path: Path) -> None:
+    unit = ef.build_unit([ef.Locker("BAG1", ef.bag1_locker_data(bytes(16), bytes(range(32))))])
+    with pi.PpnImage(tmp_path / "n.img", writable=True) as img:
+        pi.write_effaceable_unit(img, unit)
+        places = pi.pool_blocks("plog")
+        assert len({(p.bank, p.block) for p in places}) == 4
+        for place in places:
+            raw = img.read_boot_page(place.bank, place.block, pi.EFFACEABLE_PAGE)
+            assert raw is not None and raw[:len(unit)] == unit
+            assert ef.parse_unit(raw[:ef.UNIT_BYTES])[1]["BAG1"][-32:] == bytes(range(32))
+            assert img.read_boot_page(place.bank, place.block, pi.EFFACEABLE_PAGE - 1) is None
 
 
 def test_bad_addresses_sizes_and_files_are_refused(tmp_path: Path) -> None:

@@ -37,6 +37,10 @@ KEY89B_INPUT = bytes([0x18, 0x3E, 0x99, 0x67, 0x6B, 0xB0, 0x3C, 0x54,
                       0x6F, 0xA4, 0x68, 0xF5, 0x1C, 0x0C, 0xBD, 0x49])
 
 
+# from this keybag version on, AppleKeyStore signs with the hmac's key and message in their places
+PLAIN_SIGN_VERSION = 4
+
+
 class KeybagError(ValueError):
     """raised for malformed keybag inputs."""
 
@@ -84,7 +88,7 @@ def build_keybag_blob(device_key: bytes, rng: RandomSource = os.urandom, version
 
     with no passcode set every class is wrapped by the device key alone (WRAP 1), so the
     keystore considers the device unlocked. HMCK is 32 random bytes wrapped by the device key.
-    swap_sign_args mirrors the pre iOS 7 quirk where the hmac key and message are swapped.
+    swap_sign_args mirrors the quirk of versions below 4, where the hmac key and message are swapped.
     """
     if len(device_key) != 16:
         raise KeybagError("device key must be 16 bytes")
@@ -172,10 +176,12 @@ class Keystore:
     keybag: SystemKeybag
 
 
-def build_keystore(selector: int = DEFAULT_UID_SELECTOR, rng: RandomSource = os.urandom) -> Keystore:
+def build_keystore(selector: int = DEFAULT_UID_SELECTOR, rng: RandomSource = os.urandom,
+                   version: int = 3) -> Keystore:
     """everything a restore would leave behind: the BAG1 locker unit and systembag.kb."""
     bag1_iv, bag1_key = rng(16), rng(32)
-    keybag = build_keybag_blob(derive_device_key(KEY835_INPUT, selector), rng)
+    keybag = build_keybag_blob(derive_device_key(KEY835_INPUT, selector), rng, version,
+                                version < PLAIN_SIGN_VERSION)
     systembag = build_systembag_file(keybag.blob, bag1_iv, bag1_key)
     unit = build_unit([Locker("BAG1", bag1_locker_data(bag1_iv, bag1_key))], nonce=rng(16))
     return Keystore(unit, systembag, keybag)

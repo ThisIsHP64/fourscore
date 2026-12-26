@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
 
 from fourscore_tools import effaceable as ef, keybag as kb, nandimg as ni
+from fourscore_tools.devices import DEVICES
 
 
 def _cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
@@ -89,6 +90,21 @@ def test_keystore_is_consistent_end_to_end() -> None:
         current[tag] = value
     classes[struct.unpack(">I", current[b"CLAS"])[0]] = _cbc_decrypt(device_key, bytes(16), current[b"WPKY"])
     assert classes == store.keybag.class_keys and sorted(classes) == list(range(1, 12))
+
+
+def test_sign_follows_the_keybag_version() -> None:
+    for version, swapped in ((3, True), (kb.PLAIN_SIGN_VERSION, False)):
+        store = kb.build_keystore(selector=0, rng=kb.seeded_rng(7), version=version)
+        top = dict(kb.parse_tlv(store.keybag.blob))
+        attrs = dict(kb.parse_tlv(top[b"DATA"])[:7])
+        assert struct.unpack(">I", attrs[b"VERS"])[0] == version
+        hmck, data = store.keybag.hmac_key, top[b"DATA"]
+        key, message = (data, hmck) if swapped else (hmck, data)
+        assert top[b"SIGN"] == hmac.new(key, message, hashlib.sha1).digest()
+
+
+def test_every_phone_names_its_keybag_version() -> None:
+    assert {name: device.keybag_version for name, device in DEVICES.items()} == {"iphone4": 3, "iphone5": 4}
 
 
 def test_seeded_rng_is_reproducible() -> None:

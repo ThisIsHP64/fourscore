@@ -13,7 +13,8 @@ it is still a lead.
 Stage 1 is done: the kernel boots in the emulator and launchd runs its daemons from a RAM disk (`kernel-boot.md`). What the
 models were built from is under "Read for the models".
 
-Stage 2 is in progress. The flash format is in `flash.md`.
+Stage 2 is done: the kernel boots unpatched from a 16 GB flash image with its own data volume and system keybag, and saved
+files survive restarts (`kernel-boot.md`, session 3). The flash format is in `flash.md`.
 
 Source files, relative to `reference/orchard-linux`:
 

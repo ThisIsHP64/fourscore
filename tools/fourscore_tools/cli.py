@@ -283,8 +283,12 @@ def _build_ppn_image(args: argparse.Namespace) -> int:
     args.out.unlink(missing_ok=True)
     with ppnimg.PpnImage(args.out, writable=True) as img, tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         ppnimg.write_partition_table(img, rng(ppnimg.SALT_BYTES))
+        store: keybag.Keystore | None = None
+        if data_size and not args.no_keybag:
+            store = keybag.build_keystore(args.uid_selector, rng, DEVICES[args.device].keybag_version)
+            ppnimg.write_effaceable_unit(img, store.effaceable_unit)
         sftl.write_vfl(img)
-        system, data = _volumes_from_args(args, data_size, Path(tmp), None)
+        system, data = _volumes_from_args(args, data_size, Path(tmp), store)
         source = lwvm.LwvmBlocks(system, data)
         try:
             used = sftl.write_ftl(img, source)

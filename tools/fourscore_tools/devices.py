@@ -111,6 +111,8 @@ class Device:
     ramdisk_missing_files: tuple[str, ...] = ()
     # which format nand-build writes: yaftl on raw flash, or sftl on a ppn package
     flash_format: Literal["yaftl", "sftl"] = "yaftl"
+    # the version of the system keybag this ios writes
+    keybag_version: int = 3
 
 
 def _tree(path: str, values: dict[str, bytes | int | str]) -> tuple[TreeValue, ...]:
@@ -357,6 +359,7 @@ IPHONE5 = Device(
     # flash's effaceable storage
     ramdisk_missing_files=("/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist",),
     flash_format="sftl",
+    keybag_version=4,
 )
 
 # the names the command line knows the phones by

@@ -279,3 +279,13 @@ def write_partition_table(img: PpnImage, salt: bytes) -> None:
     for bank in range(BUSES):
         for page in range(BOOT_COPIES):
             img.write_boot_page(bank, 0, page, table)
+
+
+# the effaceable driver scans pages 16 to 111 of every plog block, and takes the newest unit it finds
+EFFACEABLE_PAGE = 16
+
+
+def write_effaceable_unit(img: PpnImage, unit: bytes) -> None:
+    """stores an effaceable storage unit (effaceable.build_unit) in every block of the plog partition."""
+    for place in pool_blocks("plog"):
+        img.write_boot_page(place.bank, place.block, EFFACEABLE_PAGE, unit, slc=True)

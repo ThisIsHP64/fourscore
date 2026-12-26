@@ -11,7 +11,14 @@ fourscore-tools kernel-prep --device iphone5 ...
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -display none -serial file:uart.log -d guest_errors,unimp
 ```
 
-With a root filesystem in memory, which is how launchd runs until the flash is emulated:
+From flash, with the kernel as Apple shipped it. The image is sparse and starts at about 2 GB:
+
+```
+fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
+qemu-system-arm -M fourscore-n42,boot-bundle=<file> -drive if=mtd,file=nand.img,format=raw,discard=unmap ...
+```
+
+With a root filesystem in memory:
 
 ```
 fourscore-tools ramdisk-build --rootfs rootfs.hfs --out ramdisk.hfs
@@ -36,6 +43,42 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 3, 2026-12-26: from a 16 GB flash
+
+Stage 2. The unpatched kernel finds the flash, mounts the full system volume read only and the data volume at `/private/var`,
+and runs 65 processes with `keybagd` among them.
+
+What it took, in order: the IOP and its firmware, the flash controller with its PPN package, a flash formatted by Apple's own
+driver as the reference, and the offline writer (`flash.md`). The last obstacle was the keybag. AppleKeyStore refused it with
+`kb_deserialize=e00002ce`, because iOS 7 signs a version 4 keybag with the hmac arguments the other way round than version 3.
+
+### Checked
+
+A test program on the data volume wrote and synced an 8 MiB file near the end of the volume in each boot, then read back every
+file of the boots before it.
+
+| Boot | How it ended | Files of earlier boots |
+|---|---|---|
+| 1 | emulator killed | none yet |
+| 2 | launchd asked to restart; the emulator stopped before the kernel was done | 1 intact |
+| 3 | emulator killed | 2 intact |
+| 4, on a copy | full restart, up to `pmu restart` | 3 intact |
+| 5, on the copy | emulator stopped | 4 intact |
+
+- Sizes read from the running phone: disk 3,906,250 blocks of 4096 bytes (16,000,000,000), system 409,600, data 3,457,024. The
+  test files sit from block 3,420,024 on.
+- The data volume was clean at every start, and no boot had a panic or a `FATAL KEYBAG ERROR`. The kernel created the Dkey locker
+  in boot 1 and found it again after the kill.
+- `fourscore-n42-test` 35 cases, all tool tests, `mypy --strict`.
+- The iPhone 4: bundle and seeded flash image byte identical to the ones built before the flash work, `fourscore-n90-test`, and
+  the SGX, VXD, and remote unit tests. An ephemeral boot reaches Setup, where touch and drawing work. Setup was not
+  finished, so the home screen was not seen this time.
+
+### Known issue
+
+A restart takes about 90 s. mediaserverd and UserEventAgent do not exit when told to, so the kernel sits out its own limits of 30 s
+and 60 s before it unmounts and resets. Why they hang is not known; both may be waiting for hardware without a model.
 
 ## Session 2, 2026-12-26: launchd and its daemons, from a RAM disk
 
