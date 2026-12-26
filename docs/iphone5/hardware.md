@@ -8,7 +8,10 @@ Stage 0 is done: the 7.0.6 device tree and kernelcache (xnu-2423.3.12, RELEASE_A
 show is under "Confirmed on 7.0.6" below. The sections after it come from the OrchardLinux port
 (`reference/orchard-linux`, branch `armv7`, commit 2cb40257), whose authors read it out of iOS 8.4.1 (12H321) and 10.x
 firmware and, for some drivers, ran it on a real iPhone5,2. Where a line there is not repeated in the confirmed section,
-it is still a lead. Nothing has been run in the emulator yet.
+it is still a lead.
+
+Stage 1 is under way: the kernel boots in the emulator up to looking for its root filesystem (`kernel-boot.md`). What the
+models were built from is under "Read for the models".
 
 Source files, relative to `reference/orchard-linux`:
 
@@ -52,8 +55,8 @@ or The Apple Wiki layout.
 - `boot_args` offsets: virtBase +4, physBase +8, memSize +0xc, topOfKernelData +0x10 (the stub builds its page tables
   there), Boot_Video +0x14 to +0x2b, device tree pointer +0x30, command line +0x38. They match the iPhone 4's. Read at
   0x8001e0b4, 0x8001e184, `PE_init_platform` 0x802d1b90, and `PE_parse_boot_argn` 0x800a29d4.
-- **Gap:** no reader of the version field was found, and the iOS 5 "Epoch Mismatch" panic string is gone. Start with the
-  iPhone 4's revision 2 and version 3 and watch the first boot.
+- No reader of the version field was found, and the iOS 5 "Epoch Mismatch" panic string is gone. The iPhone 4's revision 2
+  and version 3 boot.
 - The slide is `virtBase ^ 0x80000000` (0x80016d46), so loading at 0x80000000 means no slide. The kernel only prints a
   slide when it is not zero (0x80118f1c).
 - A RAM disk root is supported: `IOFindBSDRoot` (0x8009ec44) reads `RAMDisk` from `/chosen/memory-map` at 0x8009f05e, and
@@ -64,8 +67,7 @@ or The Apple Wiki layout.
 
 ### CP15 on Swift
 
-- No access to the arm performance monitor (c9, c12 to c14) or to the generic timer (c14) turned up. Counters are Apple's
-  own, at CRn c9, CRm c15, op1 0 to 2, op2 0 to 7 (0x80015d5c, 0x80117278, 0x8011f57a).
+- No access to the arm performance monitor (c9, c12 to c14) turned up. Counters are Apple's own, at CRn c9, CRm c15, op1 0 to 2, op2 0 to 7 (0x80015d5c, 0x80117278, 0x8011f57a).
 - The entry stub sets bits, read then write, in (op1, CRn, CRm, op2): (1, c15, c0, 1 to 4), (3, c15, c0, 2 and 3),
   (4, c15, c0, 4), (1, c15, c2, 2), and (1, c15, c3, 6), and writes (1, c15, c2, 0). Which of them it touches depends on
   the revision in MIDR (0x8001e35c to 0x8001e44c). 0x613f0001 gives 0x31, which takes the shortest path.
@@ -73,7 +75,8 @@ or The Apple Wiki layout.
   0x80021472 and 0x8002158c.
 - L2 maintenance is CRn c15, CRm c10, c12, and c14, op1 0, op2 0 to 3 (0x80015846 to 0x80015b34, 0x80022a92).
 - Storage that reads back what was written, with the error registers reading zero, should be enough for all of these.
-- The list comes from a linear sweep, so code reached only through data mixed into text could be missing.
+- The list comes from a linear sweep, so code reached only through data mixed into text could be missing. It did miss the
+  generic timer: the kernel uses it, see "Timer" below.
 
 ### Code signing switches
 
@@ -111,6 +114,69 @@ or The Apple Wiki layout.
   Interrupts enabled are 0x4000, as before.
 - **New:** nine completion stamps instead of one (+0x35c, loop at 0x809bf16c), three cores, and duty cycle control.
 - **Gap:** handler numbers and the render packet layout are left to the capture in Stage 5.
+
+## Read for the models
+
+Found in Stage 1 from the 7.0.6 kernel and its drivers, and exercised by booting it. Where this differs from the leads
+further down, this is right.
+
+### Timer
+
+- The kernel uses the arm virtual timer: CNTVCT is read at 0x8001f894, CNTV_TVAL written at 0x8001f8f4, and the timer
+  enabled at 0x8001f858. The AIC's own timer is unused, and the AIC driver panics on a timer event.
+- The interrupt enters at the fiq vector (`fleh_decirq`, 0x8001cb18), but the handler takes the return state from the irq
+  mode bank and relies on CPSR.I to mask it. So Swift takes this fiq in irq mode.
+- CNTV_CVAL must be in the future when the kernel is entered.
+
+### AIC (driver at 0x80b4b000)
+
+- 192 interrupts and 2 cores. The register layout is the one under "Interrupt controller" below, with raw input lines at
+  +0x4200 as an addition. Ipi events are 0x40001 from the other core and 0x40002 from the core itself.
+- The driver writes 1 to the local status at +0x18, though it never enables the local timer.
+
+### PMGR (driver at 0x80c93000)
+
+- PLLs are 0x18 bytes apart from +0: bit 31 enables, bit 29 says locked.
+- Clocks are at +0x140 to +0x2ac. Bit 30 is busy, and drivers wait for it to clear.
+- Power gates are at +0x1000 + 4n. The performance request is at +0x1700, and bits 31:24 clear once it is done.
+- Watchdog: +0x3020 count at 24 MHz, +0x3024 reset compare, +0x302c control, where bit 2 enables the reset.
+
+### I2C (`AppleS5L8940XI2C`)
+
+- Three controllers at 0x33200000, 0x33300000, and 0x33400000, irqs 18, 19, and 20. The header of
+  `qemu/hw/arm/s5l8950/i2c.c` describes the registers.
+- Before its first transfer the driver checks that SDA and SCL read high as gpios.
+
+### PMU, Dialog D1972 (driver at 0x80bdb000)
+
+I2C0, address 0x74, interrupt on gpio pin 6. Registers are read at 0x80bdc794 and written at 0x80bdc994.
+
+| Register | Use |
+|---|---|
+| 0x01 to 0x09 | Events, cleared by reading. Event 2 bit 5 is the end of an adc conversion |
+| 0x0a to 0x11 | Status. Bit 3 of 0x0a is usb power |
+| 0x12 to 0x1a | Event masks |
+| 0x1b | Bit 0 is standby or power off |
+| 0x1e | Page, for registers from 0x5e up |
+| 0x48 to 0x4a | Adc: bit 5 of 0x48 starts, 0x49 has the low four bits, 0x4a the high eight |
+| 0x5a, 0x5b | Junction temperature trim |
+| 0x5e to 0x62 | Alarm |
+| 0x64 to 0x67 | Seconds counter |
+| 0x68 to 0x73 | Gpios |
+| 0x99 | Watchdog: bit 0 arms it, bit 2 has it fed by the keepact line, gpio pin 19 |
+| 0xa5 to 0xa8 | Clock offset |
+| 0xb0 | Boot flags, 0x90 for a restart |
+
+### UART, SPI, GPIO, and CDMA
+
+- The iPhone 4 models fit. SPI n is at 0x32000000 + n * 0x100000 with irq 28 + n, UART n at 0x32500000 + n * 0x100000 with
+  irq 21 + n.
+- GPIO has eight groups of interrupt pins instead of the A4's six.
+- CDMA has 45 channel windows. The channel registers and descriptors are the A4's (0x80a12d20, 0x80a13230).
+
+### NVRAM
+
+`/chosen` `nvram-proxy-data` holds the 0x2000 byte image. It must be formatted (partitions with a checksum each).
 
 ## Memory and cpu
 
@@ -198,7 +264,6 @@ gyroscope (0x6a). I2C1 holds the accelerometer (LIS3DSH, 0x1d) and the compass (
 
 ## Still open
 
-1. The `boot_args` version the kernel wants.
-2. Whether the code signing switches also cover page validation.
-3. The IOP core's type and message format (Stage 2).
-4. The SGX handler numbers and render packets (Stage 5).
+1. Whether the code signing switches also cover page validation.
+2. The IOP core's type and message format (Stage 2).
+3. The SGX handler numbers and render packets (Stage 5).

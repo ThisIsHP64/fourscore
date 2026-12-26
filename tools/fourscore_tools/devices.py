@@ -74,7 +74,8 @@ class KernelSymbols:
 
     kernproc: int
     # the store that sets P_LEXIT in p_lflag inside exit1: r4 is the proc, r6 the wait status
-    exit1: int
+    # none until it is found in that kernel
+    exit1: int | None
     # IOUserClient::externalMethod
     external_method: int
     # the gRegistryRoot pointer
@@ -216,3 +217,73 @@ IPHONE4 = Device(
     symbols=KernelSymbols(kernproc=0x802F44E8, exit1=0x8019EA4A, external_method=0x80234B50,
                           registry_root=0x8031A254),
 )
+
+
+# the table iboot 1940.3.5 leaves at /arm-io/clock-frequencies, worked out from its divider table (0xbff428c4)
+# and the pll and divider words llb programs. slot 0 is the crystal, 1 to 9 are the plls, and 16 is the cpu
+# clock. slots 1, 2, and 16 follow the performance state, so they carry its top value
+_IPHONE5_CPU_HZ = 1296000000
+_IPHONE5_CLOCKS = (
+    24000000, _IPHONE5_CPU_HZ, _IPHONE5_CPU_HZ, 400000000, 0, 1026000000, 388000000, 1320000000,
+    0, 480000000, 0, 0, 513000000, 388000000, 0, 513000000,
+    _IPHONE5_CPU_HZ, 205200000, 256500000, 342000000, 388000000, 513000000, 51300000, 146571428,
+    330000000, 330000000, 256500000, 102600000, 20520000, 51300000, 54000000, 513000000,
+    205200000, 256500000, 480000000, 240000000, 205200000, 205200000, 256500000, 205200000,
+    102600000, 102600000, 256500000, 102600000, 102600000, 342000000, 0, 48000000,
+    24000000, 51300000, 205200000, 128250000, 171000000, 256500000, 48857142, 24428571,
+    205200000, 11032258, 0, 0, 0, 0, 0, 1000000,
+    50000, 480000000, 48000000, 12000000, 171000000, 0,
+)
+_IPHONE5_CLOCK_ENTRIES = 96
+
+# the four cpu speeds in llb's performance slots 2 to 5. the kernel wants each as a period in 16.16 nanoseconds
+# with a voltage after it, which iboot leaves at zero; nominal-performance1 in the tree is the third of them
+_IPHONE5_CPU_SPEEDS = (600000000, 840000000, 1104000000, _IPHONE5_CPU_HZ)
+_IPHONE5_VOLTAGE_STATES_BYTES = 64
+
+IPHONE5 = Device(
+    machine="fourscore-n42",
+    memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
+                  vram_size=0x00800000, pram_size=0x00100000, reserved_top=0x01000000),
+    panel=Panel(width=640, height=1136),
+    # nothing in this kernel reads either field, so both keep the iphone 4's values
+    boot_args_revision=2,
+    boot_args_version=3,
+    tree_values=(
+        *_tree("/", {"clock-frequency": 24000000, "platform-name": "s5l8950x", "model-number": "MD654",
+                     "region-info": "LL/A"}),
+        *_tree("/chosen", {"firmware-version": "iBoot-1940.3.5", "chip-id": 0x8950, "board-id": 2}),
+        *_tree("/cpus/cpu0", {
+            "clock-frequency": _IPHONE5_CPU_HZ, "memory-frequency": 513000000, "bus-frequency": 205200000,
+            "peripheral-frequency": 102600000, "fixed-frequency": 24000000, "timebase-frequency": 24000000,
+            # the swift midr
+            "cpu-version": 0x613F0001}),
+        *_tree("/arm-io", {
+            "clock-frequencies": struct.pack(f"<{len(_IPHONE5_CLOCKS)}I", *_IPHONE5_CLOCKS).ljust(
+                4 * _IPHONE5_CLOCK_ENTRIES, b"\x00"),
+            # the revision the machine's chip id block reports
+            "usbphy-frequency": 24000000, "chip-revision": 0x21}),
+        # iboot splits the performance state word at pmgr + 0x6004 into these; llb leaves 0x54325032 there
+        *_tree("/arm-io/pmgr", {
+            "firmware-v-perf-states": struct.pack("<2I", 3, 2), "firmware-p-perf-state": 5,
+            "firmware-m-perf-states": struct.pack("<4I", 2, 3, 4, 5),
+            "voltage-states1": b"".join(struct.pack("<2I", (10**9 << 16) // hz, 0) for hz in _IPHONE5_CPU_SPEEDS)
+            .ljust(_IPHONE5_VOLTAGE_STATES_BYTES, b"\x00")}),
+    ),
+    wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
+    absent_hardware=(),
+    firmware=Firmware(
+        ipsw_name="iPhone5,2_7.0.6_11B651_Restore.ipsw",
+        ipsw_sha1="5d053695d6423943f17a91efbdc17ca39df12c3b",
+        kernel_name="kernelcache.release.n42.macho",
+        devicetree_name="DeviceTree.n42ap.img3.dec",
+        logo_name="applelogo@2x~iphone.s5l8950x.img3.dec",
+    ),
+    kernel_patches=(),
+    jailbreak_kernel_patches=(),
+    file_patches=(),
+    symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
+)
+
+# the names the command line knows the phones by
+DEVICES = {"iphone4": IPHONE4, "iphone5": IPHONE5}

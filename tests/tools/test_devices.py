@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import dataclasses
 import struct
+from pathlib import Path
 
 import pytest
 
-from fourscore_tools import kernelboot, launch
+from fourscore_tools import devicetree, kernelboot, launch, macho
 from fourscore_tools.cli import build_parser
 from fourscore_tools.devicetree import DtNode
-from fourscore_tools.devices import IPHONE4, Memory, TreeValue
+from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5, Device, Memory, TreeValue
 
 
 def test_memory_layout_is_derived_from_the_top_of_dram() -> None:
@@ -18,14 +19,16 @@ def test_memory_layout_is_derived_from_the_top_of_dram() -> None:
     assert mem.vram_base == 0x40C00000 and mem.pram_base == 0x40E00000
 
 
-def test_iphone4_reserved_area_fits_in_dram() -> None:
-    mem = IPHONE4.memory
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_reserved_area_fits_in_dram(device: Device) -> None:
+    mem = device.memory
     assert mem.pram_base + mem.pram_size <= mem.phys_base + mem.dram_size
-    assert IPHONE4.panel.row_bytes * IPHONE4.panel.height <= mem.vram_size
+    assert device.panel.row_bytes * device.panel.height <= mem.vram_size
 
 
-def test_tree_values_name_each_property_once() -> None:
-    names = [(v.path, v.name) for v in IPHONE4.tree_values]
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_tree_values_name_each_property_once(device: Device) -> None:
+    names = [(v.path, v.name) for v in device.tree_values]
     assert len(names) == len(set(names))
 
 
@@ -68,3 +71,60 @@ def test_launch_uses_the_profile_machine() -> None:
 def test_kernel_patch_flags_exist() -> None:
     flags = [*IPHONE4.kernel_patches, *IPHONE4.jailbreak_kernel_patches]
     build_parser().parse_args(["kernel-patch", "--kernel", "k", "--out", "o", *flags])
+
+
+def _value(device: Device, path: str, name: str) -> bytes | int | str:
+    return next(v.value for v in device.tree_values if (v.path, v.name) == (path, name))
+
+
+def test_iphone5_speeds_match_the_nominal_and_boost_periods() -> None:
+    # nominal-performance1 and boost-performance1 come filled in the shipped tree
+    states = _value(IPHONE5, "/arm-io/pmgr", "voltage-states1")
+    assert isinstance(states, bytes)
+    assert struct.unpack_from("<8I", states)[4::2] == (0xE7E2, 0xC587)
+
+
+N42 = Path(__file__).resolve().parents[2] / "firmware/n42/decrypted"
+
+
+@pytest.mark.skipif(not (N42 / IPHONE5.firmware.kernel_name).is_file(), reason="needs the decrypted iphone 5 firmware")
+def test_real_iphone5_bundle() -> None:
+    kernel = macho.MachO.parse((N42 / IPHONE5.firmware.kernel_name).read_bytes())
+    tree = devicetree.parse((N42 / IPHONE5.firmware.devicetree_name).read_bytes())
+    seed = bytes(range(64))
+    bundle = kernelboot.build_bundle(kernel, tree, kernelboot.BootConfig(device=IPHONE5, random_seed=seed))
+    assert bundle.entry == 0x8001E084 and bundle.r0 > 0x80EF8000
+    chosen = tree.find("/chosen")
+    assert chosen is not None and chosen.props["random-seed"] == seed
+    assert chosen.props["nvram-proxy-data"] == kernelboot.empty_nvram(0x2000)
+
+
+def test_empty_nvram_partitions_cover_the_image() -> None:
+    image = kernelboot.empty_nvram(0x2000)
+    offset, names = 0, []
+    while offset < len(image):
+        blocks = int.from_bytes(image[offset + 2:offset + 4], "little")
+        assert blocks
+        # the checksum folds the carry of every other header byte back in, as the kernel computes it
+        total = 0
+        for index, value in enumerate(image[offset:offset + 16]):
+            if index != 1:
+                total += value
+                total = (total & 0xFF) + (total >> 8)
+        assert image[offset + 1] == total
+        names.append(image[offset + 4:offset + 16].rstrip(b"\0"))
+        offset += blocks * 16
+    assert offset == len(image) == 0x2000
+    assert names == [b"common", b"w" * 12]
+
+
+@pytest.mark.parametrize("size", [0, 0x800, 0x2008])
+def test_empty_nvram_refuses_bad_sizes(size: int) -> None:
+    with pytest.raises(kernelboot.KernelBootError):
+        kernelboot.empty_nvram(size)
+
+
+def test_random_seed_must_fill_the_property() -> None:
+    root = DtNode(props={"name": b"chosen\x00", "random-seed": bytes(64)})
+    with pytest.raises(kernelboot.KernelBootError):
+        kernelboot._set(root, "random-seed", bytes(8))

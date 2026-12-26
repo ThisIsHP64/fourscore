@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
                kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
-from .devices import IPHONE4
+from .devices import DEVICES, IPHONE4
 
 
 def _ipsw_members(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -324,7 +325,7 @@ def _mac_address(text: str) -> bytes:
 
 def cmd_kernel_prep(args: argparse.Namespace) -> int:
     """writes the boot bundle the emulator loads to start the kernel without iboot."""
-    device = IPHONE4
+    device = DEVICES[args.device]
     kernel = macho.MachO.parse(args.kernel.read_bytes())
     tree = devicetree.parse(args.devicetree.read_bytes())
     logo = None
@@ -339,7 +340,7 @@ def cmd_kernel_prep(args: argparse.Namespace) -> int:
     drop = () if args.keep_all_hardware else tuple(p for p in device.absent_hardware if p not in args.keep_node)
     cfg = kernelboot.BootConfig(device=device, command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
                                 wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo,
-                                drop_nodes=drop)
+                                drop_nodes=drop, random_seed=secrets.token_bytes(kernelboot.RANDOM_SEED_BYTES))
     bundle = kernelboot.build_bundle(kernel, tree, cfg)
     args.out.write_bytes(bundle.serialize())
     print(f"entry 0x{bundle.entry:08x} r0 0x{bundle.r0:08x}, {len(bundle.segments)} segments, wrote {args.out}")
@@ -1079,6 +1080,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(func=cmd_rootfs_extract)
     p = sub.add_parser("kernel-prep", help="build the boot bundle that starts the kernel directly")
+    p.add_argument("--device", choices=tuple(DEVICES), default="iphone4")
     p.add_argument("--kernel", type=Path, required=True, help="decompressed kernelcache mach-o")
     p.add_argument("--devicetree", type=Path, required=True, help="decrypted DeviceTree payload")
     p.add_argument("--out", type=Path, required=True)

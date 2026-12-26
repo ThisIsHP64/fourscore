@@ -39,6 +39,13 @@ BUNDLE_HEADER = struct.Struct("<4sIIII")
 BUNDLE_SEGMENT = struct.Struct("<II")
 
 
+# open firmware nvram: partitions in 16 byte blocks, each with a signature, a header checksum, and a name
+NVRAM_BLOCK = 16
+NVRAM_COMMON = 0x70
+NVRAM_FREE = 0x7F
+NVRAM_COMMON_SIZE = 0x800
+
+
 class KernelBootError(ValueError):
     """raised when the kernel or tree cannot be laid out for a boot."""
 
@@ -59,6 +66,8 @@ class BootConfig:
     logo: bytes | None = None
     # device tree nodes removed before boot; kernel-prep passes the device's absent_hardware unless told to keep them
     drop_nodes: tuple[str, ...] = ()
+    # fills /chosen random-seed on the trees that have one; zeros when absent, which keeps a bundle reproducible
+    random_seed: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +179,24 @@ def drop_devicetree_nodes(root: DtNode, paths: tuple[str, ...]) -> None:
         node.parent = None
 
 
+def _nvram_partition(signature: int, name: str, size: int) -> bytes:
+    """one partition of an open firmware nvram image, empty; the size includes its 16 byte header."""
+    label = name.encode().ljust(12, b"\0")
+    header = struct.pack("<BxH12s", signature, size // NVRAM_BLOCK, label)
+    total = sum(header)
+    while total > 0xFF:
+        total = (total & 0xFF) + (total >> 8)
+    return (header[:1] + bytes((total,)) + header[2:]).ljust(size, b"\0")
+
+
+def empty_nvram(size: int) -> bytes:
+    """a formatted nvram image without variables. ios 7 walks the partitions and never ends on a zeroed one."""
+    if size <= NVRAM_COMMON_SIZE or size % NVRAM_BLOCK:
+        raise KernelBootError(f"nvram of {size:#x} bytes cannot be formatted")
+    return (_nvram_partition(NVRAM_COMMON, "common", NVRAM_COMMON_SIZE) +
+            _nvram_partition(NVRAM_FREE, "w" * 12, size - NVRAM_COMMON_SIZE))
+
+
 def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     """fills the properties iboot's UpdateDeviceTree sets, from the emulated machine."""
     memory = cfg.device.memory
@@ -188,6 +215,10 @@ def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     _set(chosen, "production-cert", _u32(1))
     _set(chosen, "development-cert", _u32(0))
     _set(chosen, "system-trusted", _u32(1))
+    if cfg.random_seed is not None and "random-seed" in chosen.props:
+        _set(chosen, "random-seed", cfg.random_seed)
+    if "nvram-proxy-data" in chosen.props:
+        _set(chosen, "nvram-proxy-data", empty_nvram(len(chosen.props["nvram-proxy-data"])))
 
     if len(cfg.wifi_mac) != 6:
         raise KernelBootError("the wi-fi mac address must be 6 bytes")
@@ -231,6 +262,7 @@ def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_l
     return out
 
 
+RANDOM_SEED_BYTES = 64
 # where the command line sits in boot_args: the header, the video block, then the device tree words
 COMMAND_LINE_OFFSET = struct.calcsize("<HHIIII") + 24 + 12
 
