@@ -4,10 +4,11 @@ Target: iPhone5,2 on iOS 7.0.6 (11B651), as a second machine beside the iPhone 4
 
 ## Status
 
-**Nothing here is confirmed against iOS 7.0.6 yet.** No iPhone 5 firmware has been read. Everything below comes from
-the OrchardLinux port (`reference/orchard-linux`, branch `armv7`, commit 2cb40257), whose authors read it out of
-iOS 8.4.1 (12H321) and 10.x firmware and, for some drivers, ran it on a real iPhone5,2. Treat it as leads. Each line
-moves to "confirmed" once the 7.0.6 device tree or kernel agrees, with the address that shows it.
+Stage 0 is done: the 7.0.6 device tree and kernelcache (xnu-2423.3.12, RELEASE_ARM_S5L8950X) have been read. What they
+show is under "Confirmed on 7.0.6" below. The sections after it come from the OrchardLinux port
+(`reference/orchard-linux`, branch `armv7`, commit 2cb40257), whose authors read it out of iOS 8.4.1 (12H321) and 10.x
+firmware and, for some drivers, ran it on a real iPhone5,2. Where a line there is not repeated in the confirmed section,
+it is still a lead. Nothing has been run in the emulator yet.
 
 Source files, relative to `reference/orchard-linux`:
 
@@ -24,6 +25,92 @@ Source files, relative to `reference/orchard-linux`:
 
 The drivers are GPL-2.0-only and the device trees GPL-2.0 or MIT. They are used to learn register behaviour; models
 are written from that, not copied.
+
+## Confirmed on 7.0.6
+
+Addresses are in `kernelcache.release.n42`, unslid. Files are extracted with the same commands as the iPhone 4's:
+`fourscore-tools extract` and `rootfs-extract`, with `--ipsw`, `--keys`, and `--out`. The key file may be in the ipsw.me
+or The Apple Wiki layout.
+
+### Device tree
+
+- `peripheral-map.md` lists every `/arm-io` child with registers. All 50 children parse; the ones without registers are
+  buses, or devices behind one.
+- Every base address and interrupt in the port's soc file agrees with the tree, except that the port puts the display
+  controller at 0x3a104000, inside the tree's `clcd` window (0x3a100000, irqs 43 and 42), and gives the camera irqs 7 and
+  117, where the tree has 7 and 8 (117 is its DART).
+- `/memory`, `/vram`, and `/pram` are zero, iBoot fills them. The dram base and size below stay leads until a boot.
+- `boot-console` is on `/arm-io/uart6` (0x32b00000, irq 27), and `serial_init` (0x800a30fc) looks for that property first,
+  so UART6 is the console.
+- `/arm-io/iop` exists (0x3f300000, irq 2, `iop-version` 2), with its doorbell and nmi sent through the AIC as ipis.
+- `disk` has `default-ftl-version` 1 and `ppn-ftl-ver` 2. The kernel carries `AppleSwissPPNFTL` and no legacy FTL.
+- Touch is `multi-touch,n41` on SPI1, the panel is `lcd,pinot`, and the audio codec a CS42L65 on SPI3.
+
+### Boot handoff
+
+- The kernel is linked at 0x80001000 and enters at 0x8001e084 in arm mode with r0 = `boot_args`.
+- `boot_args` offsets: virtBase +4, physBase +8, memSize +0xc, topOfKernelData +0x10 (the stub builds its page tables
+  there), Boot_Video +0x14 to +0x2b, device tree pointer +0x30, command line +0x38. They match the iPhone 4's. Read at
+  0x8001e0b4, 0x8001e184, `PE_init_platform` 0x802d1b90, and `PE_parse_boot_argn` 0x800a29d4.
+- **Gap:** no reader of the version field was found, and the iOS 5 "Epoch Mismatch" panic string is gone. Start with the
+  iPhone 4's revision 2 and version 3 and watch the first boot.
+- The slide is `virtBase ^ 0x80000000` (0x80016d46), so loading at 0x80000000 means no slide. The kernel only prints a
+  slide when it is not zero (0x80118f1c).
+- A RAM disk root is supported: `IOFindBSDRoot` (0x8009ec44) reads `RAMDisk` from `/chosen/memory-map` at 0x8009f05e, and
+  `secure-root-prefix` is `md`.
+- The root filesystem is 1.67 GB, more than the phone's dram, so it cannot be the RAM disk as it is. The largest file is
+  the 310 MB shared cache. Stage 1 needs a trimmed copy; the 9.5 MB restore ramdisk, which has its own launchd, can stand
+  in for the first mounts.
+
+### CP15 on Swift
+
+- No access to the arm performance monitor (c9, c12 to c14) or to the generic timer (c14) turned up. Counters are Apple's
+  own, at CRn c9, CRm c15, op1 0 to 2, op2 0 to 7 (0x80015d5c, 0x80117278, 0x8011f57a).
+- The entry stub sets bits, read then write, in (op1, CRn, CRm, op2): (1, c15, c0, 1 to 4), (3, c15, c0, 2 and 3),
+  (4, c15, c0, 4), (1, c15, c2, 2), and (1, c15, c3, 6), and writes (1, c15, c2, 0). Which of them it touches depends on
+  the revision in MIDR (0x8001e35c to 0x8001e44c). 0x613f0001 gives 0x31, which takes the shortest path.
+- Error status is read from (2, c15, c0, 3 to 6), (4, c15, c0, 4 to 6), (3, c15, c0, 5), and (1, c15, c2, 5 to 7) around
+  0x80021472 and 0x8002158c.
+- L2 maintenance is CRn c15, CRm c10, c12, and c14, op1 0, op2 0 to 3 (0x80015846 to 0x80015b34, 0x80022a92).
+- Storage that reads back what was written, with the error registers reading zero, should be enough for all of these.
+- The list comes from a linear sweep, so code reached only through data mixed into text could be missing.
+
+### Code signing switches
+
+- `AppleMobileFileIntegrity` still reads `amfi_get_out_of_my_way` (0x8058061a), `cs_enforcement_disable` (0x8058064e),
+  `amfi_allow_any_signature`, `amfi_unrestrict_task_for_pid`, and `cs_debug`. All of them are skipped unless
+  `PE_i_can_has_debugger` is true (0x80580594), which comes from `/chosen/debug-enabled` (0x802d2010).
+- The flags are used at 0x80580f1a (out of the way) and 0x805814c8, 0x805814f2, and 0x805818ba (enforcement).
+- `cs_enforcement` in the kernel proper (0x800548f4) always returns 1, so whether the switches cover page validation too
+  is for the first boot to show.
+
+### Flash and the IOP
+
+- `AppleIOPFMI` drives the flash through `EmbeddedIOP`, as on the iPhone 4, and `IOP_s5l8950xiop_firmware` (iBoot-1940.3.5)
+  is in the kernelcache with `h2fmi_iop_read_multiple` and `h2fmi_iop_write_multiple`. Running that firmware on an
+  emulated helper core, the way `iop.c` does, carries over.
+- The core is started by `AppleA5IOP`, `startCPU` at 0x80e5693c, not by the A4's ARM7M driver: clock on, reset released,
+  then in the 0x3f300000 window +0 = 0, +4 = firmware physical address, +0x34 = 0x01ff01ff (0x03ff01ff when
+  `iop-version` is 1), and +0 = 1. Stopping writes +0 = 0.
+- **Gap:** the firmware sets up page tables (it exports `PageTableBase`), so the core is not the A4's. Its type, and
+  whether the message format matches the iPhone 4's, are for Stage 2.
+- The audio engine has a helper core of its own, with `IOP_s5l8950xae2_firmware`.
+
+### GPU protocol
+
+`SGXDriver543RC2` (0x809b4000) keeps the SGX535's scheme, so the approach of `sgx535.c` carries over:
+
+- Bank 0 is broadcast, bank 1 at +0x4000 the master, and core n at +0x8000 + 0x4000 * n.
+- `initSGX` (tail at 0x809b81ce): clear word 0 of the host control block (driver +0x444), bump the 8 bit counter in the
+  kick page (+0x45c), write 1 to EVENT_KICK 0x8ac8, then poll bit 0 of host control and wait for bit 0 of +0x24 to clear.
+- Submit (ends at 0x809bf2e0): ring at +0x44c with 256 entries of 32 bytes, `{handler, arg0, arg1, arg2, 0, 0, 0, 0}`,
+  write and read indices at +0x454, then the same counter and kick.
+- The root block (+0x43c, 0x1a4 bytes, built at 0x809bea58) starts with its own device address, then host control, then
+  the ring indices, as on the 535. The later fields moved: the ring address is at +0xf4 here.
+- The interrupt filter reads EVENT_STATUS 0x12c and EVENT_STATUS2 0x118 and acks through 0x134 and 0x114 (0x809b5e52).
+  Interrupts enabled are 0x4000, as before.
+- **New:** nine completion stamps instead of one (+0x35c, loop at 0x809bf16c), three cores, and duty cycle control.
+- **Gap:** handler numbers and the render packet layout are left to the capture in Stage 5.
 
 ## Memory and cpu
 
@@ -65,7 +152,7 @@ are written from that, not copied.
 | 0x3f800000 | 0x1000 | AMC, memory controller | |
 | 0x3fa00000 | 0x1000 | GPIO, 232 pins | 119 |
 
-UART6 is the debug console on production boards. Which port the 7.0.6 kernel's `serial=` argument selects is open.
+UART6 is the debug console on production boards.
 
 ## Interrupt controller (AIC, "aic,1")
 
@@ -107,13 +194,11 @@ gyroscope (0x6a). I2C1 holds the accelerometer (LIS3DSH, 0x1d) and the compass (
 - The FTL is Apple's "Swiss" FTL, not YAFTL. `sftl.h` and `sftl_format.c` describe the format as found on iOS 8.4.1
   media, and `sftl_write.c` writes it. Whether 7.0.6 uses the same version is open.
 - A comment in `mtd-apple-h2fmi.h` cites an EmbeddedIOP firmware for "s5l8950xiop", found in the iPad 4's iOS 10.2.1.
-  If 7.0.6 on the iPhone 5 also drives the flash through the IOP, the second core approach of `iop.c` carries over.
+  7.0.6 has that firmware too, see "Flash and the IOP" above.
 
-## Open questions for the 7.0.6 firmware
+## Still open
 
-1. Do the published keys cover the kernelcache, device tree, logo, and root filesystem?
-2. boot_args version and layout, load address, and whether a zero kernel slide is accepted.
-3. Is there an `/arm-io/iop` node, and does the flash driver use it?
-4. Which CP15 registers does the kernel touch on Swift?
-5. Do `cs_enforcement_disable` and `amfi_get_out_of_my_way` still work with `debug-enabled` set?
-6. The SGX kext's command protocol, against the iPhone 4's in `docs/sgx535.md`.
+1. The `boot_args` version the kernel wants.
+2. Whether the code signing switches also cover page validation.
+3. The IOP core's type and message format (Stage 2).
+4. The SGX handler numbers and render packets (Stage 5).

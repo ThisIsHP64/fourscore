@@ -68,6 +68,14 @@ def test_markdown_contains_both_tables() -> None:
     assert "| i2c0 | 0x74 | /arm-io/i2c0/pmu |" in md
 
 
+def test_markdown_title_names_the_board() -> None:
+    root = _tree()
+    root.props.update({"model": b"iPhone5,2\x00", "compatible": b"N42AP\x00iPhone5,2\x00AppleARM\x00"})
+    assert dt.peripheral_map_markdown(root).splitlines()[0] == (
+        "# peripheral map of iPhone5,2 (N42AP), generated from its device tree")
+    assert "unknown board" in dt.peripheral_map_markdown(_tree()).splitlines()[0]
+
+
 def test_json_keeps_small_integers_numeric() -> None:
     node = dt.DtNode(props={"name": b"fmi\x00", "interrupts": _u32(0x22, 0x23), "compatible": b"fmi,s5l8920x\x00"})
     out = dt.to_json(node)["props"]

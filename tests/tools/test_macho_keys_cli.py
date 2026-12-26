@@ -69,6 +69,44 @@ def test_key_loading_accepts_current_ipsw_me_shape(tmp_path: Path) -> None:
     assert db["logo.img3"].is_img3 and not db["root.dmg"].is_img3
 
 
+def _wiki_entry(filename: str, key: str, iv: str | None) -> dict[str, list[str]]:
+    return {"filename": [filename], "device": [], "key": [key], "devkbag": [], "iv": [iv] if iv else [], "kbag": []}
+
+
+def test_key_loading_accepts_the_apple_wiki_shape(tmp_path: Path) -> None:
+    path = tmp_path / "k.json"
+    page = "Train_11B651_(iPhone5,2)#2304##"
+    path.write_text(json.dumps({
+        page + "kernelcache": _wiki_entry("kernelcache.release.n42", "02" * 32, "01" * 16),
+        page + "devicetree": _wiki_entry("DeviceTree.n42ap.img3", "04" * 32, "03" * 16),
+        page + "applelogo": _wiki_entry("logo.img3", "06" * 32, "05" * 16),
+        page + "rootfs": _wiki_entry("root.dmg", "ab" * 36, None),
+    }))
+    db = keys.load(path)
+    assert {name: k.image for name, k in db.items()} == {
+        "kernelcache.release.n42": "Kernelcache", "DeviceTree.n42ap.img3": "DeviceTree",
+        "logo.img3": "applelogo", "root.dmg": "RootFS"}
+    assert db["kernelcache.release.n42"].key == b"\x02" * 32
+    assert db["kernelcache.release.n42"].iv == b"\x01" * 16
+    assert not db["root.dmg"].is_img3
+
+
+@pytest.mark.parametrize("doc", [
+    [],
+    {},
+    {"unrelated": 1},
+    {"p#1##llb": "text"},
+    {"p#1##llb": {"filename": ["a"], "key": "00", "iv": []}},
+    {"p#1##llb": {"filename": ["a"], "key": ["02" * 32, "03" * 32], "iv": ["01" * 16]}},
+    {"p#1##llb": {"filename": ["a"], "key": [], "iv": ["01" * 16]}},
+])
+def test_key_loading_rejects_other_shapes(tmp_path: Path, doc: object) -> None:
+    path = tmp_path / "k.json"
+    path.write_text(json.dumps(doc))
+    with pytest.raises(keys.KeyDatabaseError):
+        keys.load(path)
+
+
 def test_extract_end_to_end(tmp_path: Path) -> None:
     iv, key = b"\x11" * 16, b"\x22" * 32
     plain = b"iBoot-test" + b"\x00" * 50

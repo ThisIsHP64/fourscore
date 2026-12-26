@@ -40,10 +40,42 @@ def _hex(value: object, length: int | None, what: str) -> bytes:
     return raw
 
 
+# the wiki names images in lowercase; the tools pick these three out by their ipsw.me names
+_IMAGE_NAMES = {"devicetree": "DeviceTree", "kernelcache": "Kernelcache", "rootfs": "RootFS"}
+
+
+def _single(value: object, what: str) -> object:
+    """unwraps a wiki property, a list holding at most one value."""
+    if not isinstance(value, list):
+        raise KeyDatabaseError(f"{what} must be a list")
+    if len(value) > 1:
+        # one file cannot have two keys, and guessing would surface as a confusing parse error later
+        raise KeyDatabaseError(f"{what} has {len(value)} values")
+    return value[0] if value else None
+
+
+def _from_wiki(doc: dict[str, object]) -> list[dict[str, object]]:
+    """turns the apple wiki's key page export into the entries of the ipsw.me list.
+
+    each image is an object named "<page>#<revision>##<image>" whose properties are lists."""
+    entries: list[dict[str, object]] = []
+    for name, props in doc.items():
+        _page, sep, image = name.rpartition("##")
+        if not sep or not isinstance(props, dict):
+            raise KeyDatabaseError("key file has no keys list")
+        entry: dict[str, object] = {"image": _IMAGE_NAMES.get(image, image)}
+        for prop in ("filename", "iv", "key"):
+            entry[prop] = _single(props.get(prop, []), f"{image} {prop}")
+        entries.append(entry)
+    return entries
+
+
 def load(path: Path) -> dict[str, FirmwareKey]:
     """returns keys indexed by firmware filename."""
     doc = json.loads(path.read_text())
-    entries = doc.get("keys")
+    if not isinstance(doc, dict):
+        raise KeyDatabaseError("key file has no keys list")
+    entries = doc.get("keys") if "keys" in doc or not doc else _from_wiki(doc)
     if not isinstance(entries, list):
         raise KeyDatabaseError("key file has no keys list")
     out: dict[str, FirmwareKey] = {}

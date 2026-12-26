@@ -209,8 +209,10 @@ def to_json(node: DtNode) -> dict[str, Any]:
 
 
 def peripheral_map_markdown(root: DtNode) -> str:
+    # the board, for example N42AP, is the most specific compatible of the root
+    board = next(iter(root.strings("compatible")), "unknown board")
     lines = [
-        "# s5l8930 peripheral map (generated from DeviceTree.n90ap)",
+        f"# peripheral map of {root.string('model') or 'unknown model'} ({board}), generated from its device tree",
         "",
         "| base | size | node | compatible | irqs |",
         "|---|---|---|---|---|",
