@@ -18,7 +18,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, ramdisk, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
+               kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, ppnimg, ramdisk, rootfs, setup, sftl, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 from .devices import DEVICES, IPHONE4
 
@@ -106,7 +106,7 @@ VAR_TEMPLATE = "/private/var"
 GIB = 1 << 30
 
 
-def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
+def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
                          store: keybag.Keystore | None = None, keybagd_console: bool = False,
                          disable_autolock: bool = True,
                          springboard_env: dict[str, str] | None = None,
@@ -118,8 +118,8 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
                          data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES,
                          jailbreak_payload: jailbreak.Payload | None = None,
                          system_free_bytes: int = 0,
-                         system_files: list[str] | None = None) -> lwvm.LwvmSource:
-    """patches a copy of the root filesystem and formats a data volume from its var template.
+                         system_files: list[str] | None = None) -> tuple[Path, Path | None]:
+    """patches a copy of the root filesystem and formats a data volume from its var template. returns both images.
 
     with a jailbreak payload the system volume is rebuilt from the patched copy (the stock one
     is full) with the bootstrap on top and system_free_bytes of room for later packages."""
@@ -177,8 +177,7 @@ def _build_rootfs_source(rootfs_path: Path, data_size: int, work: Path,
             builder.add_file(guest, host.read_bytes(), mode, 0, 0)
         data_image = work / "data.hfs"
         builder.build().write(data_image)
-    return lwvm.LwvmSource(system, system_chunks=lwvm.system_chunks_for(system.stat().st_size),
-                           data_image=data_image)
+    return system, data_image
 
 
 def _build_jailbroken_system(patched: Path, work: Path, data: hfsplus_writer.VolumeBuilder,
@@ -255,7 +254,49 @@ def _parse_env(items: list[str]) -> dict[str, str]:
     return table
 
 
+def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
+                       store: keybag.Keystore | None) -> tuple[Path, Path | None]:
+    return _build_volumes(args.rootfs, data_size, work, store, args.keybagd_console,
+                          not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
+                          args.springboard_root, args.disable_daemon, args.patch_file,
+                          args.configd_quiet_without_wifi, args.data_file,
+                          shlex.split(args.boot_job) if args.boot_job else None,
+                          int(args.data_journal_mib) << 20,
+                          jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
+                          int(args.system_free_mib) << 20, args.system_file)
+
+
+def _build_ppn_image(args: argparse.Namespace) -> int:
+    """the iphone 5's flash: partition table, vfl, and an ftl holding both volumes."""
+    if args.rootfs is None or args.payload or args.jailbreak or args.no_whitening:
+        print("error: this phone's image takes --rootfs, and no --payload, --jailbreak, or --no-whitening",
+              file=sys.stderr)
+        return 1
+    data_size = 0
+    if not args.no_data_volume:
+        # the data volume fills what the system volume and the partition limits leave of the 16 gb
+        data_size = lwvm.data_partition_bytes(args.rootfs.stat().st_size)
+        if args.data_size is not None:
+            data_size = min(data_size, int(args.data_size * GIB))
+    rng = keybag.seeded_rng(args.keystore_seed) if args.keystore_seed is not None else os.urandom
+    # superblocks of an older image would be replayed over the new one, so the file starts empty
+    args.out.unlink(missing_ok=True)
+    with ppnimg.PpnImage(args.out, writable=True) as img, tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
+        ppnimg.write_partition_table(img, rng(ppnimg.SALT_BYTES))
+        sftl.write_vfl(img)
+        system, data = _volumes_from_args(args, data_size, Path(tmp), None)
+        source = lwvm.LwvmBlocks(system, data)
+        try:
+            used = sftl.write_ftl(img, source)
+        finally:
+            source.close()
+    print(f"wrote {args.out}: {used} superblocks, data volume of {data_size} bytes on a {sftl.MEDIA_BYTES} byte disk")
+    return 0
+
+
 def cmd_nand_build(args: argparse.Namespace) -> int:
+    if DEVICES[args.device].flash_format == "sftl":
+        return _build_ppn_image(args)
     with nandimg.NandImage(args.out) as img, tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         nandimg.write_boot_area(img)
         store: keybag.Keystore | None = None
@@ -267,15 +308,10 @@ def cmd_nand_build(args: argparse.Namespace) -> int:
         vsvfl.write_vfl(writer)
         source: yaftl.LpnSource
         if args.rootfs:
-            data_size = 0 if args.no_data_volume else int(args.data_size * GIB)
-            source = _build_rootfs_source(args.rootfs, data_size, Path(tmp), store, args.keybagd_console,
-                                          not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
-                                          args.springboard_root, args.disable_daemon, args.patch_file,
-                                          args.configd_quiet_without_wifi, args.data_file,
-                                          shlex.split(args.boot_job) if args.boot_job else None,
-                                          int(args.data_journal_mib) << 20,
-                                          jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
-                                          int(args.system_free_mib) << 20, args.system_file)
+            data_size = 0 if args.no_data_volume else int((1.0 if args.data_size is None else args.data_size) * GIB)
+            system, data_image = _volumes_from_args(args, data_size, Path(tmp), store)
+            source = lwvm.LwvmSource(system, system_chunks=lwvm.system_chunks_for(system.stat().st_size),
+                                     data_image=data_image)
         else:
             payload = args.payload.read_bytes() if args.payload else b""
             source = yaftl.BytesSource(payload or bytes(nandimg.PAGE_BYTES))
@@ -1038,13 +1074,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_kexts)
     p = sub.add_parser("nand-build", help="build a raw nand image for the emulator")
+    p.add_argument("--device", choices=tuple(DEVICES), default="iphone4")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--rootfs", type=Path,
                    help="raw hfs+ system image (from rootfs-extract) to serve through lwvm")
     p.add_argument("--payload", type=Path,
                    help="raw logical image served as ftl pages (default: one zero page)")
-    p.add_argument("--data-size", type=float, default=1.0,
-                   help="size of the formatted data volume in GiB (default 1, the partition is 13.4)")
+    p.add_argument("--data-size", type=float, default=None,
+                   help="size of the formatted data volume in GiB (default 1 on the iphone 4, where the partition is "
+                        "13.4, and the whole partition on the iphone 5)")
     p.add_argument("--data-journal-mib", type=int, default=hfsplus_writer.DEFAULT_JOURNAL_BYTES >> 20,
                    help="journal size of the data volume in MiB, 0 for no journal (default 8, as on the device)")
     p.add_argument("--no-data-volume", action="store_true",

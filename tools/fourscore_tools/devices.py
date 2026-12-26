@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,8 @@ class Device:
     ramdisk_empty_folders: tuple[str, ...] = ()
     # single files it leaves out
     ramdisk_missing_files: tuple[str, ...] = ()
+    # which format nand-build writes: yaftl on raw flash, or sftl on a ppn package
+    flash_format: Literal["yaftl", "sftl"] = "yaftl"
 
 
 def _tree(path: str, values: dict[str, bytes | int | str]) -> tuple[TreeValue, ...]:
@@ -353,6 +356,7 @@ IPHONE5 = Device(
     # keybagd restarts the phone into recovery mode when it cannot load the system keybag, which needs the
     # flash's effaceable storage
     ramdisk_missing_files=("/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist",),
+    flash_format="sftl",
 )
 
 # the names the command line knows the phones by

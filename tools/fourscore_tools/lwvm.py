@@ -6,14 +6,17 @@ partition. every chunk is a power of two sized slice of the logical page space.
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 import uuid
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .nandimg import PAGE_BYTES
+from .sftl import LBA_BYTES, MEDIA_BYTES
 from .yaftl import EXPORTED_PAGES
 
 LWVM_MAGIC = bytes.fromhex("6a9088cf8afd630ae351e24887e0b98b")
@@ -163,3 +166,94 @@ class LwvmSource:
         if offset >= self._size:
             return bytes(PAGE_BYTES)
         return os.pread(self._fd, PAGE_BYTES, offset).ljust(PAGE_BYTES, b"\x00")
+
+
+def data_partition_chunks(system_bytes: int, media_size: int) -> int:
+    """chunks left for the data partition once the system partition fits its image."""
+    chunks = media_size // (1 << range_shift(media_size)) - TAIL_RESERVED_CHUNKS - 1
+    left = chunks - system_chunks_for(system_bytes, media_size)
+    if left < 1:
+        raise LwvmError("media too small for the system partition and a data partition")
+    return left
+
+
+def data_partition_bytes(system_bytes: int, media_size: int = MEDIA_BYTES) -> int:
+    return data_partition_chunks(system_bytes, media_size) << range_shift(media_size)
+
+
+def _stored_runs(fd: int, size: int) -> list[tuple[int, int]]:
+    """(first block, count) of the parts of a file that are not holes."""
+    runs: list[tuple[int, int]] = []
+    at = 0
+    while at < size:
+        try:
+            start = os.lseek(fd, at, os.SEEK_DATA)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                break
+            raise
+        at = min(os.lseek(fd, start, os.SEEK_HOLE), size)
+        first, end = start // LBA_BYTES, -(-at // LBA_BYTES)
+        if runs and first <= sum(runs[-1]):
+            runs[-1] = runs[-1][0], end - runs[-1][0]
+        else:
+            runs.append((first, end - first))
+    return runs
+
+
+class LwvmBlocks:
+    """logical blocks of the iphone 5's volume: the header and its copy, a system image, and a data image.
+
+    holes of the two images stay unmapped in the ftl, so an almost empty data volume that fills the phone
+    costs only what it holds.
+    """
+
+    def __init__(self, system_image: Path, data_image: Path | None = None, media_size: int = MEDIA_BYTES) -> None:
+        chunk_blocks = (1 << range_shift(media_size)) // LBA_BYTES
+        system_size = system_image.stat().st_size
+        system_chunks = system_chunks_for(system_size, media_size)
+        data_chunks = data_partition_chunks(system_size, media_size)
+        self.header = build_header(media_size, [
+            LwvmPartition("system", GUID_SYSTEM, system_chunks),
+            LwvmPartition("data", GUID_DATA, data_chunks),
+        ])
+        # the driver keeps a second header in the last block of the first chunk
+        self._headers = (0, chunk_blocks - 1)
+        images = [(system_image, chunk_blocks, system_chunks)]
+        if data_image is not None:
+            images.append((data_image, (1 + system_chunks) * chunk_blocks, data_chunks))
+        # (first block, end, file)
+        self._files: list[tuple[int, int, int]] = []
+        self._extents = [(at, 1) for at in self._headers]
+        try:
+            for path, first, chunks in images:
+                fd = os.open(path, os.O_RDONLY)
+                size = os.fstat(fd).st_size
+                self._files.append((first, first + -(-size // LBA_BYTES), fd))
+                if size > chunks * chunk_blocks * LBA_BYTES:
+                    raise LwvmError(f"{path.name} does not fit its partition")
+                self._extents += [(first + start, count) for start, count in _stored_runs(fd, size)]
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        for _, _, fd in self._files:
+            os.close(fd)
+        self._files = []
+
+    def extents(self) -> Sequence[tuple[int, int]]:
+        return self._extents
+
+    def read(self, lba: int, count: int) -> bytes:
+        """content of any range; what no header or image covers is zeros."""
+        out = bytearray(count * LBA_BYTES)
+        for at in self._headers:
+            if lba <= at < lba + count:
+                out[(at - lba) * LBA_BYTES:(at - lba + 1) * LBA_BYTES] = self.header
+        for first, end, fd in self._files:
+            lo, hi = max(lba, first), min(lba + count, end)
+            if lo < hi:
+                data = os.pread(fd, (hi - lo) * LBA_BYTES, (lo - first) * LBA_BYTES)
+                out[(lo - lba) * LBA_BYTES:(lo - lba) * LBA_BYTES + len(data)] = data
+        return bytes(out)

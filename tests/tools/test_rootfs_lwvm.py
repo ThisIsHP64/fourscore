@@ -205,3 +205,47 @@ def test_lwvm_source_rejects_an_oversize_data_image(tmp_path: Path) -> None:
         f.truncate(862 << 24)
     with pytest.raises(lwvm.LwvmError):
         lwvm.LwvmSource(system, data_image=data)
+
+
+def _sparse(path: Path, size: int, parts: dict[int, bytes]) -> Path:
+    with path.open("wb") as f:
+        f.truncate(size)
+        for offset, blob in parts.items():
+            f.seek(offset)
+            f.write(blob)
+    return path
+
+
+def test_blocks_of_the_sixteen_gigabyte_phone(tmp_path: Path) -> None:
+    mib = 1 << 20
+    system = _sparse(tmp_path / "s", 1100 * mib, {0: b"\x01" * 4096, 1100 * mib - 4096: b"\x02" * 4096})
+    data_bytes = lwvm.data_partition_bytes(system.stat().st_size)
+    # 953 chunks of 16 mib, less the header, the tail the kernel keeps, and 69 for the system volume
+    assert data_bytes == (953 - 1 - 8 - 69) * 16 * mib
+    data = _sparse(tmp_path / "d", data_bytes, {8 * mib: b"\x03" * 8192, data_bytes - 4096: b"\x04" * 4096})
+    blocks = lwvm.LwvmBlocks(system, data)
+    try:
+        header = blocks.read(0, 1)
+        assert struct.unpack_from("<QI", header, 0x20) == (16_000_000_000, 2)
+        assert blocks.read(4095, 1) == header
+        assert blocks.read(1, 1) == bytes(4096)
+        first_data = 70 * 4096
+        assert blocks.read(4096, 1) == b"\x01" * 4096
+        assert blocks.read(first_data + 2047, 4) == bytes(4096) + b"\x03" * 8192 + bytes(4096)
+        end = first_data + data_bytes // 4096
+        assert blocks.read(end - 1, 2) == b"\x04" * 4096 + bytes(4096)
+        covered = {lba for lba, count in blocks.extents() for lba in range(lba, lba + count)}
+        assert {0, 4095, 4096, first_data + 2048, first_data + 2049, end - 1} <= covered
+        # what the two files leave as holes costs nothing
+        assert len(covered) < 1000
+    finally:
+        blocks.close()
+
+
+def test_blocks_refuse_images_that_do_not_fit(tmp_path: Path) -> None:
+    system = _sparse(tmp_path / "s", 1 << 20, {})
+    data = _sparse(tmp_path / "d", lwvm.data_partition_bytes(1 << 20) + 4096, {})
+    with pytest.raises(lwvm.LwvmError):
+        lwvm.LwvmBlocks(system, data)
+    with pytest.raises(lwvm.LwvmError):
+        lwvm.data_partition_bytes(16_000_000_000)

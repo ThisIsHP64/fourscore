@@ -125,6 +125,16 @@ superblock that was open when the context was written may have been closed since
 from the LBA metadata, since one summary entry can cover both sides. The driver does not write a context when the phone halts,
 and wrote one after about 100 superblocks, so replay is the normal case.
 
+## Volumes
+
+The exported disk carries the same LwVM header as the iPhone 4's, with a second copy in the last LBA of the first chunk. A
+chunk is 16 MiB. `nand-build --device iphone5` gives the system volume the chunks it needs and the data volume all the others
+but the last 8, which the kernel keeps free on the iPhone 4. With the stock system volume that is a data volume of
+14,159,970,304 bytes on a disk of 16,000,000,000.
+
+The kernel needs no patch: with `rd=disk0s1` and the same `root-matching` as on the iPhone 4 it mounts `disk0s1s1` read only,
+and launchd mounts `disk0s1s2` at `/private/var`.
+
 ## Differences from the leads
 
 OrchardLinux describes iOS 8.4.1 media from an iPad mini. On 7.0.6 and this package:
