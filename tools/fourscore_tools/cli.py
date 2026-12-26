@@ -18,7 +18,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
-               kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
+               kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, ramdisk, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
 from .devices import DEVICES, IPHONE4
 
@@ -338,12 +338,26 @@ def cmd_kernel_prep(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
     drop = () if args.keep_all_hardware else tuple(p for p in device.absent_hardware if p not in args.keep_node)
-    cfg = kernelboot.BootConfig(device=device, command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
+    ramdisk_image = None if args.ramdisk is None else args.ramdisk.read_bytes()
+    bootargs = args.bootargs
+    if bootargs is None:
+        bootargs = kernelboot.DEFAULT_COMMAND_LINE if ramdisk_image is None else kernelboot.RAMDISK_COMMAND_LINE
+    cfg = kernelboot.BootConfig(device=device, command_line=bootargs, ramdisk=ramdisk_image, ecid=args.ecid, serial_number=args.serial,
                                 wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo,
                                 drop_nodes=drop, random_seed=secrets.token_bytes(kernelboot.RANDOM_SEED_BYTES))
     bundle = kernelboot.build_bundle(kernel, tree, cfg)
     args.out.write_bytes(bundle.serialize())
     print(f"entry 0x{bundle.entry:08x} r0 0x{bundle.r0:08x}, {len(bundle.segments)} segments, wrote {args.out}")
+    return 0
+
+
+def cmd_ramdisk_build(args: argparse.Namespace) -> int:
+    """writes the trimmed system volume that kernel-prep --ramdisk puts in memory."""
+    device = DEVICES[args.device]
+    with hfsplus.Volume(str(args.rootfs)) as vol:
+        image = ramdisk.build(vol, device, args.free_mib * ramdisk.MIB)
+    image.write(args.out)
+    print(f"{image.size // ramdisk.MIB} MiB volume, wrote {args.out}")
     return 0
 
 
@@ -363,6 +377,9 @@ def cmd_kernel_patch(args: argparse.Namespace) -> int:
     if args.vxd_decoder_context:
         kernel = kernelpatch.patch_vxd_decoder_context(kernel)
         applied.append("vxd-decoder-context")
+    if args.root_remount_rw:
+        kernel = kernelpatch.patch_root_remount_rw(kernel)
+        applied.append("root-remount-rw")
     if not applied:
         print("error: no patch selected", file=sys.stderr)
         return 1
@@ -1084,7 +1101,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernel", type=Path, required=True, help="decompressed kernelcache mach-o")
     p.add_argument("--devicetree", type=Path, required=True, help="decrypted DeviceTree payload")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--bootargs", default=kernelboot.DEFAULT_COMMAND_LINE)
+    p.add_argument("--bootargs", default=None, help="kernel command line (default roots from disk0s1, or md0 with --ramdisk)")
+    p.add_argument("--ramdisk", type=Path, default=None, help="root filesystem image from ramdisk-build")
     p.add_argument("--ecid", type=lambda s: int(s, 0), default=kernelboot.BootConfig.ecid)
     p.add_argument("--serial", default=kernelboot.BootConfig.serial_number)
     p.add_argument("--wifi-mac", type=_mac_address, default=kernelboot.DEFAULT_WIFI_MAC,
@@ -1100,6 +1118,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-video", action="store_true",
                    help="leave the boot_args video block empty so the kernel console stays serial only")
     p.set_defaults(func=cmd_kernel_prep)
+
+    p = sub.add_parser("ramdisk-build", help="build a trimmed system volume that boots from memory")
+    p.add_argument("--device", choices=[name for name, d in DEVICES.items() if d.ramdisk_empty_folders], default="iphone5")
+    p.add_argument("--rootfs", type=Path, required=True, help="hfs+ image from rootfs-extract")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--free-mib", type=int, default=ramdisk.DEFAULT_FREE_BYTES // ramdisk.MIB,
+                   help="free space left for the guest to write")
+    p.set_defaults(func=cmd_ramdisk_build)
     p = sub.add_parser("kernel-patch", help="apply offset preserving static patches to a decompressed kernelcache")
     p.add_argument("--kernel", type=Path, required=True, help="decompressed kernelcache mach-o")
     p.add_argument("--out", type=Path, required=True)
@@ -1113,6 +1139,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vxd-decoder-context", action="store_true",
                    help="pass the kernel's video decoder object to the emulated vxd375 "
                         "so it can read the stream's parameter sets")
+    p.add_argument("--root-remount-rw", action="store_true",
+                   help="let launchd remount the root volume read-write, for an iphone 5 root on a ram disk")
     p.set_defaults(func=cmd_kernel_patch)
     p = sub.add_parser("trace", help="log registers at guest addresses through qemu's gdb stub (-s -S)")
     p.add_argument("--port", type=int, default=1234)

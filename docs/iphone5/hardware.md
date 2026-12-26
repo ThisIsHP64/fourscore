@@ -10,7 +10,7 @@ show is under "Confirmed on 7.0.6" below. The sections after it come from the Or
 firmware and, for some drivers, ran it on a real iPhone5,2. Where a line there is not repeated in the confirmed section,
 it is still a lead.
 
-Stage 1 is under way: the kernel boots in the emulator up to looking for its root filesystem (`kernel-boot.md`). What the
+Stage 1 is done: the kernel boots in the emulator and launchd runs its daemons from a RAM disk (`kernel-boot.md`). What the
 models were built from is under "Read for the models".
 
 Source files, relative to `reference/orchard-linux`:
@@ -62,8 +62,7 @@ or The Apple Wiki layout.
 - A RAM disk root is supported: `IOFindBSDRoot` (0x8009ec44) reads `RAMDisk` from `/chosen/memory-map` at 0x8009f05e, and
   `secure-root-prefix` is `md`.
 - The root filesystem is 1.67 GB, more than the phone's dram, so it cannot be the RAM disk as it is. The largest file is
-  the 310 MB shared cache. Stage 1 needs a trimmed copy; the 9.5 MB restore ramdisk, which has its own launchd, can stand
-  in for the first mounts.
+  the 310 MB shared cache. Stage 1 uses a trimmed copy, see `kernel-boot.md`.
 
 ### CP15 on Swift
 

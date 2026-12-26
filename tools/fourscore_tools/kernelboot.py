@@ -26,6 +26,7 @@ COMMAND_LINE_BYTES = 256
 # which is what lets patched system binaries run without touching the kernelcache
 CODE_SIGNING_ARGS = "cs_enforcement_disable=1 amfi_get_out_of_my_way=1"
 DEFAULT_COMMAND_LINE = "-v serial=3 debug=0x14e rd=disk0s1 " + CODE_SIGNING_ARGS
+RAMDISK_COMMAND_LINE = "-v serial=3 debug=0x14e rd=md0 " + CODE_SIGNING_ARGS
 # partition id 1 is the system volume of the lwvm layout
 ROOT_MATCHING = ("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
                  "<dict><key>Partition ID</key><integer>1</integer></dict></dict>")
@@ -68,6 +69,8 @@ class BootConfig:
     drop_nodes: tuple[str, ...] = ()
     # fills /chosen random-seed on the trees that have one; zeros when absent, which keeps a bundle reproducible
     random_seed: bytes | None = None
+    # a volume the kernel sees as /dev/md0
+    ramdisk: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -321,16 +324,28 @@ def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig
 
     drop_devicetree_nodes(devicetree, cfg.drop_nodes)
     patch_devicetree(devicetree, cfg)
-    dt_addr = align_up(kernel_end, PAGE)
+    ramdisk_addr = align_up(kernel_end, PAGE)
+    ramdisk_len = 0
+    if cfg.ramdisk is not None:
+        # the memory device counts whole pages
+        if not cfg.ramdisk or len(cfg.ramdisk) % PAGE:
+            raise KernelBootError("the ram disk must be a whole number of pages")
+        ramdisk_len = len(cfg.ramdisk)
+        segments.append(BundleSegment(ramdisk_addr, cfg.ramdisk))
+    # everything below topOfKernelData stays mapped, so the ram disk goes under it with the rest
+    dt_addr = ramdisk_addr + ramdisk_len
     # the memory map values are fixed size, so a first pass gives the final tree length
     regions = {"Kernel": (kernel_base, kernel_end - kernel_base), "DeviceTree": (dt_addr, 0),
                "BootArgs": (0, BOOT_ARGS_BYTES)}
+    if ramdisk_len:
+        regions["RAMDisk"] = (ramdisk_addr, ramdisk_len)
     _set_memory_map(devicetree, regions)
     dt_len = len(serialize(devicetree))
     args_addr = align_up(dt_addr + dt_len, PAGE)
     top = align_up(args_addr + BOOT_ARGS_BYTES, TTB_ALIGN)
     if top + 0x10000 > dram_end:
-        raise KernelBootError("no room for the kernel page tables")
+        raise KernelBootError("no room for the kernel page tables" if not ramdisk_len else
+                              "the ram disk does not fit in dram")
     _set_memory_map(devicetree, {"DeviceTree": (dt_addr, dt_len), "BootArgs": (args_addr, BOOT_ARGS_BYTES)})
     dt_blob = serialize(devicetree)
     assert len(dt_blob) == dt_len

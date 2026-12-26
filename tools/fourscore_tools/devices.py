@@ -99,9 +99,15 @@ class Device:
     # kernel-patch flags every phone needs, and the ones only the jailbreak adds
     kernel_patches: tuple[str, ...]
     jailbreak_kernel_patches: tuple[str, ...]
+    # the kernel-patch flags a root on a ram disk needs on top
+    ramdisk_kernel_patches: tuple[str, ...]
     # nand-build --patch-file arguments
     file_patches: tuple[str, ...]
     symbols: KernelSymbols
+    # folders whose contents a ram disk root leaves out, because the whole system volume does not fit in dram
+    ramdisk_empty_folders: tuple[str, ...] = ()
+    # single files it leaves out
+    ramdisk_missing_files: tuple[str, ...] = ()
 
 
 def _tree(path: str, values: dict[str, bytes | int | str]) -> tuple[TreeValue, ...]:
@@ -205,6 +211,7 @@ IPHONE4 = Device(
     # parameter sets
     kernel_patches=("--scheme-match-category", "--disable-idle-sleep", "--vxd-decoder-context"),
     jailbreak_kernel_patches=("--sandbox-allow-all",),
+    ramdisk_kernel_patches=(),
     file_patches=(
         # activation skips the albert server check, which the emulated phone can never reach
         "/usr/libexec/lockdownd:b956:3ff471af:00bf00bf",
@@ -271,7 +278,16 @@ IPHONE5 = Device(
             .ljust(_IPHONE5_VOLTAGE_STATES_BYTES, b"\x00")}),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
-    absent_hardware=(),
+    # the baseband, bluetooth, and the camera are not planned. commcenter panics the kernel when it opens the
+    # baseband driver without a chip behind it
+    absent_hardware=(
+        "/baseband",
+        "/arm-io/usb-complex/usb-ehci/hsic-baseband",
+        "/arm-io/i2s1/audio-baseband-voice",
+        "/arm-io/uart3/bluetooth",
+        "/arm-io/i2s2/audio-bluetooth",
+        "/arm-io/isp",
+    ),
     firmware=Firmware(
         ipsw_name="iPhone5,2_7.0.6_11B651_Restore.ipsw",
         ipsw_sha1="5d053695d6423943f17a91efbdc17ca39df12c3b",
@@ -281,8 +297,44 @@ IPHONE5 = Device(
     ),
     kernel_patches=(),
     jailbreak_kernel_patches=(),
+    ramdisk_kernel_patches=("--root-remount-rw",),
     file_patches=(),
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
+    # apps, media, fonts, language data, and resources of frameworks only apps use; nothing that starts before
+    # the home screen reads them. framework code is in the shared cache, so it is not affected
+    ramdisk_empty_folders=(
+        "/Applications",
+        "/Library/Ringtones",
+        "/Library/Wallpaper",
+        "/System/Library/AccessibilityBundles",
+        "/System/Library/Assistant",
+        "/System/Library/Audio/UISounds",
+        "/System/Library/CoreServices/VoiceOverTouch.app",
+        "/System/Library/Fonts/Cache",
+        "/System/Library/LinguisticData",
+        "/System/Library/PreinstalledAssets",
+        "/System/Library/PreferenceBundles",
+        "/System/Library/PrivateFrameworks/AirPortAssistant.framework",
+        "/System/Library/PrivateFrameworks/CoreHandwriting.framework",
+        "/System/Library/PrivateFrameworks/DataDetectorsCore.framework",
+        "/System/Library/PrivateFrameworks/FaceCore.framework",
+        "/System/Library/PrivateFrameworks/GeoServices.framework",
+        "/System/Library/PrivateFrameworks/OpenCL.framework",
+        "/System/Library/PrivateFrameworks/ProofReader.framework",
+        "/System/Library/PrivateFrameworks/SportsWorkout.framework",
+        "/System/Library/PrivateFrameworks/VoiceServices.framework",
+        "/System/Library/PrivateFrameworks/Weather.framework",
+        "/System/Library/PrivateFrameworks/iWorkImport.framework",
+        "/System/Library/ScreenReader",
+        "/System/Library/TextInput",
+        "/private/var/mobile/Library/PreinstalledAssets",
+        "/usr/share/mecabra",
+        "/usr/share/tokenizer",
+        "/usr/standalone/update",
+    ),
+    # keybagd restarts the phone into recovery mode when it cannot load the system keybag, which needs the
+    # flash's effaceable storage
+    ramdisk_missing_files=("/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist",),
 )
 
 # the names the command line knows the phones by

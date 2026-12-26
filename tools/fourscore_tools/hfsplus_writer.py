@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import struct
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -537,8 +538,10 @@ COPY_SKIP_ROOT_NAMES = frozenset({hfsplus.PRIVATE_DATA_DIR, hfsplus.PRIVATE_DIR_
                                   ".journal", ".journal_info_block"})
 
 
-def copy_volume(builder: VolumeBuilder, src: hfsplus.Volume) -> int:
+def copy_volume(builder: VolumeBuilder, src: hfsplus.Volume, leave_out: Callable[[str], bool] = lambda _path: False) -> int:
     """replays a whole volume, decompressing files and turning hard links into copies.
+
+    paths leave_out accepts are not copied; it has to accept everything below a folder it accepts.
 
     extended attributes are not carried over (the builder has no attributes tree); on the
     5.1.1 root filesystem that drops decmpfs, which is undone here, and two security acls.
@@ -551,10 +554,14 @@ def copy_volume(builder: VolumeBuilder, src: hfsplus.Volume) -> int:
         if child.name in COPY_SKIP_ROOT_NAMES:
             continue
         path = f"/{child.name}"
+        if leave_out(path):
+            continue
         _copy_entry(builder, src, path, child)
         count += 1
         if child.is_dir:
             for sub_path, entry in src.walk(child, path):
+                if leave_out(sub_path):
+                    continue
                 _copy_entry(builder, src, sub_path, entry)
                 count += 1
     return count

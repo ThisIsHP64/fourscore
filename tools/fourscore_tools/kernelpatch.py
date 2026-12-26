@@ -152,3 +152,27 @@ def patch_vxd_decoder_context(kernel: bytes) -> bytes:
     if len(patched) != len(kernel):
         raise KernelPatchError("patched image changed size")
     return patched
+
+
+# mount_common in the 7.0.6 kernel turns every mount over the root volume into an update and answers EPERM
+# unless it is read only (vma 0x80132e98). the match runs from the load of the root's mount to that branch:
+# ldr.w r0,[r6,#0x84] ; ldrb.w r0,[r0,#0x3d] ; tst.w r0,#0x40 ; beq ; bic r5,r4,#0x10000 ; tst.w r4,#0x20 ;
+# mov.w sl,#1 ; it eq ; orreq r5,r4,#0x10000 ; tst.w r5,#1
+ROOT_REMOUNT_CHECK = bytes.fromhex(
+    "d6f8840090f83d0010f0400f0fd0" "24f4803514f0200f" "4ff0010a08bf44f4803515f0010f")
+# beq.w to the error return
+ROOT_REMOUNT_REFUSE = bytes.fromhex("01f02680")
+NOP_W = bytes.fromhex("aff30080")
+
+
+def patch_root_remount_rw(kernel: bytes) -> bytes:
+    """lets launchd remount the root volume read-write.
+
+    a root on a ram disk holds /private/var too, because the kernel takes only one ram disk from the device
+    tree. on flash /private/var is a volume of its own and the check can stay.
+    """
+    target = ROOT_REMOUNT_CHECK + ROOT_REMOUNT_REFUSE
+    if kernel.count(target) != 1:
+        raise KernelPatchError(f"expected exactly one root remount check, found {kernel.count(target)}")
+    pos = kernel.index(target) + len(ROOT_REMOUNT_CHECK)
+    return bytes(kernel[:pos]) + NOP_W + bytes(kernel[pos + len(NOP_W):])

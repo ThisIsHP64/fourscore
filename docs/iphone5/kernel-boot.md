@@ -11,6 +11,17 @@ fourscore-tools kernel-prep --device iphone5 ...
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -display none -serial file:uart.log -d guest_errors,unimp
 ```
 
+With a root filesystem in memory, which is how launchd runs until the flash is emulated:
+
+```
+fourscore-tools ramdisk-build --rootfs rootfs.hfs --out ramdisk.hfs
+fourscore-tools kernel-patch --kernel <kernelcache> --out kernel-md0.macho --root-remount-rw
+fourscore-tools kernel-prep --device iphone5 --kernel kernel-md0.macho --ramdisk ramdisk.hfs ...
+fourscore-tools ps --kernproc 0x8038e1d8
+```
+
+The last one lists the processes of a running phone, when qemu was started with `-s`.
+
 The console is UART6, which the board connects to the first `-serial`. `-d unimp` lists every access to a block that has
 no model, with the pc that made it.
 
@@ -25,6 +36,41 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 2, 2026-12-26: launchd and its daemons, from a RAM disk
+
+Stage 1 step 6. The kernel mounts `/dev/md0` as its root, launchd starts, and more than 50 processes run, SpringBoard,
+backboardd, and lockdownd among them. SpringBoard has no display to draw on yet.
+
+### The RAM disk
+
+- `ramdisk-build` copies the system volume and leaves out what the profile names (`ramdisk_empty_folders`,
+  `ramdisk_missing_files` in `devices.py`) and every language but English. That is 586 MiB with 32 MiB free, of 1 GiB of
+  dram. The copy is larger than its share of the original because it is not compressed.
+- The bundle places it between the kernel and the device tree and names its physical address in `/chosen/memory-map`
+  `RAMDisk`. The kernel converts the address itself (0x8009f084) and needs whole pages.
+- It holds `/private/var` too, since the kernel takes one RAM disk only. Everything written is lost at the end of a run.
+
+### What stopped the boot, in order
+
+1. **Read-only root.** `mount_common` refuses any mount over the root volume that is not read-only (0x80132e98 to
+   0x80132ebc), and launchctl shuts the phone down when `mount_hfs` fails. `--root-remount-rw` removes the branch. The
+   flash image will have a separate data volume and does not need it.
+2. **Keybag.** `keybagd` cannot load the system keybag, prints `FATAL KEYBAG ERROR: kb_load`, and reboots into recovery
+   mode. The keybag needs the flash's effaceable storage, so its job is left out until Stage 2.
+3. **Baseband.** CommCenter opens the baseband driver, which reads through a null pointer at 0x80afd130 and panics. The
+   nodes of the baseband, Bluetooth, and the camera are now removed from the tree, as on the iPhone 4.
+
+### Checked
+
+- Three boots of 120 s: each had the root mounted, launchd started, and 59 processes at 108 s, with no panic or restart.
+- In a fourth boot, both cores were idling at 0x8001f1b0 at 45 s.
+- The iPhone 4: its bundle is byte identical, all device and unit tests pass, and the base image boots to its lock screen.
+
+### Known noise
+
+- `GetMasterBlock: Error 16 opening /dev/md0`: fsck finds the root already mounted, and the boot goes on.
+- `AppleKeyStore: operation failed (... sel: 7 ret: e00002bc)`: daemons asking for keys without a keybag.
 
 ## Session 1, 2026-12-26: from entry to "Still waiting for root device"
 
