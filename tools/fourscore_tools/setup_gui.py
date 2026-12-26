@@ -149,7 +149,7 @@ def search_dirs() -> list[Path]:
 
 def find_ipsw(dirs: list[Path]) -> Path | None:
     for d in dirs:
-        candidate = d / setup.IPSW_NAME
+        candidate = d / setup.DEVICE.firmware.ipsw_name
         if candidate.is_file():
             return candidate
     return None
@@ -407,7 +407,7 @@ class SetupModel:
             chosen = self.rows[PAYLOAD].path
             assert chosen is not None
             payload = setup.resolve_payload(chosen)
-        return setup.SetupInputs(ipsw.path, keys.path, payload, setup.IPSW_SHA1,
+        return setup.SetupInputs(ipsw.path, keys.path, payload, setup.DEVICE.firmware.ipsw_sha1,
                                  location=self.chosen_location(), set_location=True)
 
     # the app menu entry
@@ -543,7 +543,7 @@ def _format(loc: location.Location) -> str:
 
 ROW_TEXT = {
     IPSW: ("Firmware", "Fourscore builds the phone from Apple's iOS 5.1.1 restore image for the "
-                       f"iPhone 4 (GSM), {setup.IPSW_NAME}.", "Get it from ipsw.me", IPSW_PAGE),
+                       f"iPhone 4 (GSM), {setup.DEVICE.firmware.ipsw_name}.", "Get it from ipsw.me", IPSW_PAGE),
     KEYS: ("Firmware Keys", "The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
                             "save the page, for example as keys.json.", "Get the keys from ipsw.me", KEYS_URL),
     PAYLOAD: ("g1lbertJB", "A copy of the g1lbertJB repository holds the jailbreak bootstrap.",

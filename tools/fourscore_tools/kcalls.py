@@ -16,11 +16,10 @@ from collections import Counter
 from collections.abc import Callable
 from typing import TextIO
 
+from .devices import IPHONE4
 from .gdbtrace import LR, RspClient
 from .kernelps import MemoryReader, Proc, THREAD_TASK, TPIDRPRW_REGNUMS, _u32, walk_procs
 
-# address of IOUserClient::externalMethod in the 9b208 n90 kernelcache (symtab entry)
-EXTERNAL_METHOD_ADDR = 0x80234B50
 # vtable slot of getMetaClass counted from the object's vptr (symbol offset 9, minus the two header words)
 GET_METACLASS_OFFSET = 7 * 4
 # ldr r0, [pc, #0] ; bx lr
@@ -121,7 +120,7 @@ def current_thread(read_register: Callable[[int], int]) -> int | None:
 
 
 def run(client: RspClient, kernproc_addr: int, seconds: float, out: TextIO | None = None,
-        addr: int = EXTERNAL_METHOD_ADDR) -> CallTable:
+        addr: int = IPHONE4.symbols.external_method) -> CallTable:
     """breaks on externalMethod for the given time, then stops the guest cleanly and detaches."""
     table = CallTable()
     resolver = ProcResolver(client.read_memory, kernproc_addr)

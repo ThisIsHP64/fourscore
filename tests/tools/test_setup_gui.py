@@ -7,12 +7,14 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
 from fourscore_tools import cli, jailbreak, launch, paths, setup, setup_gui
+from fourscore_tools.devices import IPHONE4
 
 PLENTY = 1 << 40
 
@@ -42,10 +44,11 @@ def _payload(root: Path) -> Path:
 def downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     d = tmp_path / "Downloads"
     d.mkdir()
-    ipsw = d / setup.IPSW_NAME
+    ipsw = d / IPHONE4.firmware.ipsw_name
     ipsw.write_bytes(b"stand in firmware")
     # a test file cannot carry the real hash, so the expected value follows the stand in
-    monkeypatch.setattr(setup, "IPSW_SHA1", hashlib.sha1(ipsw.read_bytes()).hexdigest())
+    firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(ipsw.read_bytes()).hexdigest())
+    monkeypatch.setattr(setup, "DEVICE", replace(IPHONE4, firmware=firmware))
     (d / "notes.json").write_text('{"not": "keys"}')
     _keys_file(d / "keys.json")
     _payload(d / "g1lbertJB-main")
@@ -94,7 +97,7 @@ def test_finders_pick_valid_files(downloads: Path, tmp_path: Path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()
     dirs = [empty, downloads]
-    assert setup_gui.find_ipsw(dirs) == downloads / setup.IPSW_NAME
+    assert setup_gui.find_ipsw(dirs) == downloads / IPHONE4.firmware.ipsw_name
     assert setup_gui.find_keys(dirs) == downloads / "keys.json"
     assert setup_gui.find_payload(dirs) == downloads / "g1lbertJB-main"
     assert setup_gui.find_ipsw([empty]) is None
@@ -111,7 +114,7 @@ def test_prefill_finds_and_checks_everything(downloads: Path, tmp_path: Path) ->
     assert all(r.state is setup_gui.RowState.OK for r in model.rows.values())
     assert model.cydia and model.ready() and not model.existing()
     got = model.inputs()
-    assert got.ipsw == downloads / setup.IPSW_NAME and got.keys == downloads / "keys.json"
+    assert got.ipsw == downloads / IPHONE4.firmware.ipsw_name and got.keys == downloads / "keys.json"
     assert got.payload == downloads / "g1lbertJB-main" / "payload"
 
 
@@ -154,7 +157,7 @@ def test_newer_ipsw_choice_wins_over_a_slow_older_check(downloads: Path, tmp_pat
     monkeypatch.setattr(setup, "check_ipsw", slow)
     model = _model(tmp_path / "home")
     model.choose(setup_gui.IPSW, wrong)
-    model.choose(setup_gui.IPSW, downloads / setup.IPSW_NAME)
+    model.choose(setup_gui.IPSW, downloads / IPHONE4.firmware.ipsw_name)
     gate.set()
     _settle(model)
     assert model.rows[setup_gui.IPSW].state is setup_gui.RowState.OK
@@ -162,7 +165,7 @@ def test_newer_ipsw_choice_wins_over_a_slow_older_check(downloads: Path, tmp_pat
 
 def test_cydia_row_only_counts_when_ticked(downloads: Path, tmp_path: Path) -> None:
     model = _model(tmp_path / "home")
-    model.choose(setup_gui.IPSW, downloads / setup.IPSW_NAME)
+    model.choose(setup_gui.IPSW, downloads / IPHONE4.firmware.ipsw_name)
     model.choose(setup_gui.KEYS, downloads / "keys.json")
     _settle(model)
     assert model.ready() and model.inputs().payload is None

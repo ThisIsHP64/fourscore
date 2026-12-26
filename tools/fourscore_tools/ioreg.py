@@ -22,11 +22,10 @@ import struct
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+from .devices import IPHONE4
 from .kcalls import class_name
 from .kernelps import MemoryReader
 
-# the gRegistryRoot pointer of the 9b208 n90 kernelcache (literal of getRegistryRoot at 0x80207848)
-REGISTRY_ROOT_PTR = 0x8031A254
 ENTRY_REGISTRY_TABLE = 0x0C
 ENTRY_PROPERTY_TABLE = 0x10
 COLLECTION_ITEMS = 0x10
@@ -223,7 +222,7 @@ def walk(read: MemoryReader, root: int, plane: str = "IOService", with_propertie
     return visit(root, 0)
 
 
-def registry_root(read: MemoryReader, pointer: int = REGISTRY_ROOT_PTR) -> int:
+def registry_root(read: MemoryReader, pointer: int = IPHONE4.symbols.registry_root) -> int:
     root = _u32(read, pointer)
     if not root:
         raise RuntimeError(f"gRegistryRoot at {pointer:08x} is unreadable or not set yet")

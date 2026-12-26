@@ -21,8 +21,8 @@ import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 
-# address of the kernproc pointer in the 9b208 n90 kernelcache (symtab entry _kernproc)
-KERNPROC_ADDR = 0x802F44E8
+from .devices import IPHONE4
+
 PROC_LE_PREV = 4
 PROC_PID = 8
 PROC_TASK = 12
@@ -87,7 +87,7 @@ def _name(blob: bytes, off: int) -> str:
     return blob[off:off + COMM_LEN].split(b"\0", 1)[0].decode("ascii", "replace")
 
 
-def walk_procs(read: MemoryReader, kernproc_addr: int = KERNPROC_ADDR) -> list[Proc]:
+def walk_procs(read: MemoryReader, kernproc_addr: int = IPHONE4.symbols.kernproc) -> list[Proc]:
     """returns every process, oldest first (kernel_task first)."""
     proc0_addr = _u32(_read_exact(read, kernproc_addr, 4), 0)
     proc0 = _read_exact(read, proc0_addr, PROC_SCAN)
@@ -187,9 +187,6 @@ def diff_procs(old: dict[int, Proc], new: dict[int, Proc]) -> list[tuple[str, Pr
     return events
 
 
-# the kernel's exit1 (symtab neighbour _ctl_name_by_id+0x305a, found by the store that sets P_LEXIT in p_lflag):
-# at this instruction r4 is the proc and r6 the wait status the process exits with
-EXIT1_ADDR = 0x8019EA4A
 SIGNAL_NAMES = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL", 5: "SIGTRAP", 6: "SIGABRT", 7: "SIGEMT",
                 8: "SIGFPE", 9: "SIGKILL", 10: "SIGBUS", 11: "SIGSEGV", 12: "SIGSYS", 13: "SIGPIPE",
                 14: "SIGALRM", 15: "SIGTERM"}
@@ -347,7 +344,7 @@ def describe_user_state(kernel_read: MemoryReader, thread_addr: int, user_read: 
 class ExitDecoder:
     """names the process that is about to exit, the p_comm offset is learned from proc0 once."""
 
-    def __init__(self, read: MemoryReader, kernproc_addr: int = KERNPROC_ADDR) -> None:
+    def __init__(self, read: MemoryReader, kernproc_addr: int = IPHONE4.symbols.kernproc) -> None:
         proc0 = _u32(_read_exact(read, kernproc_addr, 4), 0)
         self.name_off = find_name_offset(_read_exact(read, proc0, PROC_SCAN))
 

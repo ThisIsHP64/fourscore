@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
                kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, rootfs, setup, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
+from .devices import IPHONE4
 
 
 def _ipsw_members(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -323,19 +324,20 @@ def _mac_address(text: str) -> bytes:
 
 def cmd_kernel_prep(args: argparse.Namespace) -> int:
     """writes the boot bundle the emulator loads to start the kernel without iboot."""
+    device = IPHONE4
     kernel = macho.MachO.parse(args.kernel.read_bytes())
     tree = devicetree.parse(args.devicetree.read_bytes())
     logo = None
     if args.logo is not None:
         image = bootlogo.parse_ibootim(args.logo.read_bytes())
-        logo = bootlogo.render_framebuffer(image, kernelboot.PANEL_WIDTH, kernelboot.PANEL_HEIGHT)
-    unknown = [path for path in args.keep_node if path not in kernelboot.ABSENT_HARDWARE]
+        logo = bootlogo.render_framebuffer(image, device.panel.width, device.panel.height)
+    unknown = [path for path in args.keep_node if path not in device.absent_hardware]
     if unknown:
-        print(f"error: --keep-node takes one of {', '.join(kernelboot.ABSENT_HARDWARE)}, not {', '.join(unknown)}",
+        print(f"error: --keep-node takes one of {', '.join(device.absent_hardware)}, not {', '.join(unknown)}",
               file=sys.stderr)
         return 1
-    drop = () if args.keep_all_hardware else tuple(p for p in kernelboot.ABSENT_HARDWARE if p not in args.keep_node)
-    cfg = kernelboot.BootConfig(command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
+    drop = () if args.keep_all_hardware else tuple(p for p in device.absent_hardware if p not in args.keep_node)
+    cfg = kernelboot.BootConfig(device=device, command_line=args.bootargs, ecid=args.ecid, serial_number=args.serial,
                                 wifi_mac=args.wifi_mac, pointers_virtual=not args.physical_dt_pointer, video=not args.no_video, logo=logo,
                                 drop_nodes=drop)
     bundle = kernelboot.build_bundle(kernel, tree, cfg)
@@ -1118,7 +1120,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_trace)
     p = sub.add_parser("ps", help="list guest processes through qemu's gdb stub (-s, the guest keeps running)")
     p.add_argument("--port", type=int, default=1234)
-    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR,
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc,
                    help="hex address of the kernproc pointer (default: 9b208 n90 kernelcache)")
     p.add_argument("--threads", action="store_true", help="also list the mach threads of each process with their wait state")
     p.add_argument("--pid", type=int, default=None, help="only this pid (a full thread dump of kernel_task is slow)")
@@ -1132,23 +1134,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pid", type=int, required=True)
     p.add_argument("--tid", type=lambda v: int(v, 16), default=None, help="hex tid, default: every thread without a continuation")
     p.add_argument("--raw", action="store_true", help="list every stack word that looks like code, stale ones included")
-    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_kstack)
     p = sub.add_parser("exits", help="log process exits and their wait status (qemu -s, the guest keeps running)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--max-hits", type=int, default=40)
-    p.add_argument("--exit1", type=lambda v: int(v, 16), default=kernelps.EXIT1_ADDR,
+    p.add_argument("--exit1", type=lambda v: int(v, 16), default=IPHONE4.symbols.exit1,
                    help="hex address of the P_LEXIT store in exit1 (default: 9b208 n90 kernelcache)")
-    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_exits)
     p = sub.add_parser("kcalls", help="count iokit user client calls per process, class and selector (qemu -s)")
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=60.0)
     p.add_argument("--out", type=Path, default=None, help="also log every call to this file")
-    p.add_argument("--addr", type=lambda v: int(v, 16), default=kcalls.EXTERNAL_METHOD_ADDR,
+    p.add_argument("--addr", type=lambda v: int(v, 16), default=IPHONE4.symbols.external_method,
                    help="hex address of IOUserClient::externalMethod (default: 9b208 n90 kernelcache)")
-    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_kcalls)
     p = sub.add_parser("dyld", help="symbols, disassembly and slide of the guest armv7 dyld shared cache")
     p.add_argument("--cache", type=Path, required=True, help="dyld_shared_cache_armv7 (extracted when missing)")
@@ -1178,7 +1180,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plane", default="IOService", help="registry plane (IOService, IODeviceTree, IOPower)")
     p.add_argument("--match", default=None, help="only entries whose class or name contains this, with subtrees")
     p.add_argument("-l", "--properties", action="store_true", help="also print properties")
-    p.add_argument("--root-ptr", type=lambda v: int(v, 16), default=ioreg.REGISTRY_ROOT_PTR,
+    p.add_argument("--root-ptr", type=lambda v: int(v, 16), default=IPHONE4.symbols.registry_root,
                    help="hex address of the gRegistryRoot pointer (default: 9b208 n90 kernelcache)")
     p.set_defaults(func=cmd_ioreg)
     p = sub.add_parser("sgx-dump", help="decode an sgx535 packet capture (-global s5l8930-sgx535.dump=FILE)")
@@ -1224,7 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=1234)
     p.add_argument("--seconds", type=float, default=300.0)
     p.add_argument("--interval", type=float, default=0.3)
-    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=kernelps.KERNPROC_ADDR)
+    p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_watch)
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
     p.add_argument("--base", default=str(launch.DEFAULT_BASE),
@@ -1276,7 +1278,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("setup", help="build the phone from your ipsw and key file (run this once before run); "
                        "opens the setup window unless --ipsw and --keys are given")
-    p.add_argument("--ipsw", type=Path, default=None, help=f"path to {setup.IPSW_NAME}")
+    p.add_argument("--ipsw", type=Path, default=None, help=f"path to {setup.DEVICE.firmware.ipsw_name}")
     p.add_argument("--keys", type=Path, default=None,
                    help="firmware key list for iPhone3,1 build 9B208 as json (the ipsw.me keys api format)")
     p.add_argument("--jailbreak", type=Path, default=None, metavar="G1LBERTJB_DIR",

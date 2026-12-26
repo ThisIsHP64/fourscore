@@ -19,6 +19,7 @@ from typing import Callable, Iterator
 from contextlib import contextmanager
 
 from . import kernelboot, paths
+from .devices import IPHONE4, Device
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
@@ -167,6 +168,7 @@ def ensure_state_image(base: Path, state_dir: Path, reset: bool = False,
 
 @dataclass
 class LaunchConfig:
+    device: Device = IPHONE4
     qemu: Path = DEFAULT_QEMU
     bundle: Path = DEFAULT_BUNDLE
     nand: Path = DEFAULT_BASE
@@ -290,7 +292,7 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         display = f"{cfg.display},show-cursor=on"
     if cfg.audio not in AUDIO_DRIVERS:
         raise LaunchError(f"audio driver {cfg.audio!r} is not one of {', '.join(AUDIO_DRIVERS)}")
-    machine = f"fourscore-n90,boot-bundle={cfg.bundle},audiodev={AUDIODEV_ID}"
+    machine = f"{cfg.device.machine},boot-bundle={cfg.bundle},audiodev={AUDIODEV_ID}"
     layout = skin_layout(cfg.skin, cfg.skins_dir)
     if layout is not None:
         # qemu splits option values at commas, so such a path would silently set the wrong property

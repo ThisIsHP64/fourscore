@@ -10,123 +10,28 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 
+from .devices import IPHONE4, Device, Memory, TreeValue
 from .devicetree import DtNode, serialize
 from .macho import MachO
 
-VIRT_BASE = 0x80000000
-PHYS_BASE = 0x40000000
-DRAM_SIZE = 0x20000000
-# the top of dram is carved out the way iboot does it: video memory and the persistent ram the
-# kernel scans for a previous panic log, both described by the /vram and /pram tree nodes
-VRAM_SIZE = 0x00800000
-PRAM_SIZE = 0x00100000
-RESERVED_TOP = 0x01000000
-USABLE_SIZE = DRAM_SIZE - RESERVED_TOP
-VRAM_BASE = PHYS_BASE + USABLE_SIZE
-PRAM_BASE = VRAM_BASE + VRAM_SIZE
-# the panel is 640x960 and the boot framebuffer is xrgb8888, the one format both iboot and the
-# emulator's display pipe model support; the boot args describe it so the kernel console can draw
-PANEL_WIDTH = 640
-PANEL_HEIGHT = 960
-PANEL_DEPTH = 32
-PANEL_ROW_BYTES = PANEL_WIDTH * PANEL_DEPTH // 8
 # boot_video display word: 1 selects graphics mode, which is what iboot reports after drawing the logo
 VIDEO_GRAPHICS_MODE = 1
 PAGE = 0x1000
 # the kernel puts its first level translation table at topOfKernelData
 TTB_ALIGN = 0x4000
 
-# the kernel's pe_identify_machine panics with "epoch mismatch" unless the version is 3;
-# the revision is not checked there and keeps the value ios 4 and 5 iboots wrote
-BOOT_ARGS_REVISION = 2
-BOOT_ARGS_VERSION = 3
 BOOT_ARGS_BYTES = 320
 COMMAND_LINE_BYTES = 256
 # amfi honours the two code signing switches only because /chosen debug-enabled is set (PE_i_can_has_debugger),
 # which is what lets patched system binaries run without touching the kernelcache
 CODE_SIGNING_ARGS = "cs_enforcement_disable=1 amfi_get_out_of_my_way=1"
 DEFAULT_COMMAND_LINE = "-v serial=3 debug=0x14e rd=disk0s1 " + CODE_SIGNING_ARGS
-FIRMWARE_VERSION = "iBoot-1219.62.16"
 # partition id 1 is the system volume of the lwvm layout
 ROOT_MATCHING = ("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
                  "<dict><key>Partition ID</key><integer>1</integer></dict></dict>")
 
-# the clock table iboot builds at /arm-io/clock-frequencies, read from a running iboot on
-# the emulated clock tree (55 words; the property holds 64, the rest are zero). slots 5 and
-# 6 are the cpu and memory clocks, which iboot only programs later in its boot, so they carry
-# the values the performance state settles on.
-CLOCK_FREQUENCIES = [
-    24000000, 800000000, 500000000, 1026000000, 0, 800000000, 200000000, 800000000,
-    0, 800000000, 200000000, 102600000, 1026000000, 160000000, 51300000, 200000000,
-    100000000, 0, 102600000, 51300000, 200000000, 48857142, 0, 2000000,
-    342000000, 0, 200000000, 100000000, 200000000, 160000000, 200000000, 171000000,
-    100000000, 102600000, 100000000, 100000000, 51300000, 54000000, 0, 68400000,
-    342000000, 51300000, 0, 51300000, 0, 0, 12000000, 24000000,
-    24000000, 48857142, 24000000, 24000000, 1000000, 1000000, 1000000,
-]
-CLOCK_TABLE_ENTRIES = 64
-FREQ_CPU = 800000000
-FREQ_MEMORY = 200000000
-FREQ_BUS = 100000000
-FREQ_PERIPHERAL = 100000000
-FREQ_FIXED = 24000000
-FREQ_TIMEBASE = 24000000
-FREQ_USBPHY = 24000000
-CHIP_ID = 0x8930
-CHIP_REVISION = 0x50
-CORTEX_A8_MIDR = 0x410FC080
-
-# geometry and timing iboot's nand driver writes into /arm-io/flash-controller0/disk from its chip
-# table (docs/nand-a4.md section 3.3); the kernel counts chips from these, so zeros mean "no nand".
-# chips sit on fmi0 ce0, ce1 and fmi1 ce8, ce9. the timing words only matter on silicon.
-NAND_NODE = "/arm-io/flash-controller0/disk"
-# iboot reads the panel id over mipi and stores it here; ApplePinotLCD::start refuses to start (and
-# AppleCLCD then waits forever on function-lcd_enable) while it is zero. bits 5:3 pick the panel class
-LCD_NODE = "/arm-io/mipi-dsim/lcd"
-WIFI_NODE = "/arm-io/sdio"
-# AppleEmbeddedAccelerometer fails its start when this factory calibration is all zero (the restore image ships
-# it blank, iboot fills it from syscfg). words 0, 4 and 8 are the 16.16 diagonal of the axis gain matrix, so
-# identity passes the samples through unchanged; the tenth word is not read
-ACCEL_NODE = "/arm-io/i2c2/accelerometer"
-ACCEL_CALIBRATION_WORDS = 10
-ACCEL_CALIBRATION = [0x10000 if i in (0, 4, 8) else 0 for i in range(ACCEL_CALIBRATION_WORDS)]
 # locally administered, so it never collides with a vendor range; the qemu bcm4329-sdio model uses the same default
 DEFAULT_WIFI_MAC = bytes.fromhex("024653430001")
-LCD_PANEL_ID = 0x00000001
-NAND_CHIP_ID = 0x000043547294D7EC
-NAND_CLOCKS = 10
-NAND_U32_PROPS: dict[str, int] = {
-    "#ce": 4, "#ce-blocks": 4152, "#block-pages": 128, "#page-bytes": 8192, "#spare-bytes": 436,
-    "#databus": 8, "#die-ce": 1, "caus-ce": 1, "blocks-cau": 4152, "cau-bits": 13,
-    "page-bits": 13, "block-bits": 7, "bbt-format": 8, "ce-bitmap": 0x303,
-    "meta-per-logical-page": 12, "valid-meta-per-logical-page": 10, "logical-page-size": 8192,
-    "vendor-type": 0x100014, "ecc-correctable": 30, "ecc-threshold": 25,
-    "mlc-pages": 128, "slc-pages": 64, "max-transaction-size": 0x4000,
-    "ce-setup-clks": NAND_CLOCKS, "ce-hold-clks": NAND_CLOCKS, "read-setup-clks": NAND_CLOCKS,
-    "read-hold-clks": NAND_CLOCKS, "read-pre-clks": NAND_CLOCKS, "read-post-clks": NAND_CLOCKS,
-    "read-dccycle-clks": NAND_CLOCKS, "write-setup-clks": NAND_CLOCKS,
-    "write-hold-clks": NAND_CLOCKS, "write-pre-clks": NAND_CLOCKS,
-    "write-post-clks": NAND_CLOCKS, "whr-clks": NAND_CLOCKS, "adl-clks": NAND_CLOCKS,
-}
-
-# hardware the machine does not emulate. without their nodes the kernel never loads the drivers, so nothing
-# waits on a chip that cannot answer: bluetooth (blueTool retried every 11 s), the baseband and its spi and
-# audio links (spi timeouts, commcenter, the "restore needed" alert), the camera isp (mailbox timeouts), the
-# ambient light sensor, the vibrator and the dock video out (springboard's power down blocks forever closing
-# its framebuffer), and the audio media coprocessor (every aac or mp3 sound first tried its hardware decoder
-# and only fell back to software after the driver timed out, seconds late or never for short system sounds).
-# the audio codec stays, so sound and the microphone path still work
-ABSENT_HARDWARE: tuple[str, ...] = (
-    "/arm-io/uart3/bluetooth",
-    "/baseband",
-    "/arm-io/spi2",
-    "/arm-io/i2s2/audio2",
-    "/arm-io/isp",
-    "/arm-io/i2c0/als",
-    "/arm-io/pwm/vibrator",
-    "/arm-io/rgbout",
-    "/arm-io/amc",
-)
 
 BUNDLE_MAGIC = b"FSBT"
 BUNDLE_VERSION = 1
@@ -140,6 +45,7 @@ class KernelBootError(ValueError):
 
 @dataclass(frozen=True)
 class BootConfig:
+    device: Device = IPHONE4
     command_line: str = DEFAULT_COMMAND_LINE
     ecid: int = 0x0000001C008EF4C5
     serial_number: str = "FOURSC0RE001"
@@ -151,7 +57,7 @@ class BootConfig:
     video: bool = True
     # xrgb8888 contents of the boot framebuffer (see bootlogo.render_framebuffer), black when absent
     logo: bytes | None = None
-    # device tree nodes removed before boot; kernel-prep passes ABSENT_HARDWARE unless told to keep them
+    # device tree nodes removed before boot; kernel-prep passes the device's absent_hardware unless told to keep them
     drop_nodes: tuple[str, ...] = ()
 
 
@@ -201,12 +107,12 @@ def align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) & ~(alignment - 1)
 
 
-def virt_to_phys(vaddr: int) -> int:
-    return vaddr - VIRT_BASE + PHYS_BASE
+def virt_to_phys(memory: Memory, vaddr: int) -> int:
+    return vaddr - memory.virt_base + memory.phys_base
 
 
-def phys_to_virt(paddr: int) -> int:
-    return paddr - PHYS_BASE + VIRT_BASE
+def phys_to_virt(memory: Memory, paddr: int) -> int:
+    return paddr - memory.phys_base + memory.virt_base
 
 
 def _text(value: str, size: int) -> bytes:
@@ -237,6 +143,22 @@ def _node(root: DtNode, path: str) -> DtNode:
     return found
 
 
+def _set_text(node: DtNode, name: str, value: str) -> None:
+    """replaces an existing property with zero terminated text, padded to the size the tree gives it."""
+    old = node.props.get(name)
+    if old is None:
+        raise KernelBootError(f"{node.path} has no property {name}")
+    node.props[name] = _text(value, len(old))
+
+
+def _set_value(root: DtNode, entry: TreeValue) -> None:
+    node = _node(root, entry.path)
+    if isinstance(entry.value, str):
+        _set_text(node, entry.name, entry.value)
+    else:
+        _set(node, entry.name, _u32(entry.value) if isinstance(entry.value, int) else entry.value)
+
+
 def drop_devicetree_nodes(root: DtNode, paths: tuple[str, ...]) -> None:
     """removes nodes (and everything below them) from the tree; a path the tree lacks is an error, so a typo
     cannot silently leave hardware in."""
@@ -250,12 +172,12 @@ def drop_devicetree_nodes(root: DtNode, paths: tuple[str, ...]) -> None:
 
 def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     """fills the properties iboot's UpdateDeviceTree sets, from the emulated machine."""
+    memory = cfg.device.memory
+    for entry in cfg.device.tree_values:
+        _set_value(root, entry)
     chosen = _node(root, "/chosen")
     ecid = struct.pack("<Q", cfg.ecid)
-    _set(chosen, "firmware-version", _text(FIRMWARE_VERSION, 256))
-    _set(chosen, "root-matching", _text(ROOT_MATCHING, 256))
-    _set(chosen, "chip-id", _u32(CHIP_ID))
-    _set(chosen, "board-id", _u32(0))
+    _set_text(chosen, "root-matching", ROOT_MATCHING)
     _set(chosen, "unique-chip-id", ecid)
     _set(chosen, "die-id", ecid)
     _set(chosen, "display-scale", _u32(2))
@@ -267,39 +189,15 @@ def patch_devicetree(root: DtNode, cfg: BootConfig) -> None:
     _set(chosen, "development-cert", _u32(0))
     _set(chosen, "system-trusted", _u32(1))
 
-    cpu = _node(root, "/cpus/cpu0")
-    for name, freq in (("clock-frequency", FREQ_CPU), ("memory-frequency", FREQ_MEMORY),
-                       ("bus-frequency", FREQ_BUS), ("peripheral-frequency", FREQ_PERIPHERAL),
-                       ("fixed-frequency", FREQ_FIXED), ("timebase-frequency", FREQ_TIMEBASE)):
-        _set(cpu, name, _u32(freq))
-    _set(cpu, "cpu-version", _u32(CORTEX_A8_MIDR))
-
-    arm_io = _node(root, "/arm-io")
-    table = CLOCK_FREQUENCIES + [0] * (CLOCK_TABLE_ENTRIES - len(CLOCK_FREQUENCIES))
-    _set(arm_io, "clock-frequencies", struct.pack(f"<{CLOCK_TABLE_ENTRIES}I", *table))
-    _set(arm_io, "usbphy-frequency", _u32(FREQ_USBPHY))
-    _set(arm_io, "chip-revision", _u32(CHIP_REVISION))
-
-    nand = _node(root, NAND_NODE)
-    for name, value in NAND_U32_PROPS.items():
-        _set(nand, name, _u32(value))
-    _set(nand, "device-readid", struct.pack("<Q", NAND_CHIP_ID))
-    _set(_node(root, LCD_NODE), "lcd-panel-id", _u32(LCD_PANEL_ID))
     if len(cfg.wifi_mac) != 6:
         raise KernelBootError("the wi-fi mac address must be 6 bytes")
-    _set(_node(root, WIFI_NODE), "local-mac-address", cfg.wifi_mac)
-    _set(_node(root, ACCEL_NODE), "accel-sensitivity-calibration",
-         struct.pack(f"<{ACCEL_CALIBRATION_WORDS}I", *ACCEL_CALIBRATION))
+    _set(_node(root, cfg.device.wifi_node), "local-mac-address", cfg.wifi_mac)
 
-    _set(_node(root, "/memory"), "reg", struct.pack("<II", PHYS_BASE, USABLE_SIZE))
-    _set(_node(root, "/vram"), "reg", struct.pack("<II", VRAM_BASE, VRAM_SIZE))
-    _set(_node(root, "/pram"), "reg", struct.pack("<II", PRAM_BASE, PRAM_SIZE))
-    _set(root, "clock-frequency", _u32(FREQ_FIXED))
-    _set(root, "platform-name", _text("s5l8930x", 32))
-    _set(root, "model-number", _text("MC318", 32))
-    _set(root, "region-info", _text("LL/A", 32))
-    _set(root, "serial-number", _text(cfg.serial_number, 32))
-    _set(root, "mlb-serial-number", _text(cfg.serial_number, 32))
+    _set(_node(root, "/memory"), "reg", struct.pack("<II", memory.phys_base, memory.usable_size))
+    _set(_node(root, "/vram"), "reg", struct.pack("<II", memory.vram_base, memory.vram_size))
+    _set(_node(root, "/pram"), "reg", struct.pack("<II", memory.pram_base, memory.pram_size))
+    _set_text(root, "serial-number", cfg.serial_number)
+    _set_text(root, "mlb-serial-number", cfg.serial_number)
 
 
 def _set_memory_map(root: DtNode, entries: dict[str, tuple[int, int]]) -> None:
@@ -314,20 +212,21 @@ def _set_memory_map(root: DtNode, entries: dict[str, tuple[int, int]]) -> None:
 
 
 def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_line: str,
-                   video: bool = False) -> bytes:
+                   video: bool = False, device: Device = IPHONE4) -> bytes:
+    memory, panel = device.memory, device.panel
     cmdline = command_line.encode("ascii")
     if len(cmdline) >= COMMAND_LINE_BYTES:
         raise KernelBootError("command line too long")
     # an all zero video block keeps the console serial only; the base is the physical vram address
     if video:
-        video_block = struct.pack("<6I", VRAM_BASE, VIDEO_GRAPHICS_MODE, PANEL_ROW_BYTES, PANEL_WIDTH,
-                                  PANEL_HEIGHT, PANEL_DEPTH)
+        video_block = struct.pack("<6I", memory.vram_base, VIDEO_GRAPHICS_MODE, panel.row_bytes, panel.width,
+                                  panel.height, panel.depth)
     else:
         video_block = bytes(24)
-    out = struct.pack("<HHIIII", BOOT_ARGS_REVISION, BOOT_ARGS_VERSION, VIRT_BASE, PHYS_BASE,
-                      USABLE_SIZE, top_of_kernel_data)
+    out = struct.pack("<HHIIII", device.boot_args_revision, device.boot_args_version, memory.virt_base,
+                      memory.phys_base, memory.usable_size, top_of_kernel_data)
     out += video_block + struct.pack("<III", 0, dt_addr, dt_len)
-    out += cmdline.ljust(COMMAND_LINE_BYTES, b"\x00") + struct.pack("<II", 0, DRAM_SIZE)
+    out += cmdline.ljust(COMMAND_LINE_BYTES, b"\x00") + struct.pack("<II", 0, memory.dram_size)
     assert len(out) == BOOT_ARGS_BYTES
     return out
 
@@ -370,20 +269,22 @@ def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig
     """lays out kernel, device tree and boot_args, patches the tree, returns the bundle."""
     if kernel.entry is None:
         raise KernelBootError("kernel has no unix thread entry point")
+    memory = cfg.device.memory
+    dram_end = memory.phys_base + memory.usable_size
     segments: list[BundleSegment] = []
     kernel_base = 0xFFFFFFFF
     kernel_end = 0
     for seg in kernel.segments:
         if seg.vmsize == 0:
             continue
-        if seg.vmaddr < VIRT_BASE:
+        if seg.vmaddr < memory.virt_base:
             raise KernelBootError(f"segment {seg.name} lies below the kernel virtual base")
-        phys = virt_to_phys(seg.vmaddr)
+        phys = virt_to_phys(memory, seg.vmaddr)
         kernel_base = min(kernel_base, phys)
         kernel_end = max(kernel_end, phys + seg.vmsize)
         if seg.filesize:
             segments.append(BundleSegment(phys, kernel.blob[seg.fileoff:seg.fileoff + seg.filesize]))
-    if kernel_end == 0 or kernel_end > PHYS_BASE + USABLE_SIZE:
+    if kernel_end == 0 or kernel_end > dram_end:
         raise KernelBootError("kernel does not fit in dram")
 
     drop_devicetree_nodes(devicetree, cfg.drop_nodes)
@@ -396,18 +297,18 @@ def build_bundle(kernel: MachO, devicetree: DtNode, cfg: BootConfig = BootConfig
     dt_len = len(serialize(devicetree))
     args_addr = align_up(dt_addr + dt_len, PAGE)
     top = align_up(args_addr + BOOT_ARGS_BYTES, TTB_ALIGN)
-    if top + 0x10000 > PHYS_BASE + USABLE_SIZE:
+    if top + 0x10000 > dram_end:
         raise KernelBootError("no room for the kernel page tables")
     _set_memory_map(devicetree, {"DeviceTree": (dt_addr, dt_len), "BootArgs": (args_addr, BOOT_ARGS_BYTES)})
     dt_blob = serialize(devicetree)
     assert len(dt_blob) == dt_len
 
-    dt_pointer = phys_to_virt(dt_addr) if cfg.pointers_virtual else dt_addr
-    args = pack_boot_args(top, dt_pointer, dt_len, cfg.command_line, cfg.video)
+    dt_pointer = phys_to_virt(memory, dt_addr) if cfg.pointers_virtual else dt_addr
+    args = pack_boot_args(top, dt_pointer, dt_len, cfg.command_line, cfg.video, cfg.device)
     segments.append(BundleSegment(dt_addr, dt_blob))
     segments.append(BundleSegment(args_addr, args))
     if cfg.logo is not None:
-        if len(cfg.logo) > VRAM_SIZE:
+        if len(cfg.logo) > memory.vram_size:
             raise KernelBootError("boot framebuffer does not fit in vram")
-        segments.append(BundleSegment(VRAM_BASE, cfg.logo))
-    return Bundle(virt_to_phys(kernel.entry), args_addr, segments)
+        segments.append(BundleSegment(memory.vram_base, cfg.logo))
+    return Bundle(virt_to_phys(memory, kernel.entry), args_addr, segments)

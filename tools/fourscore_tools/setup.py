@@ -23,24 +23,16 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import jailbreak, keys, location, paths
+from .devices import IPHONE4
 
-IPSW_NAME = "iPhone3,1_5.1.1_9B208_Restore.ipsw"
-IPSW_SHA1 = "1209f57051f675d0328c08a894b073589f9eeb20"
+# the phone setup builds
+DEVICE = IPHONE4
 # the images the pipeline decrypts; the key file may hold more, which are ignored
 REQUIRED_KEY_IMAGES = ("Kernelcache", "DeviceTree", "AppleLogo", "RootFS")
-# activation skips the albert server check, which the emulated phone can never reach
-LOCKDOWND_PATCH = "/usr/libexec/lockdownd:b956:3ff471af:00bf00bf"
-# without the push certificate that activation hands out, springboard answers every push registration of the
-# frontmost app with a "connect to itunes" alert; games that register on each activation then loop on it. the
-# branch after the push connection's hasidentity check (vm 0xe49aa) is made unconditional, so registration goes on
-SPRINGBOARD_PUSH_PATCH = "/System/Library/CoreServices/SpringBoard.app/SpringBoard:e39aa:5dd1:5de0"
 # the whole data partition, so the phone shows its full 16 GB capacity
 DATA_SIZE_GIB = "11.96875"
 # 15 GiB nand image plus the decrypted rootfs and the rebuilt system volume in the work dir
 MIN_FREE_BYTES = 20 << 30
-KERNEL_NAME = "kernelcache.release.n90.macho"
-DEVICETREE_NAME = "DeviceTree.n90ap.img3.dec"
-LOGO_NAME = "applelogo@2x.s5l8930x.img3.dec"
 PARTIAL_SUFFIX = ".partial"
 # the guest helper that gives the phone the location chosen on the host (tools/guestlocation); it is
 # committed prebuilt, so setup needs no ios toolchain. it runs at every boot from the reused sharktrace job
@@ -162,8 +154,10 @@ def check_ipsw(ipsw: Path, progress: Callable[[int, int], None] | None = None) -
     if not ipsw.is_file():
         raise SetupError(f"ipsw {ipsw} not found")
     digest = sha1_file(ipsw, progress)
-    if digest != IPSW_SHA1:
-        raise SetupError(f"{ipsw} is not the {IPSW_NAME} this emulator needs (sha1 {digest}, expected {IPSW_SHA1})")
+    firmware = DEVICE.firmware
+    if digest != firmware.ipsw_sha1:
+        raise SetupError(f"{ipsw} is not the {firmware.ipsw_name} this emulator needs "
+                         f"(sha1 {digest}, expected {firmware.ipsw_sha1})")
     return digest
 
 
@@ -189,28 +183,25 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     rootfs_dir = work / "rootfs"
     kernel = work / "kernel.macho"
     nand = ["nand-build", "--rootfs", str(rootfs_dir / "rootfs.hfs"), "--data-size", DATA_SIZE_GIB,
-            "--patch-file", LOCKDOWND_PATCH, "--patch-file", SPRINGBOARD_PUSH_PATCH,
+            *(arg for patch in DEVICE.file_patches for arg in ("--patch-file", patch)),
             "--data-file", f"{LOCATION_HELPER}:{LOCATION_HELPER_GUEST}:755", "--boot-job", LOCATION_HELPER_GUEST]
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
     nand += [*extra_nand_args, "--out", str(nand_out)]
-    patch_args = ["--scheme-match-category", "--disable-idle-sleep", "--vxd-decoder-context"]
+    patch_args = list(DEVICE.kernel_patches)
     if inputs.payload is not None:
-        patch_args.append("--sandbox-allow-all")
+        patch_args += DEVICE.jailbreak_kernel_patches
     return [
         Step("decrypting firmware images",
              ["extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(decrypted)]),
         Step("decrypting the root filesystem",
              ["rootfs-extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(rootfs_dir)]),
-        # a private match category lets the partition scheme start beside the ftl, and the
-        # idle sleep path has no wake source in the emulator; the video decoder needs the
-        # kernel's decoder object to find the stream's parameter sets
         Step("patching the kernel",
              ["kernel-patch", *patch_args,
-              "--kernel", str(decrypted / KERNEL_NAME), "--out", str(kernel)]),
+              "--kernel", str(decrypted / DEVICE.firmware.kernel_name), "--out", str(kernel)]),
         Step("building the boot bundle",
-             ["kernel-prep", "--kernel", str(kernel), "--devicetree", str(decrypted / DEVICETREE_NAME),
-              "--logo", str(decrypted / LOGO_NAME), "--out", str(bundle_out)]),
+             ["kernel-prep", "--kernel", str(kernel), "--devicetree", str(decrypted / DEVICE.firmware.devicetree_name),
+              "--logo", str(decrypted / DEVICE.firmware.logo_name), "--out", str(bundle_out)]),
         Step("building the phone's flash" + (" with the jailbreak" if inputs.payload else ""), nand),
     ]
 
@@ -340,7 +331,7 @@ def _cmd_setup_window(args: argparse.Namespace, home: Path, start_phone: Callabl
         outcome = setup_gui.open_setup(home, args.ipsw, args.keys, args.jailbreak, start_after=False)
     except setup_gui.GuiUnavailable as exc:
         print(f"error: {exc}; without a window, pass the files as flags:\n"
-              f"  ./fourscore setup --ipsw {IPSW_NAME} --keys keys.json [--jailbreak g1lbertJB]",
+              f"  ./fourscore setup --ipsw {DEVICE.firmware.ipsw_name} --keys keys.json [--jailbreak g1lbertJB]",
               file=sys.stderr)
         return 2
     if outcome is setup_gui.Outcome.START and start_phone is not None:

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from fourscore_tools import cli, jailbreak, launch, paths, setup
+from fourscore_tools.devices import IPHONE4
 
 PLENTY = 1 << 40
 
@@ -33,10 +35,11 @@ def _payload(root: Path) -> Path:
 
 @pytest.fixture
 def ipsw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    path = tmp_path / setup.IPSW_NAME
+    path = tmp_path / IPHONE4.firmware.ipsw_name
     path.write_bytes(b"not really an ipsw")
     # the real hash cannot be produced by a test file, so the expected value follows the stand in
-    monkeypatch.setattr(setup, "IPSW_SHA1", hashlib.sha1(path.read_bytes()).hexdigest())
+    firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(path.read_bytes()).hexdigest())
+    monkeypatch.setattr(setup, "DEVICE", replace(IPHONE4, firmware=firmware))
     return path
 
 
@@ -79,7 +82,7 @@ def test_check_inputs_accepts_good_inputs(tmp_path: Path, ipsw: Path) -> None:
     seen: list[int] = []
     got = setup.check_inputs(ipsw, keys_path, None, tmp_path / "home", free_bytes=lambda p: PLENTY,
                              progress=lambda d, t: seen.append(d))
-    assert got.payload is None and got.ipsw_sha1 == setup.IPSW_SHA1
+    assert got.payload is None and got.ipsw_sha1 == setup.DEVICE.firmware.ipsw_sha1
     assert seen[-1] == ipsw.stat().st_size
     assert not (tmp_path / "home").exists()
 
@@ -141,7 +144,7 @@ def test_recipe_parses_with_the_real_cli(tmp_path: Path) -> None:
         for step in steps:
             parser.parse_args(step.argv)
         nand = parser.parse_args(steps[-1].argv)
-        assert nand.patch_file == [setup.LOCKDOWND_PATCH, setup.SPRINGBOARD_PUSH_PATCH]
+        assert nand.patch_file == list(IPHONE4.file_patches)
         assert nand.jailbreak == payload
         assert nand.keystore_seed == 1
         assert not nand.keybagd_console

@@ -4,12 +4,14 @@ import json
 import os
 import struct
 import zlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from fourscore_tools import cli, desktop, ios5, launch, launcher_gui, launchprefs, location, remote, setup_gui
+from fourscore_tools.devices import IPHONE4
 
 
 def _base(tmp_path: Path) -> Path:
@@ -374,9 +376,10 @@ def test_wizard_walks_to_the_build(app: Any, tmp_path: Path, monkeypatch: pytest
     import hashlib
     d = tmp_path / "dl"
     d.mkdir()
-    ipsw = d / setup_gui.setup.IPSW_NAME
+    ipsw = d / IPHONE4.firmware.ipsw_name
     ipsw.write_bytes(b"stand in firmware")
-    monkeypatch.setattr(setup_gui.setup, "IPSW_SHA1", hashlib.sha1(ipsw.read_bytes()).hexdigest())
+    firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(ipsw.read_bytes()).hexdigest())
+    monkeypatch.setattr(setup_gui.setup, "DEVICE", replace(IPHONE4, firmware=firmware))
     model = setup_gui.SetupModel(tmp_path / "home", free_bytes=lambda p: 1 << 40, apps_dir=tmp_path / "apps")
     model.prefill(ipsw, None, None, dirs=[])
     done: list[bool] = []

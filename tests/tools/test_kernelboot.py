@@ -8,6 +8,12 @@ import pytest
 from fourscore_tools import devicetree as dt
 from fourscore_tools import kernelboot as kb
 from fourscore_tools import macho
+from fourscore_tools.devices import IPHONE4
+
+MEM = IPHONE4.memory
+NAND_NODE = "/arm-io/flash-controller0/disk"
+LCD_NODE = "/arm-io/mipi-dsim/lcd"
+NAND_U32_PROPS = [v.name for v in IPHONE4.tree_values if v.path == NAND_NODE and isinstance(v.value, int)]
 
 ROOT = Path(__file__).resolve().parents[2]
 REAL_KERNEL = ROOT / "firmware/decrypted/kernelcache.release.n90.macho"
@@ -38,7 +44,7 @@ def _tree() -> dt.DtNode:
     _node("arm-io", root, **{"clock-frequencies": z(256), "usbphy-frequency": z(4),
                              "chip-revision": z(4)})
     flash = _node("flash-controller0", root.children[-1])
-    disk_props = {name: z(4) for name in kb.NAND_U32_PROPS}
+    disk_props = {name: z(4) for name in NAND_U32_PROPS}
     disk_props["device-readid"] = z(8)
     _node("disk", flash, **disk_props)
     _node("sdio", root.children[-1], **{"local-mac-address": z(6)})
@@ -87,37 +93,37 @@ def test_layout_and_boot_args() -> None:
     args = by_phys[bundle.r0]
     assert len(args) == kb.BOOT_ARGS_BYTES
     rev, ver, virt, phys, mem, top = struct.unpack_from("<HHIIII", args, 0)
-    assert (rev, ver, virt, phys, mem) == (2, 3, kb.VIRT_BASE, kb.PHYS_BASE, kb.USABLE_SIZE)
+    assert (rev, ver, virt, phys, mem) == (2, 3, MEM.virt_base, MEM.phys_base, MEM.usable_size)
     assert top % kb.TTB_ALIGN == 0
     dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
-    dt_phys = dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE
+    dt_phys = dt_ptr - MEM.virt_base + MEM.phys_base
     assert dt_phys % kb.PAGE == 0 and dt_phys >= 0x40006000
     assert len(by_phys[dt_phys]) == dt_len
     # everything the kernel is told about sits below the page table area
     assert dt_phys + dt_len <= bundle.r0 and bundle.r0 + kb.BOOT_ARGS_BYTES <= top
     assert args[56:56 + 256].split(b"\x00")[0].decode() == kb.DEFAULT_COMMAND_LINE
-    assert struct.unpack_from("<II", args, 312) == (0, kb.DRAM_SIZE)
+    assert struct.unpack_from("<II", args, 312) == (0, MEM.dram_size)
 
 
 def test_physical_pointer_option() -> None:
     bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(pointers_virtual=False))
     args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
     dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
-    assert dt_ptr < kb.VIRT_BASE and len(next(s.data for s in bundle.segments if s.phys == dt_ptr)) == dt_len
+    assert dt_ptr < MEM.virt_base and len(next(s.data for s in bundle.segments if s.phys == dt_ptr)) == dt_len
 
 
 def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
     bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(ecid=0x1122334455667788, serial_number="SER123"))
     args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
     dt_ptr, dt_len = struct.unpack_from("<II", args, 48)
-    blob = next(s.data for s in bundle.segments if s.phys == dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE)
+    blob = next(s.data for s in bundle.segments if s.phys == dt_ptr - MEM.virt_base + MEM.phys_base)
     root = dt.parse(blob)
     chosen = root.find("/chosen")
     assert chosen is not None
     assert chosen.props["chip-id"] == struct.pack("<I", 0x8930)
     assert chosen.props["unique-chip-id"] == struct.pack("<Q", 0x1122334455667788)
     assert chosen.props["debug-enabled"] == struct.pack("<I", 1)
-    assert chosen.string("firmware-version") == kb.FIRMWARE_VERSION
+    assert chosen.string("firmware-version") == "iBoot-1219.62.16"
     assert "Partition ID" in (chosen.string("root-matching") or "")
     assert root.string("serial-number") == "SER123"
     sdio = root.find("/arm-io/sdio")
@@ -132,24 +138,24 @@ def test_devicetree_is_patched_and_memory_map_matches_layout() -> None:
     assert table is not None
     freqs = table.u32s("clock-frequencies")
     assert len(freqs) == 64 and freqs[:3] == [24000000, 800000000, 500000000] and freqs[60:] == [0] * 4
-    assert root.find("/memory").u32s("reg") == [kb.PHYS_BASE, kb.USABLE_SIZE]  # type: ignore[union-attr]
-    assert root.find("/vram").u32s("reg") == [kb.VRAM_BASE, kb.VRAM_SIZE]  # type: ignore[union-attr]
-    assert root.find("/pram").u32s("reg") == [kb.PRAM_BASE, kb.PRAM_SIZE]  # type: ignore[union-attr]
+    assert root.find("/memory").u32s("reg") == [MEM.phys_base, MEM.usable_size]  # type: ignore[union-attr]
+    assert root.find("/vram").u32s("reg") == [MEM.vram_base, MEM.vram_size]  # type: ignore[union-attr]
+    assert root.find("/pram").u32s("reg") == [MEM.pram_base, MEM.pram_size]  # type: ignore[union-attr]
     # the reserved area ends exactly at the top of dram and sits above everything usable
-    assert kb.PRAM_BASE + kb.PRAM_SIZE <= kb.PHYS_BASE + kb.DRAM_SIZE
-    assert kb.VRAM_BASE == kb.PHYS_BASE + kb.USABLE_SIZE
+    assert MEM.pram_base + MEM.pram_size <= MEM.phys_base + MEM.dram_size
+    assert MEM.vram_base == MEM.phys_base + MEM.usable_size
     disk = root.find("/arm-io/flash-controller0/disk")
     assert disk is not None
     assert disk.u32s("#ce") == [4] and disk.u32s("#ce-blocks") == [4152]
     assert disk.u32s("#page-bytes") == [8192] and disk.u32s("vendor-type") == [0x100014]
     assert disk.props["device-readid"] == struct.pack("<Q", 0x000043547294D7EC)
     # no timing word may stay zero, the kernel divides by some of them
-    assert all(disk.u32s(n)[0] for n in kb.NAND_U32_PROPS)
-    lcd = root.find(kb.LCD_NODE)
-    assert lcd is not None and lcd.u32s("lcd-panel-id") == [kb.LCD_PANEL_ID] and kb.LCD_PANEL_ID != 0
+    assert all(disk.u32s(n)[0] for n in NAND_U32_PROPS)
+    lcd = root.find(LCD_NODE)
+    assert lcd is not None and lcd.u32s("lcd-panel-id") == [1]
     mm = root.find("/chosen/memory-map")
     assert mm is not None
-    assert struct.unpack("<II", mm.props["DeviceTree"]) == (dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE, dt_len)
+    assert struct.unpack("<II", mm.props["DeviceTree"]) == (dt_ptr - MEM.virt_base + MEM.phys_base, dt_len)
     assert struct.unpack("<II", mm.props["BootArgs"]) == (bundle.r0, kb.BOOT_ARGS_BYTES)
     assert struct.unpack("<II", mm.props["Kernel"]) == (0x40001000, 0x5000)
 
@@ -183,16 +189,16 @@ def test_real_firmware_bundle() -> None:
     top = struct.unpack_from("<I", args, 16)[0]
     assert top % kb.TTB_ALIGN == 0 and top > 0x40B4F000
     for seg in bundle.segments:
-        assert kb.PHYS_BASE <= seg.phys and seg.phys + len(seg.data) <= top
+        assert MEM.phys_base <= seg.phys and seg.phys + len(seg.data) <= top
 
 
 def test_video_block_describes_the_vram_framebuffer() -> None:
     bundle = kb.build_bundle(_kernel(), _tree())
     args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
     base, display, rowbytes, width, height, depth = struct.unpack_from("<6I", args, 20)
-    assert (base, display) == (kb.VRAM_BASE, kb.VIDEO_GRAPHICS_MODE)
+    assert (base, display) == (MEM.vram_base, kb.VIDEO_GRAPHICS_MODE)
     assert (rowbytes, width, height, depth) == (2560, 640, 960, 32)
-    assert rowbytes * height <= kb.VRAM_SIZE
+    assert rowbytes * height <= MEM.vram_size
     # nothing but the framebuffer words changed
     assert struct.unpack_from("<I", args, 44) == (0,)
 
@@ -206,10 +212,10 @@ def test_no_video_leaves_the_block_empty() -> None:
 def test_logo_becomes_a_vram_segment() -> None:
     logo = bytes([1, 2, 3, 0]) * 16
     bundle = kb.build_bundle(_kernel(), _tree(), kb.BootConfig(logo=logo))
-    assert next(s.data for s in bundle.segments if s.phys == kb.VRAM_BASE) == logo
-    assert not any(s.phys == kb.VRAM_BASE for s in kb.build_bundle(_kernel(), _tree()).segments)
+    assert next(s.data for s in bundle.segments if s.phys == MEM.vram_base) == logo
+    assert not any(s.phys == MEM.vram_base for s in kb.build_bundle(_kernel(), _tree()).segments)
     with pytest.raises(kb.KernelBootError):
-        kb.build_bundle(_kernel(), _tree(), kb.BootConfig(logo=bytes(kb.VRAM_SIZE + 4)))
+        kb.build_bundle(_kernel(), _tree(), kb.BootConfig(logo=bytes(MEM.vram_size + 4)))
 
 
 def test_default_command_line_relaxes_code_signing() -> None:
@@ -227,7 +233,7 @@ def test_wifi_mac_must_be_six_bytes() -> None:
 def _bundle_tree(bundle: kb.Bundle) -> dt.DtNode:
     args = next(s.data for s in bundle.segments if s.phys == bundle.r0)
     dt_ptr = struct.unpack_from("<I", args, 48)[0]
-    return dt.parse(next(s.data for s in bundle.segments if s.phys == dt_ptr - kb.VIRT_BASE + kb.PHYS_BASE))
+    return dt.parse(next(s.data for s in bundle.segments if s.phys == dt_ptr - MEM.virt_base + MEM.phys_base))
 
 
 def test_drop_nodes_removes_whole_subtrees() -> None:
@@ -253,11 +259,11 @@ def test_default_config_keeps_every_node() -> None:
 def test_real_bundle_without_absent_hardware() -> None:
     kernel = macho.MachO.parse(REAL_KERNEL.read_bytes())
     full = dt.parse(REAL_DT.read_bytes())
-    for path in kb.ABSENT_HARDWARE:
+    for path in IPHONE4.absent_hardware:
         assert full.find(path) is not None, path
-    bundle = kb.build_bundle(kernel, dt.parse(REAL_DT.read_bytes()), kb.BootConfig(drop_nodes=kb.ABSENT_HARDWARE))
+    bundle = kb.build_bundle(kernel, dt.parse(REAL_DT.read_bytes()), kb.BootConfig(drop_nodes=IPHONE4.absent_hardware))
     tree = _bundle_tree(bundle)
-    for path in kb.ABSENT_HARDWARE:
+    for path in IPHONE4.absent_hardware:
         assert tree.find(path) is None, path
     # sound, the wi-fi chip and the flash stay
     for path in ("/arm-io/i2c0/audio0", "/arm-io/i2s0/audio0", "/arm-io/i2s1/audio1", "/arm-io/i2s2/highland-park",
