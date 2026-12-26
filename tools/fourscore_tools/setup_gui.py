@@ -636,7 +636,7 @@ class SetupFlow:
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         text.pack(side="left", fill="both", expand=True)
-        frame.text = text  # type: ignore[attr-defined]
+        frame.text = text
         self._logs.append(frame)
         self._fill_log(frame)
         return frame

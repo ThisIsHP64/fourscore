@@ -603,7 +603,7 @@ class Look:
                 for x in range(int(1 + b), int(w - 1 - b)):
                     edge = gloss * (0.55 + 0.45 * (1 - ((x - cx) / (w / 2)) ** 2))
                     if y < edge and rrect_distance(x + 0.5, y + 0.5, 1 + b, 1 + b, w - 1 - b, h - 1 - b,
-                                                   (rad - b,) * 4) < -0.5:  # type: ignore[arg-type]
+                                                   (rad - b,) * 4) < -0.5:
                         t = y / edge
                         r.blend(x, y, mix((0x9b, 0xa1, 0xb3), (0x4a, 0x55, 0x72), t), 0.75)
             return r
@@ -1078,7 +1078,7 @@ class Form:
         look, c = self.look, self.c
         track = look.switch_track(cell.on)
         knob = look.switch_knob()
-        left = right - track.width()
+        left: int = right - track.width()
         c.create_image(left, mid, image=track, anchor="w")
         w, kw = track.width(), knob.width()
         font = look.font(17, True)
@@ -1394,7 +1394,7 @@ class App:
         look, bar, body = self.look, self.bar, self.body
         bar.delete(view.tag)
         for item in body.find_withtag(view.tag):
-            if body.type(item) != "window":
+            if str(body.type(item)) != "window":
                 body.delete(item)
         view.used = set()
         view.hits = []
