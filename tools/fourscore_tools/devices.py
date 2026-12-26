@@ -248,6 +248,23 @@ _IPHONE5_CLOCK_ENTRIES = 96
 _IPHONE5_CPU_SPEEDS = (600000000, 840000000, 1104000000, _IPHONE5_CPU_HZ)
 _IPHONE5_VOLTAGE_STATES_BYTES = 64
 
+# iboot fills /arm-io/flash-controller0/disk from the parameter page of the flash package (0xbff08e74 and
+# 0xbff231cc in iBoot-1940.3.5). this is the 16 gb package the machine emulates: one chip enable per bus, two
+# caus each. the timing words only matter on silicon. toggle-device stays 0, which keeps the driver from
+# switching the bus to its faster signalling
+# #databus counts the buses, unlike the iphone 4's
+_IPHONE5_NAND_CLOCKS = 10
+_IPHONE5_NAND: dict[str, bytes | int | str] = {
+    "#ce": 2, "ce-bitmap": 0x101, "#databus": 2, "device-readid": b"PPN\x01\x05\x05\x00\x00",
+    "#ce-blocks": 2112, "#block-pages": 256, "#page-bytes": 16384, "#spare-bytes": 64, "#die-ce": 1,
+    "bbt-format": 10, "meta-per-logical-page": 16, "valid-meta-per-logical-page": 16,
+    "logical-page-size": 4096, "ppn-device": 1, "ppn-spec-version": 0x010505, "blocks-cau": 1056,
+    "caus-ce": 2, "slc-pages": 128, "mlc-pages": 256, "cau-bits": 4, "page-bits": 8, "block-bits": 11,
+    "max-transaction-size": 64,
+    **{name: _IPHONE5_NAND_CLOCKS for name in (
+        "read-setup-clks", "read-hold-clks", "read-dccycle-clks", "write-setup-clks", "write-hold-clks")},
+}
+
 IPHONE5 = Device(
     machine="fourscore-n42",
     memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
@@ -276,6 +293,7 @@ IPHONE5 = Device(
             "firmware-m-perf-states": struct.pack("<4I", 2, 3, 4, 5),
             "voltage-states1": b"".join(struct.pack("<2I", (10**9 << 16) // hz, 0) for hz in _IPHONE5_CPU_SPEEDS)
             .ljust(_IPHONE5_VOLTAGE_STATES_BYTES, b"\x00")}),
+        *_tree("/arm-io/flash-controller0/disk", _IPHONE5_NAND),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
     # the baseband, bluetooth, and the camera are not planned. commcenter panics the kernel when it opens the

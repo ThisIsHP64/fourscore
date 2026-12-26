@@ -265,6 +265,16 @@ gyroscope (0x6a). I2C1 holds the accelerometer (LIS3DSH, 0x1d) and the compass (
   16448 bytes: 16384 of data and 64 of metadata.
 - The FTL is Apple's "Swiss" FTL, not YAFTL. `sftl.h` and `sftl_format.c` describe the format as found on iOS 8.4.1
   media, and `sftl_write.c` writes it. Whether 7.0.6 uses the same version is open.
+- The kernel takes the geometry from `/arm-io/flash-controller0/disk`, which iBoot fills from the package's parameter
+  page (0xbff08e74 and 0xbff231cc in iBoot-1940.3.5) and `devices.py` fills here. `ce-bitmap` 0 means no flash.
+  `#databus` counts the buses; on the iPhone 4 the same property holds the bus width.
+- Each bus has the A4's FMI, FMC, and ECC blocks, and at +0xc0000 a sequencer that runs small programs. The IOP firmware
+  loads it once and then queues commands. Its registers and instructions are listed at the top of `fmi-ppn.c`.
+- A row address is the page in bits 0 to 7, the block in 8 to 18, the CAU in 19 to 22, and in bit 23 whether the block is
+  used with one bit per cell (SLC), which leaves it 128 pages.
+- Every operation ends with a status byte: 0x40 good, 0x41 failed, 0x49 erased page.
+- Before the FTL there is a flash partition table (`IOFlashPartitionScheme`), read from page 0 and 1 of block 0 on both
+  buses. `nand-part-log-level=5` makes the kernel print all it knows about it.
 - A comment in `mtd-apple-h2fmi.h` cites an EmbeddedIOP firmware for "s5l8950xiop", found in the iPad 4's iOS 10.2.1.
   7.0.6 has that firmware too, see "Flash and the IOP" above.
 

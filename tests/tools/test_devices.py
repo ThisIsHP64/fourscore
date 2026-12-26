@@ -87,6 +87,20 @@ def test_iphone5_speeds_match_the_nominal_and_boost_periods() -> None:
 N42 = Path(__file__).resolve().parents[2] / "firmware/n42/decrypted"
 
 
+def test_iphone5_flash_geometry_is_consistent() -> None:
+    def word(name: str) -> int:
+        value = _value(IPHONE5, "/arm-io/flash-controller0/disk", name)
+        assert isinstance(value, int)
+        return value
+
+    assert word("#ce") == word("ce-bitmap").bit_count() == word("#databus")
+    assert word("#ce-blocks") == word("caus-ce") * word("blocks-cau")
+    assert word("blocks-cau") <= 1 << word("block-bits")
+    assert word("#block-pages") == word("mlc-pages") == 1 << word("page-bits") == 2 * word("slc-pages")
+    pages = word("#page-bytes") // word("logical-page-size")
+    assert word("#spare-bytes") == pages * word("meta-per-logical-page")
+
+
 @pytest.mark.skipif(not (N42 / IPHONE5.firmware.kernel_name).is_file(), reason="needs the decrypted iphone 5 firmware")
 def test_real_iphone5_bundle() -> None:
     kernel = macho.MachO.parse((N42 / IPHONE5.firmware.kernel_name).read_bytes())
