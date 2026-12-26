@@ -94,8 +94,11 @@ or The Apple Wiki layout.
 - The core is started by `AppleA5IOP`, `startCPU` at 0x80e5693c, not by the A4's ARM7M driver: clock on, reset released,
   then in the 0x3f300000 window +0 = 0, +4 = firmware physical address, +0x34 = 0x01ff01ff (0x03ff01ff when
   `iop-version` is 1), and +0 = 1. Stopping writes +0 = 0.
-- **Gap:** the firmware sets up page tables (it exports `PageTableBase`), so the core is not the A4's. Its type, and
-  whether the message format matches the iPhone 4's, are for Stage 2.
+- The firmware image is at file offset 0xb41000 of the kernelcache and is linked at 0. It turns on an mmu with 1 MiB sections:
+  the first megabyte is itself, and dram appears again, uncached, at 0xc0000000. It sets the smp bit of the auxiliary
+  control register. Nothing in it names the core, so the model is a Cortex-A9.
+- The IOP is core 2 of the AIC and takes its timer and interrupts there. Software interrupt 3 rings the firmware, 2 rings
+  the kernel. The nmi writes 1 to +0x1c of core 2's window; the kernel sends it only if the AIC reports more than two cores.
 - The audio engine has a helper core of its own, with `IOP_s5l8950xae2_firmware`.
 
 ### GPU protocol
@@ -132,6 +135,10 @@ further down, this is right.
 - 192 interrupts and 2 cores. The register layout is the one under "Interrupt controller" below, with raw input lines at
   +0x4200 as an addition. Ipi events are 0x40001 from the other core and 0x40002 from the core itself.
 - The driver writes 1 to the local status at +0x18, though it never enables the local timer.
+- The number of cores counts the helper cores: two application cores, the IOP, and the audio engine's core.
+- The local timer, used by the IOP firmware: +0x10 bit 0 runs it, +0x14 counts down at 24 MHz, +0x18 bit 0 says it ended.
+  +0x1c and +0x20 set and clear bit 0, a software event used as the nmi, and bit 1, the timer's mask. Bits 1 and 3 of +0x10
+  send the timer and the software event to irq instead of fiq. The events are 0x70001 and 0x70004.
 
 ### PMGR (driver at 0x80c93000)
 
@@ -264,5 +271,5 @@ gyroscope (0x6a). I2C1 holds the accelerometer (LIS3DSH, 0x1d) and the compass (
 ## Still open
 
 1. Whether the code signing switches also cover page validation.
-2. The IOP core's type and message format (Stage 2).
+2. The IOP core's exact type. The model needs no more than an armv7 core with an mmu.
 3. The SGX handler numbers and render packets (Stage 5).
