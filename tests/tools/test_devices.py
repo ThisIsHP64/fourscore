@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fourscore_tools import devicetree, kernelboot, launch, macho
+from fourscore_tools import devicetree, hfsplus_patch, kernelboot, launch, macho
 from fourscore_tools.cli import build_parser
 from fourscore_tools.devicetree import DtNode
 from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5, Device, Memory, TreeValue
@@ -148,6 +148,34 @@ def test_iphone5_activation_patch_removes_one_branch() -> None:
     old, new = (int.from_bytes(bytes.fromhex(h), "little") for h in patches[0].split(":")[2:])
     # a two byte conditional branch becomes a nop, so the code after it still starts where it did
     assert old >> 12 == 0xD and new == 0xBF00
+
+
+def test_iphone5_registration_patch_answers_not_registered() -> None:
+    capstone = pytest.importorskip("capstone")
+    md = capstone.Cs(capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB)
+    seen = {}
+    for patch in IPHONE5.file_patches:
+        path, offset, _, new = patch.split(":")
+        if path.endswith("/CommCenterClassic"):
+            code = bytes.fromhex(new).rstrip(b"\0")
+            # the text segment starts at 0x1000, the file at 0
+            for at, _, name, args in md.disasm_lite(code, int(offset, 16) + 0x1000):
+                seen[at] = f"{name} {args}".strip()
+    assert seen == {
+        0x76D8E: "nop", 0x76D90: "nop", 0x76D9A: "str r5, [sp, #0x34]", 0x76D9C: "b.w #0x7709c",
+        0x770BC: "movs r5, #1", 0x770BE: "b #0x770ca", 0x77160: "b.w #0x79584",
+    }
+
+
+def test_iphone5_keeps_the_node_that_marks_a_phone() -> None:
+    # MobileGestalt answers HasBaseband from this node, and CoreTelephony asks CommCenter nothing without it
+    assert "/baseband" not in IPHONE5.absent_hardware
+
+
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_job_programs_parse(device: Device) -> None:
+    for spec in device.job_programs:
+        hfsplus_patch.parse_job_program(spec)
 
 
 def test_empty_nvram_partitions_cover_the_image() -> None:

@@ -105,6 +105,8 @@ class Device:
     # nand-build --patch-file arguments
     file_patches: tuple[str, ...]
     symbols: KernelSymbols
+    # nand-build --job-program arguments
+    job_programs: tuple[str, ...] = ()
     # folders whose contents a ram disk root leaves out, because the whole system volume does not fit in dram
     ramdisk_empty_folders: tuple[str, ...] = ()
     # single files it leaves out
@@ -270,6 +272,8 @@ _IPHONE5_NAND: dict[str, bytes | int | str] = {
         "read-setup-clks", "read-hold-clks", "read-dccycle-clks", "write-setup-clks", "write-hold-clks")},
 }
 
+_COMMCENTER_CLASSIC = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterClassic"
+
 IPHONE5 = Device(
     machine="fourscore-n42",
     memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
@@ -304,12 +308,11 @@ IPHONE5 = Device(
         *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
-    # the baseband, bluetooth, and the camera are not planned. commcenter panics the kernel when it opens the
-    # baseband driver without a chip behind it
+    # bluetooth, the camera, and the baseband audio are not planned. the baseband node itself stays, because ios takes
+    # it as the sign of a phone: without it, CoreTelephony never asks CommCenter for a status
     # the audio coprocessor (ae2) has no model. mediaserverd waits for it forever while it sets up the sound
     # device, backboardd waits for mediaserverd, and nothing is ever drawn
     absent_hardware=(
-        "/baseband",
         "/arm-io/usb-complex/usb-ehci/hsic-baseband",
         "/arm-io/i2s1/audio-baseband-voice",
         "/arm-io/uart3/bluetooth",
@@ -330,7 +333,21 @@ IPHONE5 = Device(
     file_patches=(
         # the same activation check as on the iPhone 4: without this patch setup stops at "connect to itunes"
         "/usr/libexec/lockdownd:e926:6fd1:00bf",
+        # without a radio, CommCenterClassic answers requests for the registration status (vm 0x76d20) with nothing,
+        # which reads as unknown, and springboard shows "searching" forever. it now answers 1, not registered,
+        # without asking the radio object that does not exist, and leaves out the other registration values.
+        # the zeros replace code behind the new jump that can no longer run. ios keeps this file compressed in blocks
+        # of a fixed size, and without them the changed block does not fit
+        f"{_COMMCENTER_CLASSIC}:76160:46f61844c0f226040d987c4421460068cdf8006552f21ee9002848d00e98cdf8"
+        "38044ff0ff30cdf83c44cdf800050df22c4049f0:"
+        "02f010ba000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        f"{_COMMCENTER_CLASSIC}:75d8e:02f0f983:00bf00bf",
+        f"{_COMMCENTER_CLASSIC}:75d9a:b9f0adff0168:0d9500f07eb9",
+        f"{_COMMCENTER_CLASSIC}:760bc:0c980168:012504e0",
     ),
+    # this phone's CommCenter uses the baseband without checking that there is one, crashes, and holds up
+    # springboard. ios runs CommCenterClassic on the iphone 4 and on ipads without a radio, and that one copes
+    job_programs=(f"com.apple.CommCenter:{_COMMCENTER_CLASSIC}",),
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
     # apps, media, fonts, language data, and resources of frameworks only apps use; nothing that starts before
     # the home screen reads them. framework code is in the shared cache, so it is not affected

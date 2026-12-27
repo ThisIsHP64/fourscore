@@ -21,14 +21,20 @@ qemu-system-arm -M fourscore-n42,boot-bundle=<file> -drive if=mtd,file=nand.img,
 To get to the home screen, build the image like this. Take a picture with `screendump` in the QEMU monitor:
 
 ```
-fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs \
-    --disable-daemon com.apple.CommCenter --patch-file /usr/libexec/lockdownd:e926:6fd1:00bf --out nand.img
+python - <<'EOF' > nand-args
+from fourscore_tools.devices import IPHONE5
+for patch in IPHONE5.file_patches:
+    print("--patch-file", patch)
+for job in IPHONE5.job_programs:
+    print("--job-program", job)
+EOF
+xargs -a nand-args fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 ```
 
 With `--backboardd-env CA_ENABLE_OGL=0` as well, iOS draws with the cpu and leaves the GPU alone. That gives a second picture
 to compare the GPU's with.
 
-The patch is the one in `IPHONE5.file_patches`. Without it Setup stops at "Connect to iTunes".
+The patch of lockdownd gets Setup past "Connect to iTunes". The others, and the job, are for CommCenter: see session 8.
 
 The machine takes the iPhone 4's options `skin`, `remote-port`, and `remote-token-file`. A skin is what gives the mouse its
 five buttons. There is no artwork for this phone yet, so a layout without a picture has to do. The web remote is off unless
@@ -64,6 +70,33 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 8, 2026-12-27: CommCenter and "No Service"
+
+Stage 6, part A. The phone has no baseband, and now says so: "No Service", as on the iPhone 4. The Phone app and the
+Cellular page of Settings work.
+
+- **The crash.** iOS 7 has two versions of the program. The iPhone 5 runs `CommCenter`, which gets no controller from
+  `libTelephonyBaseband` and uses it anyway (`_TelephonyBasebandControllerRegisterForReset+0xe`), about every 10 s. The
+  iPhone 4 and the iPads without a radio run `CommCenterClassic`, which checks. `--job-program` points the job at it.
+- **"Searching..." came from two places.** SpringBoard shows it for an unknown status as well.
+  1. CoreTelephony asks MobileGestalt for `HasBaseband`, which is true when the tree has a `/baseband` node. Without one it
+     answers every request itself, with nothing, and CommCenter never sees it. The node is back in the tree.
+  2. `CommCenterClassic` has no radio object, so its handler of `kRegistrationGetProperty` (vm 0x76d20) answers with nothing
+     too. Four patches make it answer 1, not registered, and skip everything that needs the object.
+- After "not registered", SpringBoard shows "Searching..." for 15 s more before it settles on "No Service".
+- MobileGestalt keeps its answers in `/var/mobile/Library/Caches/com.apple.MobileGestalt.plist`. A data volume from before
+  this change keeps `HasBaseband` false, and "Searching...", until that file is gone.
+- `nand-build` could not patch the same compressed 64 KB block twice when the first patch made it shorter. It now uses all the
+  room up to the next block.
+
+### Checked
+
+- Three boots side by side, of a new system volume with the data of a phone past Setup: home screen, "No Service".
+- A new image: "Hello", then "No Service" in Setup, up to the license.
+- No crash log of CommCenter. `wirelessproxd` still crashes once per boot, since there is no Bluetooth.
+- The RAM disk image, which runs the unchanged `CommCenter`: 55 s without a panic.
+- The iPhone 4: its boot bundle and its patched system volume are byte identical. QEMU did not change.
 
 ## Session 7, 2026-12-27: drawing with the host's graphics card
 
@@ -213,7 +246,7 @@ What stopped it on the way, in order:
    backboardd waits for mediaserverd, and SpringBoard for backboardd. The tree now leaves out `/arm-io/ae2`, so there is no
    sound device. With it back in, the boot stops at the logo.
 3. **CommCenter.** It crashes over and over without a baseband, and SpringBoard waits for it in `CTCallCenter`. The test image
-   disables its job with `--disable-daemon`. This is a workaround: the image is not meant for everyday use yet.
+   disabled its job with `--disable-daemon`. Session 8 replaced this workaround.
 4. **I2C reads.** The driver queues a read first and sets the number of bytes to wait for after it. The model compared the two
    only when data arrived, so a read shorter than the one before it lost its interrupt and sat out a limit of 2 s. The boot
    had dozens of these, and backboardd was too slow to answer SpringBoard. The model now also compares when the count is set.

@@ -112,6 +112,7 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
                          springboard_env: dict[str, str] | None = None,
                          springboard_console: bool = False, springboard_root: bool = False,
                          disabled_daemons: list[str] | None = None,
+                         job_programs: list[str] | None = None,
                          file_patches: list[str] | None = None,
                          configd_quiet: bool = False, data_files: list[str] | None = None,
                          boot_job: list[str] | None = None,
@@ -129,6 +130,9 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
     hfsplus_patch.rewrite_fstab(str(system))
     for label in disabled_daemons or []:
         hfsplus_patch.disable_daemon(str(system), label)
+    for spec in job_programs or []:
+        label, argv = hfsplus_patch.parse_job_program(spec)
+        hfsplus_patch.set_job_program(str(system), label, argv)
     if configd_quiet:
         hfsplus_patch.patch_configd_quiet_without_wifi(str(system))
     for spec in file_patches or []:
@@ -262,7 +266,7 @@ def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
                        store: keybag.Keystore | None) -> tuple[Path, Path | None]:
     return _build_volumes(args.rootfs, data_size, work, store, args.keybagd_console,
                           not args.allow_autolock, _parse_env(args.springboard_env), args.springboard_console,
-                          args.springboard_root, args.disable_daemon, args.patch_file,
+                          args.springboard_root, args.disable_daemon, args.job_program, args.patch_file,
                           args.configd_quiet_without_wifi, args.data_file,
                           shlex.split(args.boot_job) if args.boot_job else None,
                           int(args.data_journal_mib) << 20,
@@ -1114,6 +1118,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--disable-daemon", action="append", default=[], metavar="PLIST",
                    help="debug: disable a launchd daemon job by its plist name without .plist, such as "
                         "com.apple.mediaserverd (repeatable)")
+    p.add_argument("--job-program", action="append", default=[], metavar="PLIST:/PROGRAM[:ARG...]",
+                   help="make a launchd daemon job, named by its plist without .plist, run another program of the "
+                        "root filesystem (repeatable)")
     p.add_argument("--configd-quiet-without-wifi", action="store_true",
                    help="patch configd so it announces iokit quiet without a built in network interface, which "
                         "otherwise blocks commcenter, lockdownd and datamigrator (needs the code signing boot-args)")

@@ -184,6 +184,7 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     kernel = work / "kernel.macho"
     nand = ["nand-build", "--rootfs", str(rootfs_dir / "rootfs.hfs"), "--data-size", DATA_SIZE_GIB,
             *(arg for patch in DEVICE.file_patches for arg in ("--patch-file", patch)),
+            *(arg for job in DEVICE.job_programs for arg in ("--job-program", job)),
             "--data-file", f"{LOCATION_HELPER}:{LOCATION_HELPER_GUEST}:755", "--boot-job", LOCATION_HELPER_GUEST]
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]

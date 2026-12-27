@@ -188,6 +188,27 @@ def test_disable_daemon_sets_disabled_and_keeps_the_rest(rootfs_copy: Path) -> N
     assert {k: v for k, v in after.items() if k != "Disabled"} == before
 
 
+def test_parse_job_program() -> None:
+    assert hp.parse_job_program("com.apple.x:/usr/bin/y") == ("com.apple.x", ["/usr/bin/y"])
+    assert hp.parse_job_program("com.apple.x:/usr/bin/y:-L:1") == ("com.apple.x", ["/usr/bin/y", "-L", "1"])
+    for bad in ("com.apple.x", "com.apple.x:", "com.apple.x:usr/bin/y", "../x:/usr/bin/y", ":/usr/bin/y"):
+        with pytest.raises(ValueError):
+            hp.parse_job_program(bad)
+
+
+def test_set_job_program_replaces_only_the_arguments(rootfs_copy: Path) -> None:
+    import plistlib
+    path = hp.daemon_job_path("com.apple.mediaserverd")
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
+        before = plistlib.loads(vol.read_file(vol.resolve(path, True)))
+    hp.set_job_program(str(rootfs_copy), "com.apple.mediaserverd", ["/usr/libexec/configd", "-v"])
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
+        after = plistlib.loads(vol.read_file(vol.resolve(path, True)))
+    assert after == {**before, "ProgramArguments": ["/usr/libexec/configd", "-v"]}
+    with pytest.raises(hfsplus.HfsError):
+        hp.set_job_program(str(rootfs_copy), "com.apple.mediaserverd", ["/usr/libexec/missing"])
+
+
 def test_parse_file_patch() -> None:
     assert hp.parse_file_patch("/usr/libexec/configd:f3fa:5fe0:5de0") == ("/usr/libexec/configd", 0xF3FA,
                                                                           b"\x5f\xe0", b"\x5d\xe0")
@@ -224,6 +245,18 @@ def test_patch_file_bytes_in_a_resource_compressed_file(rootfs_copy: Path) -> No
         hp.patch_file_bytes(str(copy), path, offset, old, b"\x00\x00")
     hp.patch_file_bytes(str(copy), path, offset, b"\x5d\xe0", old)
     with hfsplus.Volume(str(copy)) as vol:
+        assert vol.read_file(vol.resolve(path)) == before
+
+
+def test_patch_file_bytes_reuses_the_space_an_earlier_patch_freed(rootfs_copy: Path) -> None:
+    path, offset, size = "/usr/libexec/configd", 0xF000, 0x400
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
+        before = vol.read_file(vol.resolve(path))
+    old = before[offset:offset + size]
+    # the zeros make the compressed block much shorter, and putting the old bytes back needs all of its room again
+    hp.patch_file_bytes(str(rootfs_copy), path, offset, old, bytes(size))
+    hp.patch_file_bytes(str(rootfs_copy), path, offset, bytes(size), old)
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
         assert vol.read_file(vol.resolve(path)) == before
 
 

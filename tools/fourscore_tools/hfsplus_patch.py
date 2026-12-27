@@ -175,6 +175,9 @@ def patch_file_bytes(image_path: str, file_path: str, offset: int, old: bytes, n
                     start = index * hfsplus.DECMPFS_BLOCK_BYTES
                     entry_at = table + 4 + index * 8
                     block_off, block_len = struct.unpack_from("<II", rsrc, entry_at)
+                    if index + 1 < struct.unpack_from("<I", rsrc, table)[0]:
+                        # an earlier patch may have made this stream shorter, and the space it left is still free
+                        block_len = max(block_len, struct.unpack_from("<I", rsrc, entry_at + 8)[0] - block_off)
                     stream = _recompress_to_fit(patched[start:start + hfsplus.DECMPFS_BLOCK_BYTES], block_len)
                     _write_fork_bytes(img, vol, entry, hfsplus.FORK_RESOURCE, table + block_off, stream)
                     _write_fork_bytes(img, vol, entry, hfsplus.FORK_RESOURCE, entry_at + 4,
@@ -248,6 +251,24 @@ def daemon_job_path(label: str) -> str:
 def disable_daemon(image_path: str, label: str) -> None:
     """marks a launchd daemon job as disabled so launchd never starts it."""
     set_job_keys(image_path, daemon_job_path(label), {"Disabled": True})
+
+
+def parse_job_program(spec: str) -> tuple[str, list[str]]:
+    """splits LABEL:PROGRAM[:ARG...] into the plist name and the job's argument list."""
+    label, _, rest = spec.partition(":")
+    argv = rest.split(":")
+    daemon_job_path(label)
+    if not argv[0].startswith("/"):
+        raise ValueError(f"a job program needs an absolute path, got {spec!r}")
+    return label, argv
+
+
+def set_job_program(image_path: str, label: str, argv: list[str]) -> None:
+    """makes a launchd daemon job run another program that is already on the image."""
+    with hfsplus.Volume(image_path) as vol:
+        # a missing program would leave launchd restarting the job forever
+        vol.resolve(argv[0], follow_final_symlink=True)
+    set_job_keys(image_path, daemon_job_path(label), {"ProgramArguments": argv})
 
 
 # a profiling daemon whose program (/Developer/usr/bin/shark) is not on the retail rootfs, so the job is free to reuse
