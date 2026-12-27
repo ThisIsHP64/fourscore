@@ -381,6 +381,8 @@ def _describe_pixel(pix: PixelProgram) -> list[str]:
 
 JOB_MAGIC = 0x4A584753  # "SGXJ"
 JOB_VERSION = 3
+JOB_VERSION_543 = 4
+BIF_TILE0_REG = 0xC0C
 JOB_KIND_RENDER = 0
 JOB_KIND_TRANSFER = 1
 # packet word holding the 3d command block address (zls words, pixel event program)
@@ -405,6 +407,22 @@ def _snapshot_pages(rec: Record) -> dict[int, bytearray]:
     return pages
 
 
+def _export_job_543(rec: Record) -> bytes:
+    """an iphone 5 render: magic, version 4, packet, 16 use code base registers, 10 bif tiling registers, page count
+    and the pages. the replay reads everything else from the packet."""
+    if rec.kind_name != "render":
+        raise JobError("transfers of the sgx543 are not modelled")
+    pages = _snapshot_pages(rec)
+    first = BIF_TILE0_REG // 4
+    out = bytearray(struct.pack("<III", JOB_MAGIC, JOB_VERSION_543, rec.packet))
+    out += struct.pack("<16I", *rec.code_bases)
+    out += struct.pack("<10I", *rec.regs[first:first + 10])
+    out += struct.pack("<I", len(pages))
+    for dva in sorted(pages):
+        out += struct.pack("<I", dva) + bytes(pages[dva])
+    return bytes(out)
+
+
 def export_job(rec: Record) -> bytes:
     """a self contained job for sgx-replay: a render (its vdm stream, 3d command block and end of tile state)
     or a transfer (its packet, which the replay decodes itself), the usse code bases, the bif tiling registers
@@ -414,6 +432,8 @@ def export_job(rec: Record) -> bytes:
     and 4096 bytes."""
     if not rec.full.pages:
         raise JobError("the packet has no full memory snapshot (capture with dump-full)")
+    if rec.regs:
+        return _export_job_543(rec)
     if rec.kind_name == "transfer":
         kind, word_a, cmd, pbe = JOB_KIND_TRANSFER, rec.packet, 0, [0, 0, 0, 0]
     else:

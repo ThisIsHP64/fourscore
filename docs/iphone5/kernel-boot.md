@@ -18,13 +18,15 @@ fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -drive if=mtd,file=nand.img,format=raw,discard=unmap ...
 ```
 
-To see iOS on the screen, build the image so that iOS draws with the cpu, since the GPU has no model yet. Take a picture with
-`screendump` in the QEMU monitor:
+To get to the home screen, build the image like this. Take a picture with `screendump` in the QEMU monitor:
 
 ```
-fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --backboardd-env CA_ENABLE_OGL=0 \
+fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs \
     --disable-daemon com.apple.CommCenter --patch-file /usr/libexec/lockdownd:e926:6fd1:00bf --out nand.img
 ```
+
+With `--backboardd-env CA_ENABLE_OGL=0` as well, iOS draws with the cpu and leaves the GPU alone. That gives a second picture
+to compare the GPU's with.
 
 The patch is the one in `IPHONE5.file_patches`. Without it Setup stops at "Connect to iTunes".
 
@@ -54,6 +56,7 @@ no model, with the pc that made it.
 | SoC | `hw/arm/s5l8950/s5l8950.c` |
 | Interrupt controller, power manager and watchdog, I2C, PMU | `aic.c`, `pmgr.c`, `i2c.c`, `pmu-d1972.c` there |
 | Display pipe and CLCD, both phones | `hw/arm/s5l8930/displaypipe.c`; `s5l8950`, `panel-width`, and `panel-height` are what differs |
+| GPU, see `sgx543.md` | `sgx543.c` there; drawing in `hw/arm/s5l8930/sgx/`, both phones |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
@@ -61,6 +64,48 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 6, 2026-12-26: iOS draws with the GPU
+
+Stage 5a. iOS runs without `CA_ENABLE_OGL=0`, on an unpatched kernel. The formats are in `sgx543.md`.
+
+What was wrong on the way, in order:
+
+1. **Texture words.** The four words of `DOUTT` were read as four selectors. They are two pairs and an order bit.
+2. **Nothing drawn.** Every draw was clipped away, since region clips count tiles of 32 pixels here and not 16.
+3. **Sample formats.** Some shaders want their samples as half floats, which a field of `DOUTT` says.
+4. **Weather.** Its sky is a row of half float colours, a texture format the iPhone 4 does not have.
+
+### Checked
+
+- Setup from "Hello" to the home screen, then the lock screen, sleep and wake, Notification Center with its blur, alerts,
+  and a restart that keeps the finished Setup.
+- Every app on the first page and in the dock but Mail was opened. No render failed. Music, Weather, Reminders, Calendar, and
+  Messages look the same as when the cpu draws them.
+- Renders took 13 to 34 ms on average, with three phones running at once. The slowest seen was a blur of about 470 ms. iOS
+  tolerates it: no hang message and no panic.
+- The renderer was run on six captured renders with random damage to what it reads, 2789 times, built with the address and
+  undefined behaviour sanitizers. Nothing was reported, and no run got stuck.
+- 43 captured renders, the home screen among them, are kept for `sgx-regress` in the ignored firmware folder.
+- The iPhone 4: 62 captured renders come out the same as before the change, and a copy of a used phone boots to its home
+  screen with both renderers.
+
+### An iPhone 4 panic seen once
+
+One boot of that copy with the Vulkan renderer ended in `AppleCLCD::Exceeded aborted swap limit`, before the GPU had finished
+a frame. The driver gives each swap a deadline and panics when five have missed it (0x80885f98 to 0x80886046), so a host that
+is too slow is enough to cause it. It did not come back in 40 boots, 20 with this version and 20 with the one before any
+iPhone 5 work: idle, beside a phone that writes captures, with a busy disk, and with the graphics driver's shader cache off.
+The cause is not known, and neither is whether the older version can do it too.
+
+### Not working yet
+
+- Control Center does not open. A swipe from the bottom edge scrolls the page instead. The touch arrives where it should, so
+  this is about how iOS recognizes the edge, not about the GPU.
+- Drawing is by the host's cpu, so animations are not smooth. The Vulkan stage is next.
+- Now and then the home screen has no wallpaper and no status bar for a second or two while an app opens. It happens with the
+  GPU and with the cpu drawing (1 of 3 and 2 of 3 phones, four openings each), and the display pipe shows one plain full
+  screen window at that moment, so it is what iOS composes. Why is not known.
 
 ## Session 5, 2026-12-26: touch, buttons, and the home screen
 

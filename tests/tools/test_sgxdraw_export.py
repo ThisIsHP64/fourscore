@@ -38,3 +38,27 @@ def test_transfer_job_header() -> None:
 def test_job_needs_a_snapshot() -> None:
     with pytest.raises(sgxdraw.JobError, match="snapshot"):
         sgxdraw.export_job(transfer_record(full=False))
+
+
+def iphone5_record(kind: int) -> sgxdump.Record:
+    page = bytes(range(256)) * (sgxdump.PAGE // 256)
+    regs = tuple(0x10000 + i for i in range(0x1000))
+    return sgxdump.Record(kind=kind, kick=9, packet=PACKET, code_bases=tuple(range(0x40, 0x50)),
+                          blocks=(sgxdump.Block(PACKET, 0, 0x418AE000, bytes(0x11C)),),
+                          full=sgxdump.CodePages({PAGE_DVA: (0x4C9F8000, page)}), regs=regs)
+
+
+def test_iphone5_render_job() -> None:
+    """version 4: the packet, the code bases, and the tiling registers the capture holds, then the pages"""
+    blob = sgxdraw.export_job(iphone5_record(sgxdump.KIND_RENDER))
+    assert struct.unpack_from("<3I", blob, 0) == (sgxdraw.JOB_MAGIC, sgxdraw.JOB_VERSION_543, PACKET)
+    assert struct.unpack_from("<16I", blob, 12) == tuple(range(0x40, 0x50))
+    first = 0x10000 + sgxdraw.BIF_TILE0_REG // 4
+    assert struct.unpack_from("<10I", blob, 76) == tuple(range(first, first + 10))
+    assert struct.unpack_from("<2I", blob, 116) == (1, PAGE_DVA)
+    assert len(blob) == 124 + sgxdump.PAGE
+
+
+def test_iphone5_transfer_job_is_refused() -> None:
+    with pytest.raises(sgxdraw.JobError, match="sgx543"):
+        sgxdraw.export_job(iphone5_record(sgxdump.KIND_TRANSFER))

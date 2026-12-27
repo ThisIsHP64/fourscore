@@ -111,6 +111,8 @@ or The Apple Wiki layout.
 
 ### GPU protocol
 
+This is what the kernel driver shows. The commands, packets, and formats are in `sgx543.md`.
+
 `SGXDriver543RC2` (0x809b4000) keeps the SGX535's scheme, so the approach of `sgx535.c` carries over:
 
 - Bank 0 is broadcast, bank 1 at +0x4000 the master, and core n at +0x8000 + 0x4000 * n.
@@ -324,4 +326,4 @@ gyroscope (0x6a). I2C1 holds the accelerometer (LIS3DSH, 0x1d) and the compass (
 
 1. Whether the code signing switches also cover page validation.
 2. The IOP core's exact type. The model needs no more than an armv7 core with an mmu.
-3. The SGX handler numbers and render packets (Stage 5).
+3. The SGX's transfer packets, depth store, and multisampling. The rest is in `sgx543.md`.
