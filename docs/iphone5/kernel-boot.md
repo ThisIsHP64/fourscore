@@ -65,6 +65,63 @@ no model, with the pc that made it.
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
 
+## Session 7, 2026-12-27: drawing with the host's graphics card
+
+Stage 5b. The Vulkan pixel stage of the iPhone 4 now draws this phone too:
+
+```
+qemu-system-arm -M fourscore-n42,... -global s5l8950-sgx543.renderer=vulkan \
+    -global s5l8950-sgx543.render-device=auto -global s5l8950-sgx543.render-cache=FILE
+```
+
+The default stays `cpu`. The pictures are the same either way. What the shaders share with the iPhone 4's and where they
+differ is in `sgx543.md`.
+
+Measured alone on an i5-12600KF with an RX 9060 XT and warm caches:
+
+| | Vulkan, ms per render | Cpu, ms per render | Vulkan, pictures/s | Cpu, pictures/s |
+|---|---|---|---|---|
+| Home screen pages | 9.7 | 41.1 | 52.8 | 35.1 |
+| Notification Center | 2.9 | 14.6 | 40.3 | 25.1 |
+| Opening Settings | 4.2 | 26.1 | 43.0 | 24.1 |
+| Scrolling Settings | 2.8 | 14.0 | 47.9 | 24.7 |
+
+Pictures per second include the pauses between the swipes. One scrolled picture takes about seven renders, 20 ms together,
+so it just misses 60 Hz. Two thirds of that is work of the host's cpu around the pixels: geometry, textures, and copying the
+frame in and out. The first time a shader is needed its draw goes to the cpu; with an empty cache the slowest render took
+790 ms.
+
+### Divisions that were not exact
+
+A capture with random damage came out one step darker on the graphics card. The shaders' division corrected itself with
+`fma()` and counted on it rounding once. A driver may round twice, and then about one division in ten is off in its last
+bit. The fuzz tests did not see it, since they allow reciprocals a tolerance. The remainder is now computed in integers,
+and `usse2-division` compares the result with the host's bit for bit.
+
+The iPhone 4's shaders have the same division and were left alone, so that their text and compiled caches stay as they are.
+All 21 of its captures match the cpu. One of 90 damaged ones differed in two pixels, and matched with the new division.
+
+### Checked
+
+- 67 captured renders on the graphics card and on lavapipe: every pixel and every byte written the same as the cpu's, and
+  no draw left to the cpu.
+- Random programs, run by the shaders and by the C interpreter: no mismatch. The three tests that run the shader
+  interpreter of this phone pass on lavapipe only. The graphics card's driver does not finish compiling that shader within
+  the time limit. Phones never use it.
+- The sign of a NaN differs between graphics cards and x86, so the tests keep NaNs away from `vtst` on half floats.
+- Boots with an empty and with a warm shader cache, a restart that keeps the finished Setup, the lock and home screens,
+  Settings, Notification Center, and sleep and wake. No failed render, no hang message, and no panic.
+- 1125 renders with random damage, almost a third of them ending in an error, built with the address and undefined
+  behaviour sanitizers. Nothing was reported and nothing got stuck.
+- `fourscore-n42-test`: 62 cases.
+- The iPhone 4: its shader text and boot bundles are byte identical, `fourscore-n90-test` and the unit tests pass, and a
+  copy of a used phone boots to its home screen with both renderers.
+
+### Known issue
+
+`system_reset` in the QEMU monitor leaves the phone at the Apple logo, without a line from the kernel. The version before
+this session does the same. Quitting and starting again works.
+
 ## Session 6, 2026-12-26: iOS draws with the GPU
 
 Stage 5a. iOS runs without `CA_ENABLE_OGL=0`, on an unpatched kernel. The formats are in `sgx543.md`.
@@ -102,7 +159,7 @@ The cause is not known, and neither is whether the older version can do it too.
 
 - Control Center does not open. A swipe from the bottom edge scrolls the page instead. The touch arrives where it should, so
   this is about how iOS recognizes the edge, not about the GPU.
-- Drawing is by the host's cpu, so animations are not smooth. The Vulkan stage is next.
+- Drawing is by the host's cpu, so animations are not smooth. Session 7 changes that.
 - Now and then the home screen has no wallpaper and no status bar for a second or two while an app opens. It happens with the
   GPU and with the cpu drawing (1 of 3 and 2 of 3 phones, four openings each), and the display pipe shows one plain full
   screen window at that moment, so it is what iOS composes. Why is not known.
