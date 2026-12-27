@@ -303,6 +303,9 @@ IPHONE5 = Device(
             "voltage-states1": b"".join(struct.pack("<2I", (10**9 << 16) // hz, 0) for hz in _IPHONE5_CPU_SPEEDS)
             .ljust(_IPHONE5_VOLTAGE_STATES_BYTES, b"\x00")}),
         *_tree("/arm-io/flash-controller0/disk", _IPHONE5_NAND),
+        # iboot names the model here with a digest it carries. MobileGestalt knows the phone by it, and without it
+        # the audio server falls back to a list of sound routes that has no microphone
+        *_tree("/product", {"product-id": bytes.fromhex("93ea0fa98b3e0814a074a34fd559848430e8a7ca")}),
         # as on the iphone 4, ApplePinotLCD does not start while this is zero. the id of a real panel is not
         # known; bits 5:3 pick the panel class, and 1 selects the first
         *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
@@ -310,15 +313,12 @@ IPHONE5 = Device(
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
     # bluetooth, the camera, and the baseband audio are not planned. the baseband node itself stays, because ios takes
     # it as the sign of a phone: without it, CoreTelephony never asks CommCenter for a status
-    # the audio coprocessor (ae2) has no model. mediaserverd waits for it forever while it sets up the sound
-    # device, backboardd waits for mediaserverd, and nothing is ever drawn
+    # its usb port stays too: AppleBaseband waits for that port without a limit when the phone powers off, and the
+    # kernel panics after 30 s
     absent_hardware=(
-        "/arm-io/usb-complex/usb-ehci/hsic-baseband",
         "/arm-io/i2s1/audio-baseband-voice",
         "/arm-io/uart3/bluetooth",
-        "/arm-io/i2s2/audio-bluetooth",
         "/arm-io/isp",
-        "/arm-io/ae2",
     ),
     firmware=Firmware(
         ipsw_name="iPhone5,2_7.0.6_11B651_Restore.ipsw",

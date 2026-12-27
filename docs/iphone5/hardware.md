@@ -21,6 +21,10 @@ Stage 3 is done: iOS draws Setup on the screen with the cpu (`kernel-boot.md`, s
 Stage 4 is done: touch and the buttons work, and the phone gets through Setup to the home screen (`kernel-boot.md`, session
 5). See "Touch and buttons" below.
 
+Stage 5 is done: iOS draws with the GPU, on the cpu or on the host's graphics card (`sgx543.md`).
+
+Stage 6 is under way: "No Service" and sound work (`kernel-boot.md`, sessions 8 and 9). See "Audio" below.
+
 Source files, relative to `reference/orchard-linux`:
 
 | Topic | File |
@@ -192,7 +196,8 @@ A4's: FIFO 0x103c, commit 0x1034, done 0x1048, status 0x102c. The FIFO header iO
 
 - **Handoff.** The driver loads only if CLCD +0x60 has the panel size and bit 0 of +0x50 is set (0x80e60020). It takes the size from
   the window that pipe register 0x1038 enables, bit 8 for A and bit 9 for B (0x80bb0c20).
-- **Window.** Start corner +0x60, end corner +0x70, 14 bit fields. +0x88 and +0x8c are the scale, 0x100000 for none.
+- **Window.** Position +0x54 and size +0x58, 11 bit fields; origin in the surface +0x4c. The corners at +0x60 and +0x70 lie inside
+  the surface. +0x88 and +0x8c are the scale, 0x100000 for none.
 - **Pipe mmu**, one per window: +0x90 turns it on, and +0x98 starts a list of 64 table addresses for 4 MiB each. A table has 1024
   words with the page address in bits 31:12 and bit 0 for valid. The surface address is then an offset, usually 0. No DART is used.
 - **Interrupts.** The pipe's mask is at 0x1028 (iOS uses 0x1fa42 and 0x1fa43), the CLCD's at 0x64 and 0x68.
@@ -208,6 +213,18 @@ A4's: FIFO 0x103c, commit 0x1034, done 0x1048, status 0x102c. The FIFO header iO
   irq 21 + n.
 - GPIO has eight groups of interrupt pins instead of the A4's six.
 - CDMA has 45 channel windows. The channel registers and descriptors are the A4's (0x80a12d20, 0x80a13230).
+
+### Audio
+
+The registers are described in the headers of the models, under `qemu/hw/arm/s5l8950/`.
+
+- **AE2** (`ae2.c`) decodes compressed audio on a core of its own. `AppleA5AE2` is at 0x80461000.
+- **Ports.** `i2s0` is the A4's I2S and belongs to the codec: earpiece, headphones, microphone. `mca0` is new (`mca.c`) and
+  belongs to the speaker's amplifier. While the phone records, `i2s0` only receives.
+- **Codec.** CS42L65 on SPI3, chip select on gpio pin 87. Volume at 0x252 and 0x253; the top of the volume bar writes 0xee.
+- **Amplifier.** CS35L19 on I2C0 at 0x40. Volume at 0x10; the top of the bar writes 0x08. It makes the clocks of `mca0`.
+- **Volume**, both: half decibels, two's complement. 0x18 is 12 dB, 0x34 is -102 dB, and what lies between is mute.
+- **Tristar**, the chip of the Lightning port: THS7383 on I2C0 at 0x1a.
 
 ### Touch and buttons
 

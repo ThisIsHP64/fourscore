@@ -63,6 +63,11 @@ no model, with the pc that made it.
 | Interrupt controller, power manager and watchdog, I2C, PMU | `aic.c`, `pmgr.c`, `i2c.c`, `pmu-d1972.c` there |
 | Display pipe and CLCD, both phones | `hw/arm/s5l8930/displaypipe.c`; `s5l8950`, `panel-width`, and `panel-height` are what differs |
 | GPU, see `sgx543.md` | `sgx543.c` there; drawing in `hw/arm/s5l8930/sgx/`, both phones |
+| Audio engine and its core, speaker port | `ae2.c`, `helper-core.c`, `mca.c` in `hw/arm/s5l8950/` |
+| Codec, speaker amplifier, Lightning port chip | `codec-cs42l65.c`, `amp-cs35l19.c`, `tristar-ths7383.c` there |
+| I2S port, both phones | `hw/arm/s5l8930/i2s.c` |
+| Fifos, word clock, and the host's sound, both phones | `hw/arm/s5l8930/audio-stream.c` |
+| USB host, nothing on its ports yet | `ehci.c` in `hw/arm/s5l8950/` |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
@@ -70,6 +75,48 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 9, 2026-12-27: sound and the microphone
+
+Stage 6, part B. Ringtones, the volume buttons, and Voice Memos work, from the speaker, the earpiece, and the microphone.
+The host's sound is chosen with `-audiodev` and the machine's `audiodev`, as on the iPhone 4. The host's microphone is
+only open while the phone records.
+
+- **The audio engine (AE2)** is a helper core with firmware from the kernel's cache, and it runs that firmware here. It shares
+  its code with the flash's core.
+- **What the drivers wait for.** Without the Lightning port chip (Tristar) the codec's driver waits without end. Without
+  `/product` `product-id`, which iBoot fills in, the audio server takes a list of routes that has no microphone.
+- **Two ports.** The speaker is on `mca0`, where its amplifier makes the clocks. The codec, with the earpiece and the
+  microphone, is on `i2s0`. The volume is set in the codec and the amplifier, not in the samples.
+- **Recordings had gaps**, for two reasons. The host's microphone delivers in bursts and clocked the port with them; the port
+  now runs at the sample rate by itself. And blending the screen's two layers held up QEMU for 6 to 17 ms per frame. It is
+  now done two colours at a time, with the same results.
+- **Ringtones stopped for 0.1 s** while iOS drew, for example when the volume overlay faded. The cpu renderer took every
+  processor of the host, and the phone's cores had to wait for one. It now leaves four to them, and a render takes about 4%
+  longer. `render-threads` still sets the number.
+- **Half of the memo's waveform was missing.** The position of a layer is at pipe register +0x54, not +0x60.
+- **Powering off ended in a kernel panic** since session 8. `AppleBaseband` waits for its usb port, which was not in the
+  tree. It is back, and the usb host has a model.
+
+### Checked
+
+- Memos of noise against what went in, the last one 20 s long: no gaps, and the same delay from start to end. Two earlier ones
+  had shifts of 256 samples, one block of the host's sound server. Playback is exact.
+- The volume buttons on the earpiece, and ringtones at five volumes, up to the loudest without clipping.
+- A ringtone right after the volume overlay came up: 10 of 14 plays stopped for a moment with a thread for every processor, and
+  none of 21 with four left free.
+- Three boots side by side to the home screen. Slide to power off: reset after 22 s, 20 of which are launchd's limit for
+  `touchsetupd`. The phone counts as plugged in, so iOS restarts it instead of turning it off.
+- `fourscore-n42-test`, `fourscore-n90-test`, the tool tests, `mypy --strict`. The display tests had the model's mistake about
+  the layer's position in them and were corrected.
+- The iPhone 4: its boot bundle is byte identical. On a copy of a used phone: home screen, a ringtone, an alert, and memos
+  that match what went in.
+
+### Known issues
+
+- When QEMU is held up while the phone records, the recording loses about half a second. A `screendump` of the iPhone 4 with
+  its frame takes 150 ms and does that, before this change too.
+- The test used a virtual microphone. A real one has not been tried with this phone.
 
 ## Session 8, 2026-12-27: CommCenter and "No Service"
 
@@ -303,6 +350,7 @@ file of the boots before it.
 
 A restart takes about 90 s. mediaserverd and UserEventAgent do not exit when told to, so the kernel sits out its own limits of 30 s
 and 60 s before it unmounts and resets. Why they hang is not known; both may be waiting for hardware without a model.
+(Solved in session 9, where it takes 22 s.)
 
 ## Session 2, 2026-12-26: launchd and its daemons, from a RAM disk
 

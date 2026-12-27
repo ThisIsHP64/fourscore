@@ -172,6 +172,11 @@ def test_iphone5_keeps_the_node_that_marks_a_phone() -> None:
     assert "/baseband" not in IPHONE5.absent_hardware
 
 
+def test_iphone5_keeps_the_port_its_modem_driver_waits_for() -> None:
+    # without it, powering off ends in a kernel panic
+    assert "/arm-io/usb-complex/usb-ehci/hsic-baseband" not in IPHONE5.absent_hardware
+
+
 @pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
 def test_job_programs_parse(device: Device) -> None:
     for spec in device.job_programs:
@@ -207,3 +212,10 @@ def test_random_seed_must_fill_the_property() -> None:
     root = DtNode(props={"name": b"chosen\x00", "random-seed": bytes(64)})
     with pytest.raises(kernelboot.KernelBootError):
         kernelboot._set(root, "random-seed", bytes(8))
+
+
+def test_iphone5_names_its_model() -> None:
+    # MobileGestalt compares all 20 bytes with the digests it knows, and the audio server records nothing without a match
+    product_id = _value(DEVICES["iphone5"], "/product", "product-id")
+    assert isinstance(product_id, bytes) and len(product_id) == 20
+    assert any(product_id)
