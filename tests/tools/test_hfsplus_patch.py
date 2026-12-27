@@ -88,6 +88,32 @@ def test_encoded_value_reads_back() -> None:
         assert vol._read_decmpfs(entry, attr, kind, size) == content
 
 
+def test_smallest_encoding_reads_back_and_never_grows() -> None:
+    vol = hfsplus.Volume.__new__(hfsplus.Volume)
+    entry = hfsplus.Entry(1, "x", False, 99, 0o100644, None, None)
+    for content in (b"com.apple.backboard.checkin com.apple.backboard.watchdog " * 9, bytes(range(256))):
+        attr = hp.encode_decmpfs_smallest(content)
+        _, kind, size = struct.unpack_from("<IIQ", attr, 0)
+        assert vol._read_decmpfs(entry, attr, kind, size) == content
+        assert len(attr) <= len(hp.encode_decmpfs_inline(content))
+
+
+def test_backboardd_env_lands_in_its_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fourscore_tools import cli
+    rootfs = tmp_path / "rootfs.hfs"
+    rootfs.write_bytes(b"volume")
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def record(image: str, job: str, variables: dict[str, str]) -> dict[str, str]:
+        calls.append((job, variables))
+        return variables
+
+    monkeypatch.setattr(hp, "set_job_environment", record)
+    monkeypatch.setattr(hp, "rewrite_fstab", lambda image: "")
+    cli._build_volumes(rootfs, 0, tmp_path, disable_autolock=False, backboardd_env={"CA_ENABLE_OGL": "0"})
+    assert calls == [("/System/Library/LaunchDaemons/com.apple.backboardd.plist", {"CA_ENABLE_OGL": "0"})]
+
+
 def test_rewrite_fstab_on_the_real_rootfs(rootfs_copy: Path) -> None:
     copy = rootfs_copy
     with hfsplus.Volume(str(copy)) as vol:

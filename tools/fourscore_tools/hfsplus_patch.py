@@ -38,6 +38,19 @@ def encode_decmpfs_inline(content: bytes) -> bytes:
     return struct.pack("<IIQ", hfsplus.DECMPFS_MAGIC, hfsplus.DECMPFS_ZLIB_INLINE, len(content)) + packed
 
 
+def encode_decmpfs_smallest(content: bytes) -> bytes:
+    """like encode_decmpfs_inline, but spends time on other deflate settings to save the last few bytes."""
+    best = encode_decmpfs_inline(content)
+    header = best[:struct.calcsize("<IIQ")]
+    for level in range(1, 10):
+        for mem_level in range(1, 10):
+            for strategy in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
+                packer = zlib.compressobj(level, zlib.DEFLATED, zlib.MAX_WBITS, mem_level, strategy)
+                candidate = header + packer.compress(content) + packer.flush()
+                best = min(best, candidate, key=len)
+    return best
+
+
 def _rewrite_leaf(node: bytes, index: int, new_value: bytes) -> bytes:
     """returns node with the inline attribute record at index carrying new_value."""
     size = len(node)
@@ -85,7 +98,11 @@ def replace_inline_decmpfs(image_path: str, file_path: str, content: bytes) -> N
     with open(image_path, "r+b") as img:
         img.seek(offset)
         node = img.read(node_size)
-        patched = _rewrite_leaf(node, record_index, encode_decmpfs_inline(content))
+        try:
+            patched = _rewrite_leaf(node, record_index, encode_decmpfs_inline(content))
+        except hfsplus.HfsError:
+            # some leaves of the shipped volumes are full to a few bytes
+            patched = _rewrite_leaf(node, record_index, encode_decmpfs_smallest(content))
         img.seek(offset)
         img.write(patched)
 

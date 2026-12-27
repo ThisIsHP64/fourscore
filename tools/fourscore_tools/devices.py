@@ -306,6 +306,8 @@ IPHONE5 = Device(
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
     # the baseband, bluetooth, and the camera are not planned. commcenter panics the kernel when it opens the
     # baseband driver without a chip behind it
+    # the audio coprocessor (ae2) has no model. mediaserverd waits for it forever while it sets up the sound
+    # device, backboardd waits for mediaserverd, and nothing is ever drawn
     absent_hardware=(
         "/baseband",
         "/arm-io/usb-complex/usb-ehci/hsic-baseband",
@@ -313,6 +315,7 @@ IPHONE5 = Device(
         "/arm-io/uart3/bluetooth",
         "/arm-io/i2s2/audio-bluetooth",
         "/arm-io/isp",
+        "/arm-io/ae2",
     ),
     firmware=Firmware(
         ipsw_name="iPhone5,2_7.0.6_11B651_Restore.ipsw",

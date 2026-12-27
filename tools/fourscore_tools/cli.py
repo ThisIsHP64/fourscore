@@ -118,7 +118,8 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
                          data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES,
                          jailbreak_payload: jailbreak.Payload | None = None,
                          system_free_bytes: int = 0,
-                         system_files: list[str] | None = None) -> tuple[Path, Path | None]:
+                         system_files: list[str] | None = None,
+                         backboardd_env: dict[str, str] | None = None) -> tuple[Path, Path | None]:
     """patches a copy of the root filesystem and formats a data volume from its var template. returns both images.
 
     with a jailbreak payload the system volume is rebuilt from the patched copy (the stock one
@@ -135,6 +136,9 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
         hfsplus_patch.patch_file_bytes(str(system), path, offset, old, new)
     if springboard_env:
         hfsplus_patch.set_job_environment(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH, springboard_env)
+    if backboardd_env:
+        hfsplus_patch.set_job_environment(str(system), hfsplus_patch.daemon_job_path("com.apple.backboardd"),
+                                          backboardd_env)
     if springboard_console:
         # springboard logs through NSLog to stderr, the uart console is the only log we can read
         hfsplus_patch.set_job_keys(str(system), hfsplus_patch.SPRINGBOARD_JOB_PATH,
@@ -263,7 +267,8 @@ def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
                           shlex.split(args.boot_job) if args.boot_job else None,
                           int(args.data_journal_mib) << 20,
                           jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
-                          int(args.system_free_mib) << 20, args.system_file)
+                          int(args.system_free_mib) << 20, args.system_file,
+                          _parse_env(args.backboardd_env))
 
 
 def _build_ppn_image(args: argparse.Namespace) -> int:
@@ -1099,6 +1104,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="keep springboard's default autolock (the idle sleep that follows panics for now)")
     p.add_argument("--springboard-env", action="append", default=[], metavar="NAME=VALUE",
                    help="add an environment variable to the SpringBoard launchd job (repeatable)")
+    p.add_argument("--backboardd-env", action="append", default=[], metavar="NAME=VALUE",
+                   help="add an environment variable to the backboardd launchd job, which draws the screen since "
+                        "ios 6 (repeatable)")
     p.add_argument("--springboard-console", action="store_true",
                    help="debug: send springboard's stdout and stderr to /dev/console")
     p.add_argument("--springboard-root", action="store_true",

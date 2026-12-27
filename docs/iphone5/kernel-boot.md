@@ -18,6 +18,14 @@ fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -drive if=mtd,file=nand.img,format=raw,discard=unmap ...
 ```
 
+To see iOS on the screen, build the image so that iOS draws with the cpu, since the GPU has no model yet. Take a picture with
+`screendump` in the QEMU monitor:
+
+```
+fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --backboardd-env CA_ENABLE_OGL=0 \
+    --disable-daemon com.apple.CommCenter --out nand.img
+```
+
 With a root filesystem in memory:
 
 ```
@@ -39,10 +47,46 @@ no model, with the pc that made it.
 | Board, PMU wiring | `hw/arm/s5l8950/fourscore-n42.c` |
 | SoC | `hw/arm/s5l8950/s5l8950.c` |
 | Interrupt controller, power manager and watchdog, I2C, PMU | `aic.c`, `pmgr.c`, `i2c.c`, `pmu-d1972.c` there |
+| Display pipe and CLCD, both phones | `hw/arm/s5l8930/displaypipe.c`; `s5l8950`, `panel-width`, and `panel-height` are what differs |
+| Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 4, 2026-12-26: the first picture
+
+Stage 3. The phone shows the Apple logo, then the iOS progress bar, and within 60 s Setup's "Hello" at 640x1136, drawn by the
+cpu. The registers are under "Display" in `hardware.md`.
+
+What stopped it on the way, in order:
+
+1. **The display driver.** It needs the handoff of iBoot in the CLCD, a window in the pipe, and a panel id that is not zero.
+2. **mediaserverd.** It waits forever in an ioctl of the audio driver, because the audio coprocessor (AE2) has no model.
+   backboardd waits for mediaserverd, and SpringBoard for backboardd. The tree now leaves out `/arm-io/ae2`, so there is no
+   sound device. With it back in, the boot stops at the logo.
+3. **CommCenter.** It crashes over and over without a baseband, and SpringBoard waits for it in `CTCallCenter`. The test image
+   disables its job with `--disable-daemon`. This is a workaround: the image is not meant for everyday use yet.
+4. **I2C reads.** The driver queues a read first and sets the number of bytes to wait for after it. The model compared the two
+   only when data arrived, so a read shorter than the one before it lost its interrupt and sat out a limit of 2 s. The boot
+   had dozens of these, and backboardd was too slow to answer SpringBoard. The model now also compares when the count is set.
+
+With the GPU left on (no `CA_ENABLE_OGL`), iOS swaps frames but the screen stays black.
+
+### Checked
+
+- Three boots of 80 s with writes discarded, run at the same time: all reach Setup, with no panic, no restart, and no complaint
+  from the display model.
+- `fourscore-n42-test` 44 cases, `fourscore-n90-test` 157 cases, the SGX, VXD, and remote unit tests, 621 tool tests, and
+  `mypy --strict`.
+- The iPhone 4: bundle and seeded flash image byte identical to the ones built before the flash work, and an ephemeral boot
+  of a phone past Setup unlocks to the home screen.
+
+### Not modelled yet
+
+- Touch and buttons, so Setup cannot be left (Stage 4).
+- Dimming: the backlight level is stored but does not change the picture.
+- Pipe scaling, flipping, and the video plane. They are logged when used.
 
 ## Session 3, 2026-12-26: from a 16 GB flash
 

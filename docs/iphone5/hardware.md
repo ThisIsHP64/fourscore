@@ -16,6 +16,8 @@ models were built from is under "Read for the models".
 Stage 2 is done: the kernel boots unpatched from a 16 GB flash image with its own data volume and system keybag, and saved
 files survive restarts (`kernel-boot.md`, session 3). The flash format is in `flash.md`.
 
+Stage 3 is done: iOS draws Setup on the screen with the cpu (`kernel-boot.md`, session 4). See "Display" below.
+
 Source files, relative to `reference/orchard-linux`:
 
 | Topic | File |
@@ -155,6 +157,8 @@ further down, this is right.
 - Three controllers at 0x33200000, 0x33300000, and 0x33400000, irqs 18, 19, and 20. The header of
   `qemu/hw/arm/s5l8950/i2c.c` describes the registers.
 - Before its first transfer the driver checks that SDA and SCL read high as gpios.
+- The driver queues a read before it writes the count at +0x2c (0x8094b028 and 0x8094b1ce), so writing the count can raise the
+  "received" status too.
 
 ### PMU, Dialog D1972 (driver at 0x80bdb000)
 
@@ -175,6 +179,23 @@ I2C0, address 0x74, interrupt on gpio pin 6. Registers are read at 0x80bdc794 an
 | 0x99 | Watchdog: bit 0 arms it, bit 2 has it fed by the keepact line, gpio pin 19 |
 | 0xa5 to 0xa8 | Clock offset |
 | 0xb0 | Boot flags, 0x90 for a restart |
+
+### Display
+
+The pipe is at 0x3a100000 (irq 43), the CLCD at 0x39200000 (irq 42), and a third window at 0x39300000. The swap registers are the
+A4's: FIFO 0x103c, commit 0x1034, done 0x1048, status 0x102c. The FIFO header iOS writes is 0xa0640009.
+
+- **Handoff.** The driver loads only if CLCD +0x60 has the panel size and bit 0 of +0x50 is set (0x80e60020). It takes the size from
+  the window that pipe register 0x1038 enables, bit 8 for A and bit 9 for B (0x80bb0c20).
+- **Window.** Start corner +0x60, end corner +0x70, 14 bit fields. +0x88 and +0x8c are the scale, 0x100000 for none.
+- **Pipe mmu**, one per window: +0x90 turns it on, and +0x98 starts a list of 64 table addresses for 4 MiB each. A table has 1024
+  words with the page address in bits 31:12 and bit 0 for valid. The surface address is then an offset, usually 0. No DART is used.
+- **Interrupts.** The pipe's mask is at 0x1028 (iOS uses 0x1fa42 and 0x1fa43), the CLCD's at 0x64 and 0x68.
+- **MIPI**, 0x39500000 and 0x3f110000: the driver polls a few status bits, the rest is storage.
+- **Backlight.** LM3534 on I2C0 at 0x63: bit 0 of register 0x10 is on or off. The levels go through DWI, 0x3f700000: word at
+  +0x44, `0xa0000000 | level` with 11 bits, started at +0x40, where bit 0 reads as busy.
+- **Guess: `lcd-panel-id`.** iBoot reads it from the panel. The driver refuses 0 (0x80d5a7ac), so `devices.py` sets 1. The value of a
+  real panel is not known.
 
 ### UART, SPI, GPIO, and CDMA
 
