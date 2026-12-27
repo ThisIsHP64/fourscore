@@ -299,6 +299,9 @@ IPHONE5 = Device(
             "voltage-states1": b"".join(struct.pack("<2I", (10**9 << 16) // hz, 0) for hz in _IPHONE5_CPU_SPEEDS)
             .ljust(_IPHONE5_VOLTAGE_STATES_BYTES, b"\x00")}),
         *_tree("/arm-io/flash-controller0/disk", _IPHONE5_NAND),
+        # as on the iphone 4, ApplePinotLCD does not start while this is zero. the id of a real panel is not
+        # known; bits 5:3 pick the panel class, and 1 selects the first
+        *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
     # the baseband, bluetooth, and the camera are not planned. commcenter panics the kernel when it opens the

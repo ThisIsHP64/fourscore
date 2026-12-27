@@ -77,6 +77,12 @@ def _value(device: Device, path: str, name: str) -> bytes | int | str:
     return next(v.value for v in device.tree_values if (v.path, v.name) == (path, name))
 
 
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES.keys())
+def test_panel_driver_finds_an_id(device: Device) -> None:
+    # the kernel's panel driver refuses to start on zero, and then nothing ever reaches the screen
+    assert _value(device, "/arm-io/mipi-dsim/lcd", "lcd-panel-id") != 0
+
+
 def test_iphone5_speeds_match_the_nominal_and_boost_periods() -> None:
     # nominal-performance1 and boost-performance1 come filled in the shipped tree
     states = _value(IPHONE5, "/arm-io/pmgr", "voltage-states1")
