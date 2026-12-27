@@ -23,8 +23,14 @@ To see iOS on the screen, build the image so that iOS draws with the cpu, since 
 
 ```
 fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --backboardd-env CA_ENABLE_OGL=0 \
-    --disable-daemon com.apple.CommCenter --out nand.img
+    --disable-daemon com.apple.CommCenter --patch-file /usr/libexec/lockdownd:e926:6fd1:00bf --out nand.img
 ```
+
+The patch is the one in `IPHONE5.file_patches`. Without it Setup stops at "Connect to iTunes".
+
+The machine takes the iPhone 4's options `skin`, `remote-port`, and `remote-token-file`. A skin is what gives the mouse its
+five buttons. There is no artwork for this phone yet, so a layout without a picture has to do. The web remote is off unless
+it is given a port, and it does not start without its access code file. It only sends new pictures while QEMU has a window.
 
 With a root filesystem in memory:
 
@@ -50,9 +56,47 @@ no model, with the pc that made it.
 | Display pipe and CLCD, both phones | `hw/arm/s5l8930/displaypipe.c`; `s5l8950`, `panel-width`, and `panel-height` are what differs |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
+| Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
+| Wiring of touch, device frame, and web remote, both phones | `hw/arm/s5l8930/input.c` |
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 5, 2026-12-26: touch, buttons, and the home screen
+
+Stage 4. A finger and the five buttons work, Setup can be finished, and the phone comes back to its lock screen and home
+screen after a restart. The registers are under "Touch and buttons" in `hardware.md`.
+
+What stopped it on the way, in order:
+
+1. **The SPI driver.** It quits when a clock its port names is zero, and slots 58 to 62 of the clock table were. The touch
+   driver sits on top of it, so it never ran either, and nothing in the log said so.
+2. **Waking up.** After the power button the screen stayed black. The display driver sets a flag in the CLCD and waits for
+   the hardware to clear it.
+3. **Activation.** `lockdownd` asks Apple's server, which the emulated phone can never reach. The branch at 0xf926 (file
+   offset 0xe926) skips the path that sets the state to Activated, and the patch removes it. This is the same check, and the
+   same kind of patch, as on the iPhone 4. It changes only the image that nand-build writes.
+
+CommCenter being disabled does not hold Setup up.
+
+### Checked
+
+- Setup from "Hello" to the home screen, with no Apple ID, passcode, location, Siri, or diagnostics. Apps opened from all
+  four corners and the center. Home, power, both volume buttons, and the ringer switch.
+- A restart: the lock screen after 24 s, then the home screen, with Setup still finished.
+- Three first boots side by side: "Hello" after 79 s each (about 60 s alone), a swipe leaves it, no panic.
+- The clock agrees with the host. iOS starts in the Pacific time zone.
+- The web remote in a browser: a wrong code is refused, the picture has the right shape, a button and a swipe work.
+- `fourscore-n42-test`: 52 cases.
+- The iPhone 4 after the shared changes: bundle byte identical, `fourscore-n90-test`, the SGX, VXD, and remote unit tests,
+  and a boot with a button press, an unlock, and a volume change.
+
+### Not working yet
+
+- The volume overlay shows no level bar. There is no sound device in the tree.
+- The Phone app is empty and the status bar says "Searching...", as CommCenter is disabled.
+- The home screen has a black background. Whether the cpu drawing or something else causes it is not known.
+- Drawing is by the cpu, so animations are slow.
 
 ## Session 4, 2026-12-26: the first picture
 

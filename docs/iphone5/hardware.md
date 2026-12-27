@@ -18,6 +18,9 @@ files survive restarts (`kernel-boot.md`, session 3). The flash format is in `fl
 
 Stage 3 is done: iOS draws Setup on the screen with the cpu (`kernel-boot.md`, session 4). See "Display" below.
 
+Stage 4 is done: touch and the buttons work, and the phone gets through Setup to the home screen (`kernel-boot.md`, session
+5). See "Touch and buttons" below.
+
 Source files, relative to `reference/orchard-linux`:
 
 | Topic | File |
@@ -203,6 +206,21 @@ A4's: FIFO 0x103c, commit 0x1034, done 0x1048, status 0x102c. The FIFO header iO
   irq 21 + n.
 - GPIO has eight groups of interrupt pins instead of the A4's six.
 - CDMA has 45 channel windows. The channel registers and descriptors are the A4's (0x80a12d20, 0x80a13230).
+
+### Touch and buttons
+
+- The chip is on SPI1: chip select on gpio pin 49, interrupt on 201, and reset on 231. The driver is
+  `AppleMultitouchN1SPI`, as on the iPhone 4, and the protocol is the same. It adds command 0xee, which wakes the chip.
+- The firmware `C1F57,1` is 64,452 bytes in `N42.mtprops`, for family 0x57, version 0x0264.
+- The sensor has 20 rows and 10 columns over 50.00 x 89.00 mm. User space has its own pitch for this family
+  (`_mt_InitM68SurfaceSpecifics`, 0x32978fc8 in the shared cache): 409/92 mm for y and 749/150 mm for x. Positions run from
+  the middle of the first cell to the middle of the last, plus 42/256 of a cell at each end (0x32978b88). That is -81 to
+  4575 for x and -72 to 8518 for y, in 0.01 mm, with y running upwards.
+- The buttons are gpio pins 0 to 4: home, power, volume up, volume down, and the ringer switch, all active low but the
+  switch, which reads high at silent.
+- `AppleSamsungSPI` (0x80548ff0) needs both clocks of its port. They are slots 43 and 59 for SPI1, and 43 and 61 for SPI3.
+  Slots 58 to 62 come straight from the 24 MHz crystal.
+- CLCD register 0x2c, bit 6, has new timings taken over and clears when that is done. The driver polls it at 0x80e5c75c.
 
 ### NVRAM
 

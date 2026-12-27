@@ -327,7 +327,10 @@ IPHONE5 = Device(
     kernel_patches=(),
     jailbreak_kernel_patches=(),
     ramdisk_kernel_patches=("--root-remount-rw",),
-    file_patches=(),
+    file_patches=(
+        # the same activation check as on the iPhone 4: without this patch setup stops at "connect to itunes"
+        "/usr/libexec/lockdownd:e926:6fd1:00bf",
+    ),
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
     # apps, media, fonts, language data, and resources of frameworks only apps use; nothing that starts before
     # the home screen reads them. framework code is in the shared cache, so it is not affected

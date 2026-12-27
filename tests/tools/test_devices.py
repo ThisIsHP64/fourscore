@@ -142,6 +142,14 @@ def test_file_patches_replace_as_many_bytes(device: Device) -> None:
         assert len(bytes.fromhex(old)) == len(bytes.fromhex(new)) > 0
 
 
+def test_iphone5_activation_patch_removes_one_branch() -> None:
+    patches = [p for p in IPHONE5.file_patches if p.startswith("/usr/libexec/lockdownd:")]
+    assert len(patches) == 1
+    old, new = (int.from_bytes(bytes.fromhex(h), "little") for h in patches[0].split(":")[2:])
+    # a two byte conditional branch becomes a nop, so the code after it still starts where it did
+    assert old >> 12 == 0xD and new == 0xBF00
+
+
 def test_empty_nvram_partitions_cover_the_image() -> None:
     image = kernelboot.empty_nvram(0x2000)
     offset, names = 0, []
