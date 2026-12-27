@@ -98,8 +98,9 @@ A capture with random damage came out one step darker on the graphics card. The 
 bit. The fuzz tests did not see it, since they allow reciprocals a tolerance. The remainder is now computed in integers,
 and `usse2-division` compares the result with the host's bit for bit.
 
-The iPhone 4's shaders have the same division and were left alone, so that their text and compiled caches stay as they are.
-All 21 of its captures match the cpu. One of 90 damaged ones differed in two pixels, and matched with the new division.
+The iPhone 4's shaders had the same division and use the new one too, which `division` checks. They compile once more after
+the update. All 21 of its captures match the cpu, as before. So do 225 damaged ones on the graphics card, among them one
+that differed in two pixels with the old division.
 
 ### Checked
 
@@ -114,8 +115,8 @@ All 21 of its captures match the cpu. One of 90 damaged ones differed in two pix
 - 1125 renders with random damage, almost a third of them ending in an error, built with the address and undefined
   behaviour sanitizers. Nothing was reported and nothing got stuck.
 - `fourscore-n42-test`: 62 cases.
-- The iPhone 4: its shader text and boot bundles are byte identical, `fourscore-n90-test` and the unit tests pass, and a
-  copy of a used phone boots to its home screen with both renderers.
+- The iPhone 4: only the division in its shaders changed, and its boot bundles are byte identical. `fourscore-n90-test` and
+  the unit tests pass, and a copy of a used phone boots to its home screen with both renderers.
 
 ### Known issue
 
