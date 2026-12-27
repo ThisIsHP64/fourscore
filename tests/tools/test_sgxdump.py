@@ -169,3 +169,17 @@ def test_full_snapshot_belongs_to_the_next_record_only() -> None:
 def test_truncated_full_snapshot_ends_the_list() -> None:
     blob = sgxdump.FILE_MAGIC + full([(0x9D000000, 0x4C000000, b"")])[:-16]
     assert sgxdump.parse(blob) == []
+
+
+def test_registers_belong_to_the_records_after_them() -> None:
+    regs = struct.pack("<3I3I", sgxdump.REGS_MAGIC, 9, 3, 0x11, 0x22, 0x33)
+    render = record(1, 9, PACKET, [block(PACKET, 0, 0x48010000, words(0x10, o0=0x40))])
+    before, after = sgxdump.parse(sgxdump.FILE_MAGIC + render + regs + render)
+    assert before.regs == ()
+    assert after.regs == (0x11, 0x22, 0x33)
+
+
+def test_truncated_registers_end_the_list() -> None:
+    regs = struct.pack("<3I3I", sgxdump.REGS_MAGIC, 9, 3, 0x11, 0x22, 0x33)
+    render = record(1, 9, PACKET, [block(PACKET, 0, 0x48010000, words(0x10, o0=0x40))])
+    assert len(sgxdump.parse(sgxdump.FILE_MAGIC + render + regs[:-4])) == 1

@@ -1,6 +1,7 @@
-"""reader for the sgx535 packet capture the emulator writes with -global s5l8930-sgx535.dump=<file>.
+"""reader for the gpu packet capture the emulator writes with -global s5l8930-sgx535.dump=<file> (iphone 4) or
+-global s5l8950-sgx543.dump=<file> (iphone 5, whose captures also hold the core's registers).
 
-the layout is documented in qemu/hw/arm/s5l8930/sgx535-dump.c. a record is one job packet the hle
+the layout is documented in qemu/hw/arm/s5l8930/sgx-dump.c. a record is one job packet the hle
 microkernel drained plus the memory its words point at (blocks), followed through the sgx mmu to a
 fixed depth, so device addresses inside a packet can be resolved offline. page records carry the usse
 code pages behind the code base registers, written once and again only when they change, so each
@@ -20,6 +21,7 @@ MAP_MAGIC = 0x4D584753
 PAGE_MAGIC = 0x47584753
 BASE_MAGIC = 0x42584753
 FULL_MAGIC = 0x46584753
+REGS_MAGIC = 0x52584753
 USE_CODE_BASES = 16
 PAGE = 0x1000
 KIND_RENDER = 1
@@ -119,6 +121,8 @@ class Record:
     code_bases: tuple[int, ...] = (0,) * USE_CODE_BASES
     # every mapped page as of this packet, when the capture took a full snapshot here
     full: CodePages = EMPTY_FULL
+    # the core's registers from offset 0 up, only in captures of the sgx543
+    regs: tuple[int, ...] = ()
 
     @property
     def kind_name(self) -> str:
@@ -190,6 +194,7 @@ def parse(blob: bytes) -> list[Record]:
     code = EMPTY_CODE
     bases: tuple[int, ...] = (0,) * USE_CODE_BASES
     full = EMPTY_FULL
+    regs: tuple[int, ...] = ()
     off = len(FILE_MAGIC)
     while off + 12 <= len(blob):
         if struct.unpack_from("<I", blob, off)[0] == BASE_MAGIC:
@@ -219,6 +224,13 @@ def parse(blob: bytes) -> list[Record]:
             full = CodePages(pages)
             off = pos
             continue
+        if struct.unpack_from("<I", blob, off)[0] == REGS_MAGIC:
+            _, _, count = struct.unpack_from("<3I", blob, off)
+            if off + 12 + count * 4 > len(blob):
+                return records
+            regs = struct.unpack_from(f"<{count}I", blob, off + 12)
+            off += 12 + count * 4
+            continue
         if struct.unpack_from("<I", blob, off)[0] == MAP_MAGIC:
             _, kick, count = struct.unpack_from("<3I", blob, off)
             if off + 12 + count * 8 > len(blob):
@@ -245,7 +257,7 @@ def parse(blob: bytes) -> list[Record]:
             pos += length
         if not blocks or blocks[0].dva != packet:
             raise DumpError(f"record at file offset 0x{off:x} does not start with its packet")
-        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping, code, bases, full))
+        records.append(Record(kind, kick, packet, tuple(blocks), len(records), mapping, code, bases, full, regs))
         full = EMPTY_FULL
         off = pos
     return records
