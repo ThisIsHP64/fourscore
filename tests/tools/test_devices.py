@@ -119,6 +119,29 @@ def test_real_iphone5_bundle() -> None:
     assert chosen.props["nvram-proxy-data"] == kernelboot.empty_nvram(0x2000)
 
 
+@pytest.mark.skipif(not (N42 / IPHONE5.firmware.devicetree_name).is_file(),
+                    reason="needs the decrypted iphone 5 firmware")
+def test_iphone5_spi_clocks_run() -> None:
+    # the spi driver quits when a clock its port names is zero, and touch goes with it
+    tree = devicetree.parse((N42 / IPHONE5.firmware.devicetree_name).read_bytes())
+    table = _value(IPHONE5, "/arm-io", "clock-frequencies")
+    assert isinstance(table, bytes)
+    clocks = struct.unpack(f"<{len(table) // 4}I", table)
+    for path in ("/arm-io/spi1", "/arm-io/spi3"):
+        port = tree.find(path)
+        assert port is not None
+        ids = port.u32s("clock-ids")
+        assert ids and all(clocks[n & 0xFF] for n in ids)
+
+
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_file_patches_replace_as_many_bytes(device: Device) -> None:
+    for spec in device.file_patches:
+        path, offset, old, new = spec.split(":")
+        assert path.startswith("/") and int(offset, 16) > 0
+        assert len(bytes.fromhex(old)) == len(bytes.fromhex(new)) > 0
+
+
 def test_empty_nvram_partitions_cover_the_image() -> None:
     image = kernelboot.empty_nvram(0x2000)
     offset, names = 0, []
