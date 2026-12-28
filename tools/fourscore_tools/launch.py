@@ -41,8 +41,6 @@ APP_ID = "fourscore"
 # copy in large slices so progress reports stay cheap on multi gigabyte images
 _COPY_CHUNK = 64 << 20
 
-# the wi-fi chip model; the -nic option names it so the backend attaches to that device
-WIFI_NIC_MODEL = "bcm4329-sdio"
 NET_MODES = ("user", "none")
 # cpu = software renderer, vulkan = pixel stage on the host gpu (falls back to the cpu without one)
 RENDERERS = ("cpu", "vulkan")
@@ -272,7 +270,7 @@ def nic_option(cfg: LaunchConfig) -> list[str]:
         return ["-nic", "none"]
     if cfg.net != "user":
         raise LaunchError(f"network mode {cfg.net!r} is not one of {', '.join(NET_MODES)}")
-    opt = f"user,model={WIFI_NIC_MODEL}"
+    opt = f"user,model={cfg.device.wifi_nic}"
     for rule in cfg.hostfwd:
         opt += f",hostfwd={normalize_hostfwd(rule)}"
     return ["-nic", opt]

@@ -94,6 +94,8 @@ class Device:
     boot_args_version: int
     tree_values: tuple[TreeValue, ...]
     wifi_node: str
+    # qemu's model of the wi-fi chip; the -nic option names it so the backend attaches to that device
+    wifi_nic: str
     # nodes removed before boot because the machine does not emulate the hardware behind them
     absent_hardware: tuple[str, ...]
     firmware: Firmware
@@ -188,6 +190,7 @@ IPHONE4 = Device(
             "accel-sensitivity-calibration": struct.pack("<10I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0)}),
     ),
     wifi_node="/arm-io/sdio",
+    wifi_nic="bcm4329-sdio",
     # without their nodes the kernel never loads the drivers, so nothing waits on a chip that cannot answer:
     # bluetooth (blueTool retried every 11 s), the baseband and its spi and audio links (spi timeouts,
     # commcenter, the "restore needed" alert), the camera isp (mailbox timeouts), the ambient light sensor, the
@@ -311,6 +314,7 @@ IPHONE5 = Device(
         *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
+    wifi_nic="bcm4334-usb",
     # bluetooth, the camera, and the baseband audio are not planned. the baseband node itself stays, because ios takes
     # it as the sign of a phone: without it, CoreTelephony never asks CommCenter for a status
     # its usb port stays too: AppleBaseband waits for that port without a limit when the phone powers off, and the

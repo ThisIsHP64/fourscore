@@ -23,7 +23,8 @@ Stage 4 is done: touch and the buttons work, and the phone gets through Setup to
 
 Stage 5 is done: iOS draws with the GPU, on the cpu or on the host's graphics card (`sgx543.md`).
 
-Stage 6 is under way: "No Service" and sound work (`kernel-boot.md`, sessions 8 and 9). See "Audio" below.
+Stage 6 is under way: "No Service", sound, and Wi-Fi work (`kernel-boot.md`, sessions 8 to 10). See "Audio" and "Wi-Fi"
+below.
 
 Source files, relative to `reference/orchard-linux`:
 
@@ -225,6 +226,16 @@ The registers are described in the headers of the models, under `qemu/hw/arm/s5l
 - **Amplifier.** CS35L19 on I2C0 at 0x40. Volume at 0x10; the top of the bar writes 0x08. It makes the clocks of `mca0`.
 - **Volume**, both: half decibels, two's complement. 0x18 is 12 dB, 0x34 is -102 dB, and what lies between is mute.
 - **Tristar**, the chip of the Lightning port: THS7383 on I2C0 at 0x1a.
+
+### Wi-Fi
+
+The boot loader's requests and the message headers are at the top of `qemu/hw/arm/s5l8950/bcm4334.c`.
+
+- BCM4334 revision B2 on EHCI port 4 (HSIC), port register 0x36400060. The drivers are `AppleBCMWLANCore` and
+  `AppleBCMWLANBusInterfaceHSIC`.
+- Lines: host ready on gpio pin 54, device ready on 57, remote wake on 200, and the chip's reset on gpio 10 of the PMU
+  (register 0x72, bit 1 is the level).
+- The driver has remote wake interrupt on both edges, then reads the pin and only acts when it is high.
 
 ### Touch and buttons
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fourscore_tools import cli, launch
+from fourscore_tools import cli, devices, launch
 
 
 def _sparse_file(path: Path, size: int, chunks: dict[int, bytes]) -> None:
@@ -156,6 +156,13 @@ def test_build_argv_attaches_slirp_to_wifi_by_default(tmp_path: Path) -> None:
     assert argv[argv.index("-nic") + 1] == "user,model=bcm4329-sdio"
     # extra arguments still come last so they can override anything before them
     assert argv[-2:] == ["-d", "unimp"]
+
+
+def test_build_argv_names_the_wifi_chip_of_the_iphone5(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
+                              log_dir=tmp_path, device=devices.IPHONE5)
+    argv = launch.build_argv(cfg)
+    assert argv[argv.index("-nic") + 1] == "user,model=bcm4334-usb"
 
 
 def test_build_argv_net_none_disables_default_nic(tmp_path: Path) -> None:

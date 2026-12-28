@@ -67,7 +67,8 @@ no model, with the pc that made it.
 | Codec, speaker amplifier, Lightning port chip | `codec-cs42l65.c`, `amp-cs35l19.c`, `tristar-ths7383.c` there |
 | I2S port, both phones | `hw/arm/s5l8930/i2s.c` |
 | Fifos, word clock, and the host's sound, both phones | `hw/arm/s5l8930/audio-stream.c` |
-| USB host, nothing on its ports yet | `ehci.c` in `hw/arm/s5l8950/` |
+| USB host, and the Wi-Fi chip on its port 4 | `ehci.c`, `bcm4334.c` in `hw/arm/s5l8950/` |
+| The Wi-Fi chip's firmware, both phones | `hw/arm/s5l8930/bcm-wlan-fw.c` |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
@@ -75,6 +76,42 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 10, 2026-12-28: Wi-Fi
+
+Stage 6, part C. The phone finds the network "Fourscore", joins it, gets an address, and loads pages in Safari. After a
+restart it joins again by itself. The network is QEMU's user mode network, as on the iPhone 4, and nothing listens on the
+host. Start it with `-nic user,model=bcm4334-usb`; the launcher's tools pick the chip from the device.
+
+- **The chip** is a BCM4334 on the USB host's port 4. As on the iPhone 4, the firmware download is taken but never run, and a
+  model answers in its place. Both phones share that model; only the way messages travel differs.
+- **Events need two zero bytes at the end.** The driver drops an event that is not longer than its contents.
+- **Scans** use the newer `escan`: one event per network, then one for the end.
+- **No address after joining.** The driver waited for send credits that the model does not give. It does without them once
+  setting `tlv` is refused.
+- **Scan timeouts on an idle phone.** iOS suspends the port and stops the USB host when nothing moves. The chip has to raise
+  its wake line (gpio 200) when it has something to say. The driver reads the line's level, so the gpio model has an input
+  that keeps the level besides latching the edge.
+
+### Checked
+
+- Three phones side by side: each joined and got an address. Then 40 s with the screen locked and the USB host stopped, and a
+  connection from the host was answered. No scan timeouts, and the link stayed up. Safari loaded a page after that.
+- Three idle phones for 60 s: 13 to 14 scans each, all finished.
+- Shut down from the power off slider and started again: the address was back 17 s after the start.
+- `fourscore-n42-test` (78 cases, 8 of them for Wi-Fi), `fourscore-n90-test` (157), the SGX, VXD, and remote unit tests, the
+  tool tests, `mypy --strict`. The Wi-Fi cases of both phones also ran under the address and undefined behaviour sanitizers,
+  with damaged messages among them.
+- The iPhone 4: its boot bundle is byte identical. On a copy of a used phone: home screen, joined by itself, a page in
+  Safari, a ringtone, and a memo recording from a silent input.
+
+### Known issues
+
+- A restart inside one QEMU process hangs early, with and without Wi-Fi. The launcher is not affected, because it runs QEMU
+  with `-no-reboot`.
+- The phone counts as plugged in and never enters system sleep, so only the screen lock was tested.
+- `remote/drives-buttons-and-rotation` of the iPhone 4's tests failed once, while a phone and both test suites ran: it read
+  a byte where it expected the connection to close. It passed in more than 100 runs after that. The cause is not known.
 
 ## Session 9, 2026-12-27: sound and the microphone
 

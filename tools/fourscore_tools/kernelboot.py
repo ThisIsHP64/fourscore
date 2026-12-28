@@ -31,7 +31,7 @@ RAMDISK_COMMAND_LINE = "-v serial=3 debug=0x14e rd=md0 " + CODE_SIGNING_ARGS
 ROOT_MATCHING = ("<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
                  "<dict><key>Partition ID</key><integer>1</integer></dict></dict>")
 
-# locally administered, so it never collides with a vendor range; the qemu bcm4329-sdio model uses the same default
+# locally administered, so it never collides with a vendor range; qemu's wi-fi chips use the same default
 DEFAULT_WIFI_MAC = bytes.fromhex("024653430001")
 
 BUNDLE_MAGIC = b"FSBT"
@@ -57,7 +57,7 @@ class BootConfig:
     command_line: str = DEFAULT_COMMAND_LINE
     ecid: int = 0x0000001C008EF4C5
     serial_number: str = "FOURSC0RE001"
-    # the wi-fi chip reports its own address too; both must agree (bcm4329-sdio property mac)
+    # the wi-fi chip reports its own address too; both must agree (the mac property of qemu's chip)
     wifi_mac: bytes = DEFAULT_WIFI_MAC
     # the stub converts only r0 to virtual, so pointers inside boot_args are assumed virtual
     pointers_virtual: bool = True
