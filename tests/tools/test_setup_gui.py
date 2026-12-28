@@ -14,7 +14,7 @@ from typing import Any, Callable
 import pytest
 
 from fourscore_tools import cli, jailbreak, launch, paths, setup, setup_gui
-from fourscore_tools.devices import IPHONE4
+from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5
 
 PLENTY = 1 << 40
 
@@ -25,7 +25,8 @@ def _keys_file(path: Path) -> Path:
         if image == "RootFS":
             entries.append({"image": image, "filename": "038-5508-003.dmg", "key": "11" * 36})
         else:
-            entries.append({"image": image, "filename": f"{image}.img3", "iv": "22" * 16, "key": "33" * 32})
+            name = IPHONE4.firmware.kernelcache_name if image == "Kernelcache" else f"{image}.img3"
+            entries.append({"image": image, "filename": name, "iv": "22" * 16, "key": "33" * 32})
     path.write_text(json.dumps({"identifier": "iPhone3,1", "buildid": "9B208", "keys": entries}))
     return path
 
@@ -48,7 +49,7 @@ def downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ipsw.write_bytes(b"stand in firmware")
     # a test file cannot carry the real hash, so the expected value follows the stand in
     firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(ipsw.read_bytes()).hexdigest())
-    monkeypatch.setattr(setup, "DEVICE", replace(IPHONE4, firmware=firmware))
+    monkeypatch.setitem(DEVICES, "iphone4", replace(IPHONE4, firmware=firmware))
     (d / "notes.json").write_text('{"not": "keys"}')
     _keys_file(d / "keys.json")
     _payload(d / "g1lbertJB-main")
@@ -149,7 +150,7 @@ def test_newer_ipsw_choice_wins_over_a_slow_older_check(downloads: Path, tmp_pat
     gate = threading.Event()
     real = setup.check_ipsw
 
-    def slow(path: Path, progress: object = None) -> str:
+    def slow(path: Path, progress: object = None, phone: str = "iphone4") -> str:
         if path == wrong:
             gate.wait(10)
         return real(path)
@@ -277,7 +278,7 @@ def test_gui_needs_a_display(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _setup_args(ipsw: Path | None = None, keys: Path | None = None) -> argparse.Namespace:
-    return argparse.Namespace(ipsw=ipsw, keys=keys, jailbreak=None, force=False, keep_work=False)
+    return argparse.Namespace(ipsw=ipsw, keys=keys, jailbreak=None, force=False, keep_work=False, phone=None)
 
 
 def test_cmd_setup_without_a_display_explains_the_flags(monkeypatch: pytest.MonkeyPatch,
@@ -294,7 +295,7 @@ def test_cmd_setup_opens_the_window(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     seen: list[tuple[object, ...]] = []
 
     def fake_open(home: Path, ipsw: Path | None, keys: Path | None, payload: Path | None,
-                  start_after: bool) -> setup_gui.Outcome:
+                  start_after: bool, phone: str | None = None) -> setup_gui.Outcome:
         seen.append((ipsw, keys, start_after))
         return outcome
 
@@ -313,11 +314,10 @@ def _run_args(tmp_path: Path, bundle: Path, base: Path) -> argparse.Namespace:
 def test_run_opens_setup_when_the_default_phone_is_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                                                            capsys: pytest.CaptureFixture[str]) -> None:
     bundle, base = tmp_path / "boot.fsb", tmp_path / "nand-base.img"
-    monkeypatch.setattr(launch, "DEFAULT_BUNDLE", bundle)
-    monkeypatch.setattr(launch, "DEFAULT_BASE", base)
+    monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
     opened: list[bool] = []
 
-    def fake_open(home: Path, start_after: bool = False) -> setup_gui.Outcome:
+    def fake_open(home: Path, start_after: bool = False, phone: str | None = None) -> setup_gui.Outcome:
         opened.append(start_after)
         return setup_gui.Outcome.CLOSED
 
@@ -337,10 +337,9 @@ def test_run_with_custom_paths_skips_setup(monkeypatch: pytest.MonkeyPatch, tmp_
 
 def test_run_goes_on_after_setup_builds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     bundle, base = tmp_path / "boot.fsb", tmp_path / "nand-base.img"
-    monkeypatch.setattr(launch, "DEFAULT_BUNDLE", bundle)
-    monkeypatch.setattr(launch, "DEFAULT_BASE", base)
+    monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
 
-    def fake_open(home: Path, start_after: bool = False) -> setup_gui.Outcome:
+    def fake_open(home: Path, start_after: bool = False, phone: str | None = None) -> setup_gui.Outcome:
         bundle.write_bytes(b"bundle")
         base.write_bytes(b"base")
         return setup_gui.Outcome.START
@@ -537,3 +536,33 @@ def test_build_saves_the_chosen_location(downloads: Path, tmp_path: Path) -> Non
     events = _settle(model)
     assert any(isinstance(e, setup_gui.BuildFinished) and e.ok for e in events)
     assert location.load(home) == location.Location(48.8584, 2.2945)
+
+
+def test_picking_a_phone_looks_for_its_own_files(downloads: Path, tmp_path: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    ipsw = downloads / IPHONE5.firmware.ipsw_name
+    ipsw.write_bytes(b"other stand in")
+    firmware = replace(IPHONE5.firmware, ipsw_sha1=hashlib.sha1(ipsw.read_bytes()).hexdigest())
+    monkeypatch.setitem(DEVICES, "iphone5", replace(IPHONE5, firmware=firmware))
+    keys = downloads / "other.json"
+    keys.write_text((downloads / "keys.json").read_text().replace(IPHONE4.firmware.kernelcache_name,
+                                                                  IPHONE5.firmware.kernelcache_name))
+    model = _model(tmp_path / "home")
+    model.prefill(None, None, None, dirs=[downloads])
+    # the first phone's check is still running or unread when the choice changes
+    model.set_phone("iphone5")
+    _settle(model)
+    got = model.inputs()
+    assert model.ready() and (got.phone, got.ipsw, got.keys, got.payload) == ("iphone5", ipsw, keys, None)
+    assert "7.0.6" in model.rows[setup_gui.IPSW].message
+    model.set_phone("iphone4")
+    _settle(model)
+    assert model.inputs().keys == downloads / "keys.json" and model.cydia
+
+
+def test_remember_phone_keeps_the_other_options(tmp_path: Path) -> None:
+    from fourscore_tools import launchprefs
+
+    launchprefs.save(tmp_path, launchprefs.LaunchPrefs(renderer="cpu"))
+    setup_gui.remember_phone(tmp_path, "iphone5")
+    assert launchprefs.load(tmp_path) == launchprefs.LaunchPrefs(phone="iphone5", renderer="cpu")

@@ -11,9 +11,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import desktop, ios5, launch, launchprefs, location, remote, setup_gui
+from . import desktop, ios5, launch, launchprefs, location, paths, remote, setup_gui
+from .devices import DEVICES, Device
 from .setup_gui import GuiUnavailable, SetupFlow, SetupModel
 
+PHONE_LABELS = {phone: device.name for phone, device in DEVICES.items()}
 RENDERER_LABELS = {"vulkan": "Vulkan", "cpu": "Software"}
 SKIN_LABELS = {"black": "Black", "white": "White", "none": "None"}
 AUDIO_LABELS = {"pipewire": "PipeWire", "pa": "PulseAudio", "alsa": "ALSA", "sdl": "SDL", "none": "Off"}
@@ -31,13 +33,18 @@ class LauncherState:
     """the options on screen; save writes the ones that outlive this launch."""
 
     def __init__(self, home: Path, prefs: launchprefs.LaunchPrefs, ephemeral: bool = False, reset: bool = False,
-                 has_saved_phone: bool = True, apps_dir: Path | None = None) -> None:
+                 has_saved_phone: bool = True, apps_dir: Path | None = None, needs_setup: bool = False,
+                 fixed_phone: bool = False) -> None:
         self.home = home
         self.prefs = prefs
         self.ephemeral = ephemeral
         self.reset = reset and not ephemeral
         self.has_saved_phone = has_saved_phone
         self.apps_dir = apps_dir
+        # the chosen phone is not built yet, so it has to be set up before it can start
+        self.needs_setup = needs_setup
+        # the command line named the phone's files, so another phone cannot be picked
+        self.fixed_phone = fixed_phone
         self.notes: list[str] = []
         try:
             settings = remote.load(home)
@@ -54,6 +61,18 @@ class LauncherState:
 
     def set(self, **changes: Any) -> None:
         self.prefs = replace(self.prefs, **changes)
+
+    @property
+    def device(self) -> Device:
+        return DEVICES[self.prefs.phone]
+
+    def set_phone(self, phone: str) -> None:
+        """switches to another phone; erasing was asked for the old one, so it does not carry over."""
+        if phone != self.prefs.phone:
+            self.reset = False
+        self.set(phone=phone)
+        self.needs_setup = not paths.is_built(phone, self.home)
+        self.has_saved_phone = (paths.state_dir(phone, self.home) / launch.STATE_IMAGE_NAME).exists()
 
     def set_ephemeral(self, on: bool) -> None:
         self.ephemeral = on
@@ -135,6 +154,8 @@ class OptionsScreen(ios5.Screen):
         state, prefs = self.state, self.state.prefs
         for note in state.notes:
             form.footer(note, ios5.COLORS["bad"])
+        if not state.fixed_phone:
+            form.group([ios5.Cell("iPhone", state.device.name, accessory="chevron", action=self.open_phones)])
         form.header("Display")
         form.group([self._pick("Renderer", "renderer", RENDERER_LABELS,
                                "Vulkan draws on this computer's graphics card, and falls back to software when no "
@@ -143,23 +164,27 @@ class OptionsScreen(ios5.Screen):
                                "The frame's buttons work with the mouse. None shows the bare screen, without "
                                "buttons.")])
         form.header("Sound")
-        form.group([self._pick("Audio", "audio", AUDIO_LABELS,
-                               "The phone's speaker and microphone. The microphone is only opened while the phone "
-                               "records."),
-                    ios5.Cell("Headphones", accessory="switch", on=prefs.headphones,
-                              action=lambda: self._change(headphones=not prefs.headphones))])
-        form.footer("With Headphones on, the phone plays full stereo sound. Off sounds like its small built in "
-                    "speaker.")
+        sound = [self._pick("Audio", "audio", AUDIO_LABELS,
+                            "The phone's speaker and microphone. The microphone is only opened while the phone "
+                            "records.")]
+        if state.device.headset is not None:
+            sound.append(ios5.Cell("Headphones", accessory="switch", on=prefs.headphones,
+                                   action=lambda: self._change(headphones=not prefs.headphones)))
+        form.group(sound)
+        if state.device.headset is not None:
+            form.footer("With Headphones on, the phone plays full stereo sound. Off sounds like its small built in "
+                        "speaker.")
         form.header("Network")
         online = prefs.net != "none"
-        form.group([ios5.Cell("Internet", accessory="switch", on=online,
-                              action=lambda: self._change(net="none" if online else "user")),
-                    ios5.Cell("SSH Access", accessory="switch", on=prefs.ssh and online, enabled=online,
-                              action=(lambda: self._change(ssh=not prefs.ssh)) if online else None)])
-        if prefs.ssh and online:
-            form.footer("While the phone runs: ssh -p 2222 root@localhost.")
-        else:
-            form.footer("SSH Access forwards port 2222 of this computer to the phone.")
+        network = [ios5.Cell("Internet", accessory="switch", on=online,
+                             action=lambda: self._change(net="none" if online else "user"))]
+        if state.device.jailbreak:
+            network.append(ios5.Cell("SSH Access", accessory="switch", on=prefs.ssh and online, enabled=online,
+                                     action=(lambda: self._change(ssh=not prefs.ssh)) if online else None))
+        form.group(network)
+        if state.device.jailbreak:
+            form.footer("While the phone runs: ssh -p 2222 root@localhost." if prefs.ssh and online else
+                        "SSH Access forwards port 2222 of this computer to the phone.")
         form.header("Location")
         form.group([ios5.Cell("Location", state.location_summary(), accessory="chevron", action=self.open_location)])
         form.header("Web Remote")
@@ -183,10 +208,12 @@ class OptionsScreen(ios5.Screen):
         form.group(launch_cells)
         form.footer("Only for this start. Don't Save Changes forgets everything done on the phone when it shuts "
                     "down.")
-        tools = [ios5.Cell("Rebuild iPhone", accessory="chevron", action=self.launcher.rebuild)]
+        tools = [] if state.needs_setup else [ios5.Cell("Rebuild iPhone", accessory="chevron",
+                                                        action=self.launcher.rebuild)]
         if not state.launcher_installed():
             tools.append(ios5.Cell("Add to App Menu", centered=True, action=self.add_launcher))
-        form.group(tools)
+        if tools:
+            form.group(tools)
 
     def _pick(self, label: str, name: str, labels: dict[str, str], note: str) -> ios5.Cell:
         current = getattr(self.state.prefs, name)
@@ -196,6 +223,15 @@ class OptionsScreen(ios5.Screen):
             self.app.push(ChoiceScreen(label, labels, lambda: getattr(self.state.prefs, name),
                                        lambda value: self._change(**{name: value}), note))
         return ios5.Cell(label, labels.get(current, current), accessory="chevron", action=open_choices)
+
+    def open_phones(self) -> None:
+        assert self.app is not None
+        self.app.push(ChoiceScreen("iPhone", PHONE_LABELS, lambda: self.state.prefs.phone, self._pick_phone,
+                                   "TODO_COPY: options_phone_note"))
+
+    def _pick_phone(self, phone: str) -> None:
+        self.state.set_phone(phone)
+        self.refresh()
 
     def _change(self, **changes: Any) -> None:
         self.state.set(**changes)
@@ -249,6 +285,8 @@ class OptionsScreen(ios5.Screen):
         self.refresh()
 
     def right_button(self) -> ios5.BarButton:
+        if self.state.needs_setup:
+            return ios5.BarButton("Set Up", self.launcher.rebuild, kind="done")
         return ios5.BarButton("Start", self.launcher.start, kind="done", enabled=self.state.can_start())
 
     def left_button(self) -> None:
@@ -333,28 +371,35 @@ class Launcher:
         self.choice: Choice | None = None
         self.flow: SetupFlow | None = None
         self.options = OptionsScreen(self)
-        if needs_setup:
-            self.flow = self._flow(base=[])
+        # a phone that is built can still start, so only a first launch goes straight to the wizard
+        if needs_setup and not any(paths.is_built(phone, state.home) for phone in DEVICES):
+            self.flow = self._flow(base=[], pick_phone=not state.fixed_phone)
             app.replace(self.flow.screens(welcome=True), animate=False)
         else:
             app.replace([self.options], animate=False)
 
-    def _flow(self, base: list[ios5.Screen]) -> SetupFlow:
-        model = SetupModel(self.state.home, apps_dir=self.state.apps_dir)
+    def _flow(self, base: list[ios5.Screen], pick_phone: bool = False) -> SetupFlow:
+        model = SetupModel(self.state.home, self.state.prefs.phone, apps_dir=self.state.apps_dir)
         model.prefill(None, None, None)
         model.prefill_location()
         flow = SetupFlow(self.app, model, self.after_setup, "Choose how it runs on the next screen, then start it.",
-                         base=base)
+                         base=base, pick_phone=pick_phone)
         return flow
 
     def after_setup(self) -> None:
         # a fresh build may have changed the location, so the options reread it
         self.state.where.prefill_location()
-        self.state.has_saved_phone = True
+        if self.state.fixed_phone:
+            # its saved state may be in a folder of the user's own, which the phone's usual paths do not show
+            self.state.needs_setup = False
+            self.state.has_saved_phone = True
+        elif self.flow is not None:
+            self.state.set_phone(self.flow.model.phone)
         self.flow = None
         self.app.replace([self.options])
 
     def rebuild(self) -> None:
+        """opens the wizard for the chosen phone, whether or not it was built before."""
         self.flow = self._flow(base=[self.options])
         self.app.push(self.flow.screens(welcome=False)[0])
 
@@ -368,11 +413,12 @@ class Launcher:
 
 
 def open_launcher(home: Path, prefs: launchprefs.LaunchPrefs, needs_setup: bool, ephemeral: bool = False,
-                  reset: bool = False, has_saved_phone: bool = True) -> Choice | None:
+                  reset: bool = False, has_saved_phone: bool = True, fixed_phone: bool = False) -> Choice | None:
     """shows the options until Start (the choice) or close (None); raises GuiUnavailable without a display."""
     if not setup_gui.gui_available():
         raise GuiUnavailable("no display to open the launcher on")
-    state = LauncherState(home, prefs, ephemeral, reset, has_saved_phone)
+    state = LauncherState(home, prefs, ephemeral, reset, has_saved_phone, needs_setup=needs_setup,
+                          fixed_phone=fixed_phone)
     try:
         # the app menu entry claims windows of the phone's class, so the dock shows its icon for this one too
         app = ios5.App("Fourscore", class_name=launch.APP_ID)

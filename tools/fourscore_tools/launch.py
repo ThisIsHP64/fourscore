@@ -19,7 +19,7 @@ from typing import Callable, Iterator
 from contextlib import contextmanager
 
 from . import kernelboot, paths
-from .devices import IPHONE4, Device
+from .devices import DEFAULT_PHONE, IPHONE4, Device
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
@@ -62,10 +62,15 @@ def skin_layout(name: str, skins_dir: Path = SKINS_DIR) -> Path | None:
     return skins_dir / name / "skin.json"
 
 
-def default_render_cache() -> Path:
-    """where the vulkan renderer keeps compiled pipelines between runs, so a boot does not compile them again."""
+def default_render_cache(phone: str = DEFAULT_PHONE) -> Path:
+    """where the vulkan renderer keeps compiled pipelines between runs, so a boot does not compile them again.
+
+    each phone has its own file, since both can run at once and the last one to exit would win."""
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "fourscore" / "sgx-vk"
+    name = "sgx-vk" if phone == DEFAULT_PHONE else f"sgx-vk-{phone}"
+    return Path(base) / "fourscore" / name
+
+
 # slirp's hostfwd syntax: [tcp|udp]:[hostaddr]:hostport-[guestaddr]:guestport
 _HOSTFWD_RE = re.compile(r"(tcp|udp)?:([0-9.]*):(\d{1,5})-([0-9.]*):(\d{1,5})")
 
@@ -194,6 +199,10 @@ class LaunchConfig:
     remote_port: int | None = None
     remote_code_file: Path | None = None
 
+    def layout(self) -> Path | None:
+        """the layout file of the phone's chosen frame, or None for the bare panel."""
+        return skin_layout(self.skin, self.skins_dir / self.device.skins_folder)
+
 
 @contextmanager
 def state_lock(state_dir: Path) -> Iterator[int]:
@@ -291,7 +300,7 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
     if cfg.audio not in AUDIO_DRIVERS:
         raise LaunchError(f"audio driver {cfg.audio!r} is not one of {', '.join(AUDIO_DRIVERS)}")
     machine = f"{cfg.device.machine},boot-bundle={cfg.bundle},audiodev={AUDIODEV_ID}"
-    layout = skin_layout(cfg.skin, cfg.skins_dir)
+    layout = cfg.layout()
     if layout is not None:
         # qemu splits option values at commas, so such a path would silently set the wrong property
         if "," in str(layout):
@@ -319,20 +328,20 @@ def build_argv(cfg: LaunchConfig) -> list[str]:
         "-D", str(cfg.log_dir / "qemu.log"),
     ]
     argv += ["-audiodev", f"{cfg.audio},id={AUDIODEV_ID}"]
-    if cfg.headphones:
-        argv += ["-global", "cd3282-mikey.headphones=on"]
+    if cfg.headphones and cfg.device.headset is not None:
+        argv += ["-global", f"{cfg.device.headset}.headphones=on"]
     if cfg.qmp is not None:
         argv += ["-qmp", f"unix:{cfg.qmp},server,nowait"]
     argv += nic_option(cfg)
     if cfg.renderer not in RENDERERS:
         raise LaunchError(f"renderer {cfg.renderer!r} is not one of {', '.join(RENDERERS)}")
     if cfg.renderer != "cpu":
-        argv += ["-global", f"s5l8930-sgx535.renderer={cfg.renderer}"]
+        argv += ["-global", f"{cfg.device.gpu}.renderer={cfg.renderer}"]
         if cfg.render_cache is not None:
             # qemu splits option values at commas, so such a path would silently set the wrong property
             if "," in str(cfg.render_cache):
                 raise LaunchError(f"render cache path {cfg.render_cache} must not contain a comma")
-            argv += ["-global", f"s5l8930-sgx535.render-cache={cfg.render_cache}"]
+            argv += ["-global", f"{cfg.device.gpu}.render-cache={cfg.render_cache}"]
     return argv + cfg.extra
 
 
@@ -343,7 +352,7 @@ def check_inputs(cfg: LaunchConfig) -> None:
         raise LaunchError(f"boot bundle {cfg.bundle} not found: {SETUP_HINT}")
     if not cfg.nand.is_file():
         raise LaunchError(f"nand image {cfg.nand} not found")
-    layout = skin_layout(cfg.skin, cfg.skins_dir)
+    layout = cfg.layout()
     if layout is not None and not layout.is_file():
         raise LaunchError(f"skin layout {layout} not found")
     if cfg.qmp is not None and len(os.fsencode(cfg.qmp)) >= 108:

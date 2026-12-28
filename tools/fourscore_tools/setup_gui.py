@@ -22,10 +22,9 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Callable, Union
 
-from . import desktop, ios5, launch, location, paths, setup
+from . import desktop, ios5, launch, launchprefs, location, paths, setup
+from .devices import DEFAULT_PHONE, DEVICES, Device, Firmware
 
-IPSW_PAGE = "https://ipsw.me/iPhone3,1"
-KEYS_URL = "https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208"
 G1LBERTJB_PAGE = "https://github.com/g1lbertJB/g1lbertJB"
 G1LBERTJB_PREFIX = "g1lbertjb"
 # key lists are a few kilobytes; skipping big json keeps the search instant
@@ -147,15 +146,15 @@ def search_dirs() -> list[Path]:
     return seen
 
 
-def find_ipsw(dirs: list[Path]) -> Path | None:
+def find_ipsw(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
     for d in dirs:
-        candidate = d / setup.DEVICE.firmware.ipsw_name
+        candidate = d / DEVICES[phone].firmware.ipsw_name
         if candidate.is_file():
             return candidate
     return None
 
 
-def find_keys(dirs: list[Path]) -> Path | None:
+def find_keys(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
     for d in dirs:
         try:
             found = sorted(d.glob("*.json"))[:MAX_JSON_PER_DIR]
@@ -165,7 +164,7 @@ def find_keys(dirs: list[Path]) -> Path | None:
             try:
                 if not candidate.is_file() or candidate.stat().st_size > MAX_KEYS_BYTES:
                     continue
-                setup.check_keys(candidate)
+                setup.check_keys(candidate, phone)
             except (OSError, setup.SetupError):
                 continue
             return candidate
@@ -257,6 +256,8 @@ class SetupModel:
     """the state behind the window; every method runs on the window's thread except the workers."""
 
     home: Path
+    # the phone being set up, by its name in DEVICES
+    phone: str = DEFAULT_PHONE
     free_bytes: Callable[[Path], int] = field(default=lambda p: shutil.disk_usage(p).free)
     # builds the step runner for one build; tests swap in a fake
     make_runner: Callable[[Callable[[str, bool], None]], Callable[[list[str]], int]] | None = None
@@ -276,6 +277,8 @@ class SetupModel:
     locate_here: Callable[[], location.Location] = field(default=location.from_geoclue)
     locate_by_ip: Callable[[], location.Location] = field(default=location.from_ip)
     _lookup_generation: int = 0
+    # what prefill was given, so another phone's files are looked for the same way
+    _given: tuple[Path | None, Path | None, Path | None, list[Path] | None] = (None, None, None, None)
     building: bool = False
     events: Queue[Event] = field(default_factory=Queue)
     _runner: Any = None
@@ -284,8 +287,12 @@ class SetupModel:
 
     # facts about the destination
 
+    @property
+    def device(self) -> Device:
+        return DEVICES[self.phone]
+
     def existing(self) -> bool:
-        return any(p.exists() for p in setup.outputs(self.home))
+        return any(p.exists() for p in setup.outputs(self.home, self.phone))
 
     def free(self) -> int:
         try:
@@ -295,20 +302,35 @@ class SetupModel:
 
     def space_error(self) -> str | None:
         try:
-            setup.check_space(self.home, self.free_bytes)
+            setup.check_space(self.home, self.free_bytes, self.phone)
         except (setup.SetupError, OSError) as exc:
             return str(exc)
         return None
 
-    # choosing files
+    # choosing the phone and its files
+
+    def set_phone(self, phone: str) -> None:
+        """switches to another phone and looks for its files; the old phone's choices do not fit it."""
+        if phone == self.phone:
+            return
+        self.phone = phone
+        self.cydia = False
+        for name, row in self.rows.items():
+            # the next generation, so a check of the old phone's file that is still running is ignored
+            self.rows[name] = Row(generation=row.generation + 1)
+        self.prefill(*self._given)
 
     def prefill(self, ipsw: Path | None, keys: Path | None, payload: Path | None,
                 dirs: list[Path] | None = None) -> None:
         """uses the paths given as flags, else whatever the usual download spots hold."""
+        self._given = (ipsw, keys, payload, dirs)
         search = search_dirs() if dirs is None else dirs
-        ipsw = ipsw if ipsw is not None else find_ipsw(search)
-        keys = keys if keys is not None else find_keys(search)
-        payload = payload if payload is not None else find_payload(search)
+        ipsw = ipsw if ipsw is not None else find_ipsw(search, self.phone)
+        keys = keys if keys is not None else find_keys(search, self.phone)
+        if not self.device.jailbreak:
+            payload = None
+        elif payload is None:
+            payload = find_payload(search)
         if ipsw is not None:
             self.choose(IPSW, ipsw)
         if keys is not None:
@@ -325,12 +347,13 @@ class SetupModel:
         if name == IPSW:
             row.state = RowState.CHECKING
             row.message = "checking the firmware"
-            self._start(self._hash_ipsw, path, row.generation)
+            self._start(self._hash_ipsw, path, row.generation, self.phone)
             return
         try:
             if name == KEYS:
-                setup.check_keys(path)
-                row.message = "keys for iOS 5.1.1 (9B208)"
+                setup.check_keys(path, self.phone)
+                firmware = self.device.firmware
+                row.message = f"keys for iOS {firmware.ios_version} ({firmware.build})"
             else:
                 payload = setup.resolve_payload(path)
                 row.message = f"jailbreak bootstrap found in {payload}"
@@ -407,8 +430,8 @@ class SetupModel:
             chosen = self.rows[PAYLOAD].path
             assert chosen is not None
             payload = setup.resolve_payload(chosen)
-        return setup.SetupInputs(ipsw.path, keys.path, payload, setup.DEVICE.firmware.ipsw_sha1,
-                                 location=self.chosen_location(), set_location=True)
+        return setup.SetupInputs(ipsw.path, keys.path, payload, self.device.firmware.ipsw_sha1,
+                                 location=self.chosen_location(), set_location=True, phone=self.phone)
 
     # the app menu entry
 
@@ -451,7 +474,7 @@ class SetupModel:
         self._threads = [t for t in self._threads if t.is_alive()] + [thread]
         thread.start()
 
-    def _hash_ipsw(self, path: Path, generation: int) -> None:
+    def _hash_ipsw(self, path: Path, generation: int, phone: str) -> None:
         shown = [-1]
 
         def report(done: int, total: int) -> None:
@@ -460,7 +483,7 @@ class SetupModel:
                 shown[0] = pct
                 self.events.put(_IpswProgress(generation, pct / 100))
         try:
-            digest = setup.check_ipsw(path, report)
+            digest = setup.check_ipsw(path, report, phone)
         except (setup.SetupError, OSError) as exc:
             self.events.put(_IpswResult(generation, None, str(exc)))
         else:
@@ -482,7 +505,7 @@ class SetupModel:
             post(StepStarted(number, total, title))
             post(LogLine(f"[{number}/{total}] {title}"))
         try:
-            setup.check_space(self.home, self.free_bytes)
+            setup.check_space(self.home, self.free_bytes, inputs.phone)
             setup.run_setup(inputs, self.home, runner, log=lambda m: post(LogLine(m)), on_step=on_step)
         except Exception as exc:
             # any failure has to reach the window, or it would wait on a build that is gone
@@ -491,7 +514,7 @@ class SetupModel:
             else:
                 post(BuildFinished(False, False, str(exc)))
             return
-        post(BuildFinished(True, False, f"the phone is ready in {self.home}"))
+        post(BuildFinished(True, False, f"the phone is ready in {paths.phone_home(inputs.phone, self.home)}"))
 
     def pump(self) -> list[Event]:
         """applies queued worker events on the caller's thread and returns them for the view."""
@@ -510,7 +533,9 @@ class SetupModel:
                 if event.generation == row.generation:
                     row.progress = 1.0
                     if event.error is None:
-                        row.state, row.message = RowState.OK, "iOS 5.1.1 (9B208) for iPhone 4 (GSM), verified"
+                        firmware = self.device.firmware
+                        row.state = RowState.OK
+                        row.message = f"iOS {firmware.ios_version} ({firmware.build}) for {firmware.model}, verified"
                     else:
                         row.state, row.message = RowState.BAD, event.error
                     out.append(RowChanged(IPSW))
@@ -541,14 +566,20 @@ def _format(loc: location.Location) -> str:
     return f"{loc.lat:.{location.DECIMALS}f}, {loc.lon:.{location.DECIMALS}f}"
 
 
-ROW_TEXT = {
-    IPSW: ("Firmware", "Fourscore builds the phone from Apple's iOS 5.1.1 restore image for the "
-                       f"iPhone 4 (GSM), {setup.DEVICE.firmware.ipsw_name}.", "Get it from ipsw.me", IPSW_PAGE),
-    KEYS: ("Firmware Keys", "The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
-                            "save the page, for example as keys.json.", "Get the keys from ipsw.me", KEYS_URL),
-    PAYLOAD: ("g1lbertJB", "A copy of the g1lbertJB repository holds the jailbreak bootstrap.",
-              "Get it on GitHub", G1LBERTJB_PAGE),
-}
+ROW_TITLES = {IPSW: "Firmware", KEYS: "Firmware Keys", PAYLOAD: "g1lbertJB"}
+
+
+def row_text(name: str, firmware: Firmware) -> tuple[str, str, str]:
+    """what a file is, and the label and address of the link to get it."""
+    if name == IPSW:
+        return (f"Fourscore builds the phone from Apple's iOS {firmware.ios_version} restore image for the "
+                f"{firmware.model}, {firmware.ipsw_name}.", "Get it from ipsw.me", firmware.ipsw_page)
+    if name == KEYS:
+        return ("The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
+                "save the page, for example as keys.json.", "Get the keys from ipsw.me", firmware.keys_url)
+    return ("A copy of the g1lbertJB repository holds the jailbreak bootstrap.", "Get it on GitHub", G1LBERTJB_PAGE)
+
+
 COLORS = ios5.COLORS
 # the build log keeps the phone's dark look rather than the linen
 LOG_COLORS = {"background": "#1c1d20", "foreground": "#d6d6d8"}
@@ -566,11 +597,13 @@ class SetupFlow:
     """the wizard over one SetupModel inside an ios5.App; on_done runs from the Thank You screen.
 
     rebuild starts at the firmware screen instead of the welcome slider, for a phone
-    that is already built. base holds the screens that stay under the Thank You screen."""
+    that is already built. base holds the screens that stay under the Thank You screen.
+    pick_phone lets the user choose the phone, which comes before its files."""
 
     def __init__(self, app: Any, model: SetupModel, on_done: Callable[[], None], done_hint: str,
-                 base: list[Any] | None = None) -> None:
+                 base: list[Any] | None = None, pick_phone: bool = False) -> None:
         self.app, self.model = app, model
+        self.pick_phone = pick_phone
         self.base = list(base or [])
         self.on_done = on_done
         self.done_hint = done_hint
@@ -585,7 +618,10 @@ class SetupFlow:
         self.app.root.after(POLL_MS, self.poll)
 
     def screens(self, welcome: bool) -> list[Any]:
-        return [WelcomeScreen(self)] if welcome else [FileScreen(self, IPSW)]
+        return [WelcomeScreen(self)] if welcome else [self.first_step()]
+
+    def first_step(self) -> Any:
+        return PhoneScreen(self) if self.pick_phone else FileScreen(self, IPSW)
 
     # worker events
 
@@ -729,7 +765,30 @@ class WelcomeScreen(_FlowScreen):
         form.y = ios5.SCREEN_H - ios5.NAV_H - 10
 
     def on_return(self) -> None:
-        self.flow.app.push(FileScreen(self.flow, IPSW))
+        self.flow.app.push(self.flow.first_step())
+
+
+class PhoneScreen(_FlowScreen):
+    """which phone to build."""
+    title = "iPhone"
+
+    def content(self, form: ios5.Form) -> None:
+        form.paragraph("TODO_COPY: setup_phone_intro", 15)
+        form.gap(10)
+        chosen = self.model.phone
+        form.group([ios5.Cell(device.name, f"iOS {device.firmware.ios_version}", accessory="check",
+                              on=phone == chosen, chosen=phone == chosen, action=self._picker(phone))
+                    for phone, device in DEVICES.items()])
+
+    def _picker(self, phone: str) -> Callable[[], None]:
+        return lambda: self.pick(phone)
+
+    def pick(self, phone: str) -> None:
+        self.model.set_phone(phone)
+        self.refresh()
+
+    def right_button(self) -> ios5.BarButton:
+        return self.next_button(lambda: FileScreen(self.flow, IPSW), True)
 
 
 class FileScreen(_FlowScreen):
@@ -738,10 +797,10 @@ class FileScreen(_FlowScreen):
     def __init__(self, flow: SetupFlow, name: str) -> None:
         super().__init__(flow)
         self.name = name
-        self.title = ROW_TEXT[name][0]
+        self.title = ROW_TITLES[name]
 
     def content(self, form: ios5.Form) -> None:
-        _, explain, link_text, url = ROW_TEXT[self.name]
+        explain, link_text, url = row_text(self.name, self.model.device.firmware)
         form.paragraph(explain, 15)
         form.gap(10)
         form.group(file_cells(self, self.name, "Choose File..."))
@@ -751,6 +810,8 @@ class FileScreen(_FlowScreen):
         ok = self.model.rows[self.name].state is RowState.OK
         if self.name == IPSW:
             return self.next_button(lambda: FileScreen(self.flow, KEYS), ok)
+        if not self.model.device.jailbreak:
+            return self.next_button(lambda: wizard_location(self.flow), ok)
         return self.next_button(lambda: JailbreakScreen(self.flow), ok)
 
 
@@ -784,7 +845,7 @@ def choose_file(screen: _FlowScreen, name: str) -> None:
                                          mustexist=True)
     else:
         types = [("Firmware", "*.ipsw")] if name == IPSW else [("Key list", "*.json")]
-        chosen = filedialog.askopenfilename(parent=root, title=f"Choose the {ROW_TEXT[name][0].lower()}",
+        chosen = filedialog.askopenfilename(parent=root, title=f"Choose the {ROW_TITLES[name].lower()}",
                                             initialdir=start, filetypes=[*types, ("All files", "*")])
     if chosen:
         model.choose(name, Path(chosen))
@@ -805,7 +866,8 @@ class JailbreakScreen(_FlowScreen):
         if model.cydia:
             form.header("g1lbertJB Folder")
             form.group(file_cells(self, PAYLOAD, "Choose Folder..."))
-            form.link(ROW_TEXT[PAYLOAD][2], ROW_TEXT[PAYLOAD][3])
+            _, link_text, url = row_text(PAYLOAD, model.device.firmware)
+            form.link(link_text, url)
 
     def pick(self, on: bool) -> None:
         self.model.set_cydia(on)
@@ -813,8 +875,7 @@ class JailbreakScreen(_FlowScreen):
 
     def right_button(self) -> ios5.BarButton:
         ok = not self.model.cydia or self.model.rows[PAYLOAD].state is RowState.OK
-        return self.next_button(lambda: LocationScreen(self.flow.app, self.model, ios5.SETUP,
-                                                       next_screen=lambda: ReviewScreen(self.flow)), ok)
+        return self.next_button(lambda: wizard_location(self.flow), ok)
 
 
 class LocationScreen(ios5.Screen):
@@ -887,6 +948,11 @@ class LocationScreen(ios5.Screen):
         return ios5.BarButton(back.label, leave, kind="back", enabled=self.valid())
 
 
+def wizard_location(flow: SetupFlow) -> LocationScreen:
+    """the location screen as a step of the wizard, with the last look after it."""
+    return LocationScreen(flow.app, flow.model, ios5.SETUP, next_screen=lambda: ReviewScreen(flow))
+
+
 class ReviewScreen(_FlowScreen):
     title = "Ready"
 
@@ -898,19 +964,22 @@ class ReviewScreen(_FlowScreen):
             chosen = None
         form.paragraph("Fourscore builds the phone with these choices. It takes a minute or two.", 15)
         form.gap(10)
-        form.group([ios5.Cell("Firmware", "iOS 5.1.1"),
-                    ios5.Cell("Firmware Keys", "9B208"),
-                    ios5.Cell("Jailbreak", "Install" if model.cydia else "Off"),
+        device = model.device
+        jailbreak = [ios5.Cell("Jailbreak", "Install" if model.cydia else "Off")] if device.jailbreak else []
+        form.group([ios5.Cell("iPhone", device.name),
+                    ios5.Cell("Firmware", f"iOS {device.firmware.ios_version}"),
+                    ios5.Cell("Firmware Keys", device.firmware.build),
+                    *jailbreak,
                     ios5.Cell("Location", _format(chosen) if chosen else "None")])
         form.header("Storage")
-        form.group([ios5.Cell("Folder", str(model.home)),
+        form.group([ios5.Cell("Folder", str(paths.phone_home(model.phone, model.home))),
                     ios5.Cell("Free Space", _gib(model.free()))])
         space = model.space_error()
         if space is not None:
             form.footer(f"Not enough space: {space}. Free some space, or set FOURSCORE_HOME to a folder on a "
                         "bigger disk.", COLORS["bad"])
         else:
-            form.footer(f"Building needs {_gib(setup.MIN_FREE_BYTES)} free while it runs.")
+            form.footer(f"Building needs {_gib(setup.min_free_bytes(model.phone))} free while it runs.")
         if model.existing():
             form.footer("A phone is already built here. Building replaces it; your saved phone and its data "
                         "are kept.")
@@ -1017,14 +1086,15 @@ class ThankYouScreen(_FlowScreen):
 
 
 def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | None = None,
-               payload: Path | None = None, start_after: bool = False) -> Outcome:
+               payload: Path | None = None, start_after: bool = False, phone: str | None = None) -> Outcome:
     """shows the setup wizard until it is closed; raises GuiUnavailable when there is no display.
 
-    start_after only changes the wording: the caller starts the phone on Outcome.START."""
+    start_after only changes the wording: the caller starts the phone on Outcome.START.
+    phone leaves out the question which one to build."""
     if not gui_available():
         raise GuiUnavailable("no display to open the setup window on")
     home = home if home is not None else paths.data_home()
-    model = SetupModel(home)
+    model = SetupModel(home, phone or DEFAULT_PHONE)
     model.prefill(ipsw, keys, payload)
     model.prefill_location()
     try:
@@ -1035,18 +1105,34 @@ def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | 
     outcome = [Outcome.CLOSED]
 
     def done() -> None:
+        try:
+            remember_phone(home, model.phone)
+        except OSError as exc:
+            app.alert("Could Not Save the Options", str(exc), [ios5.AlertButton("OK", preferred=True)])
+            return
         outcome[0] = Outcome.START
         app.close()
 
     hint = ("Start it now." if start_after else "Start it now, or later from the app menu or with ./fourscore.")
-    flow = SetupFlow(app, model, done, hint)
+    flow = SetupFlow(app, model, done, hint, pick_phone=phone is None)
     set_icon(app)
     install_close(app, lambda: flow, outcome)
-    app.replace(flow.screens(welcome=not model.existing()), animate=False)
+    app.replace(flow.screens(welcome=not any(paths.is_built(name, home) for name in DEVICES)), animate=False)
     app.run()
     if outcome[0] is Outcome.CLOSED and flow.result is not None and flow.result.ok:
         return Outcome.BUILT
     return outcome[0]
+
+
+def remember_phone(home: Path, phone: str) -> None:
+    """makes phone the one the next launch starts; the other options stay as they were."""
+    try:
+        prefs = launchprefs.load(home)
+    except launchprefs.PrefsError:
+        # the launch itself reports a damaged file, and starts with the defaults
+        prefs = launchprefs.LaunchPrefs()
+    if prefs.phone != phone:
+        launchprefs.save(home, launchprefs.merged(prefs, phone=phone))
 
 
 def set_icon(app: Any) -> None:

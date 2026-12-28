@@ -40,8 +40,8 @@ def _hex(value: object, length: int | None, what: str) -> bytes:
     return raw
 
 
-# the wiki names images in lowercase; the tools pick these three out by their ipsw.me names
-_IMAGE_NAMES = {"devicetree": "DeviceTree", "kernelcache": "Kernelcache", "rootfs": "RootFS"}
+# the wiki names images in lowercase; the tools pick these out by their ipsw.me names
+_IMAGE_NAMES = {"applelogo": "AppleLogo", "devicetree": "DeviceTree", "kernelcache": "Kernelcache", "rootfs": "RootFS"}
 
 
 def _single(value: object, what: str) -> object:

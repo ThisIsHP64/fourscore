@@ -85,7 +85,7 @@ def test_key_loading_accepts_the_apple_wiki_shape(tmp_path: Path) -> None:
     db = keys.load(path)
     assert {name: k.image for name, k in db.items()} == {
         "kernelcache.release.n42": "Kernelcache", "DeviceTree.n42ap.img3": "DeviceTree",
-        "logo.img3": "applelogo", "root.dmg": "RootFS"}
+        "logo.img3": "AppleLogo", "root.dmg": "RootFS"}
     assert db["kernelcache.release.n42"].key == b"\x02" * 32
     assert db["kernelcache.release.n42"].iv == b"\x01" * 16
     assert not db["root.dmg"].is_img3

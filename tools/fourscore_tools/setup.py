@@ -23,16 +23,10 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import jailbreak, keys, location, paths
-from .devices import IPHONE4
+from .devices import DEFAULT_PHONE, DEVICES, Device
 
-# the phone setup builds
-DEVICE = IPHONE4
 # the images the pipeline decrypts; the key file may hold more, which are ignored
 REQUIRED_KEY_IMAGES = ("Kernelcache", "DeviceTree", "AppleLogo", "RootFS")
-# the whole data partition, so the phone shows its full 16 GB capacity
-DATA_SIZE_GIB = "11.96875"
-# 15 GiB nand image plus the decrypted rootfs and the rebuilt system volume in the work dir
-MIN_FREE_BYTES = 20 << 30
 PARTIAL_SUFFIX = ".partial"
 # the guest helper that gives the phone the location chosen on the host (tools/guestlocation); it is
 # committed prebuilt, so setup needs no ios toolchain. it runs at every boot from the reused sharktrace job
@@ -62,6 +56,12 @@ class SetupInputs:
     location: location.Location | None = None
     # False leaves an earlier location choice as it was
     set_location: bool = False
+    # the phone to build, by its name in DEVICES
+    phone: str = DEFAULT_PHONE
+
+    @property
+    def device(self) -> Device:
+        return DEVICES[self.phone]
 
 
 @dataclass(frozen=True)
@@ -87,6 +87,11 @@ def sha1_file(path: Path, progress: Callable[[int, int], None] | None = None) ->
     return digest.hexdigest()
 
 
+def check_jailbreak(phone: str) -> None:
+    if not DEVICES[phone].jailbreak:
+        raise SetupError("TODO_COPY: jailbreak_unsupported")
+
+
 def resolve_payload(path: Path) -> Path:
     """accepts a g1lbertJB checkout or its payload folder and returns the payload folder."""
     candidates = [path, path / "payload"]
@@ -108,18 +113,18 @@ def _existing_parent(path: Path) -> Path:
     return path
 
 
-def outputs(home: Path) -> tuple[Path, Path]:
-    return home / paths.BUNDLE_NAME, home / paths.BASE_IMAGE_NAME
+def outputs(home: Path, phone: str = DEFAULT_PHONE) -> tuple[Path, Path]:
+    return paths.bundle_path(phone, home), paths.base_image_path(phone, home)
 
 
-def check_existing(home: Path, force: bool) -> None:
+def check_existing(home: Path, force: bool, phone: str = DEFAULT_PHONE) -> None:
     if not force:
-        present = [str(p) for p in outputs(home) if p.exists()]
+        present = [str(p) for p in outputs(home, phone) if p.exists()]
         if present:
             raise SetupError(f"a phone is already built ({', '.join(present)}); pass --force to rebuild it")
 
 
-def check_keys(keys_path: Path) -> None:
+def check_keys(keys_path: Path, phone: str = DEFAULT_PHONE) -> None:
     if not keys_path.is_file():
         raise SetupError(f"key file {keys_path} not found")
     try:
@@ -131,6 +136,9 @@ def check_keys(keys_path: Path) -> None:
     missing = [name for name in REQUIRED_KEY_IMAGES if name not in have]
     if missing:
         raise SetupError(f"key file {keys_path} has no entry for {', '.join(missing)}")
+    # every phone's list has the same images, so only the kernel's file name says whose keys these are
+    if DEVICES[phone].firmware.kernelcache_name not in keydb:
+        raise SetupError("TODO_COPY: keys_wrong_phone")
 
 
 def check_helper(helper: Path = LOCATION_HELPER) -> None:
@@ -142,19 +150,25 @@ def check_helper(helper: Path = LOCATION_HELPER) -> None:
         raise SetupError(f"the checkout path {helper.parents[2]} must not contain a colon")
 
 
-def check_space(home: Path, free_bytes: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free) -> None:
+def min_free_bytes(phone: str = DEFAULT_PHONE) -> int:
+    return DEVICES[phone].setup_free_gib << 30
+
+
+def check_space(home: Path, free_bytes: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
+                phone: str = DEFAULT_PHONE) -> None:
+    needed = min_free_bytes(phone)
     where = _existing_parent(home)
     free = free_bytes(where)
-    if free < MIN_FREE_BYTES:
-        raise SetupError(f"setup needs {MIN_FREE_BYTES >> 30} GiB free under {where}, only {free >> 30} GiB are free")
+    if free < needed:
+        raise SetupError(f"setup needs {needed >> 30} GiB free under {where}, only {free >> 30} GiB are free")
 
 
-def check_ipsw(ipsw: Path, progress: Callable[[int, int], None] | None = None) -> str:
-    """returns the sha1 after confirming it is the one supported firmware."""
+def check_ipsw(ipsw: Path, progress: Callable[[int, int], None] | None = None, phone: str = DEFAULT_PHONE) -> str:
+    """returns the sha1 after confirming it is the phone's one supported firmware."""
     if not ipsw.is_file():
         raise SetupError(f"ipsw {ipsw} not found")
     digest = sha1_file(ipsw, progress)
-    firmware = DEVICE.firmware
+    firmware = DEVICES[phone].firmware
     if digest != firmware.ipsw_sha1:
         raise SetupError(f"{ipsw} is not the {firmware.ipsw_name} this emulator needs "
                          f"(sha1 {digest}, expected {firmware.ipsw_sha1})")
@@ -163,17 +177,19 @@ def check_ipsw(ipsw: Path, progress: Callable[[int, int], None] | None = None) -
 
 def check_inputs(ipsw: Path, keys_path: Path, payload: Path | None, home: Path, force: bool = False,
                  free_bytes: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
-                 progress: Callable[[int, int], None] | None = None) -> SetupInputs:
+                 progress: Callable[[int, int], None] | None = None, phone: str = DEFAULT_PHONE) -> SetupInputs:
     """validates everything before a byte is written; the slow ipsw hash goes last."""
-    check_existing(home, force)
+    if payload is not None:
+        check_jailbreak(phone)
+    check_existing(home, force, phone)
     check_helper()
     if not ipsw.is_file():
         raise SetupError(f"ipsw {ipsw} not found")
-    check_keys(keys_path)
+    check_keys(keys_path, phone)
     resolved = resolve_payload(payload) if payload is not None else None
-    check_space(home, free_bytes)
-    digest = check_ipsw(ipsw, progress)
-    return SetupInputs(ipsw, keys_path, resolved, digest)
+    check_space(home, free_bytes, phone)
+    digest = check_ipsw(ipsw, progress, phone)
+    return SetupInputs(ipsw, keys_path, resolved, digest, phone=phone)
 
 
 def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
@@ -182,18 +198,20 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
     decrypted = work / "decrypted"
     rootfs_dir = work / "rootfs"
     kernel = work / "kernel.macho"
-    nand = ["nand-build", "--rootfs", str(rootfs_dir / "rootfs.hfs"), "--data-size", DATA_SIZE_GIB,
-            *(arg for patch in DEVICE.file_patches for arg in ("--patch-file", patch)),
-            *(arg for job in DEVICE.job_programs for arg in ("--job-program", job)),
-            *(arg for daemon in DEVICE.disabled_daemons for arg in ("--disable-daemon", daemon)),
-            *(arg for row in DEVICE.removed_settings for arg in ("--remove-setting", row)),
+    device = inputs.device
+    size = [] if device.data_size_gib is None else ["--data-size", device.data_size_gib]
+    nand = ["nand-build", "--device", inputs.phone, "--rootfs", str(rootfs_dir / "rootfs.hfs"), *size,
+            *(arg for patch in device.file_patches for arg in ("--patch-file", patch)),
+            *(arg for job in device.job_programs for arg in ("--job-program", job)),
+            *(arg for daemon in device.disabled_daemons for arg in ("--disable-daemon", daemon)),
+            *(arg for row in device.removed_settings for arg in ("--remove-setting", row)),
             "--data-file", f"{LOCATION_HELPER}:{LOCATION_HELPER_GUEST}:755", "--boot-job", LOCATION_HELPER_GUEST]
     if inputs.payload is not None:
         nand += ["--jailbreak", str(inputs.payload)]
     nand += [*extra_nand_args, "--out", str(nand_out)]
-    patch_args = list(DEVICE.kernel_patches)
+    patch_args = list(device.kernel_patches)
     if inputs.payload is not None:
-        patch_args += DEVICE.jailbreak_kernel_patches
+        patch_args += device.jailbreak_kernel_patches
     return [
         Step("decrypting firmware images",
              ["extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(decrypted)]),
@@ -201,10 +219,11 @@ def recipe(inputs: SetupInputs, work: Path, bundle_out: Path, nand_out: Path,
              ["rootfs-extract", "--ipsw", str(inputs.ipsw), "--keys", str(inputs.keys), "--out", str(rootfs_dir)]),
         Step("patching the kernel",
              ["kernel-patch", *patch_args,
-              "--kernel", str(decrypted / DEVICE.firmware.kernel_name), "--out", str(kernel)]),
+              "--kernel", str(decrypted / device.firmware.kernel_name), "--out", str(kernel)]),
         Step("building the boot bundle",
-             ["kernel-prep", "--kernel", str(kernel), "--devicetree", str(decrypted / DEVICE.firmware.devicetree_name),
-              "--logo", str(decrypted / DEVICE.firmware.logo_name), "--out", str(bundle_out)]),
+             ["kernel-prep", "--device", inputs.phone, "--kernel", str(kernel),
+              "--devicetree", str(decrypted / device.firmware.devicetree_name),
+              "--logo", str(decrypted / device.firmware.logo_name), "--out", str(bundle_out)]),
         Step("building the phone's flash" + (" with the jailbreak" if inputs.payload else ""), nand),
     ]
 
@@ -220,12 +239,13 @@ def run_setup(inputs: SetupInputs, home: Path, run_command: RunCommand, keep_wor
 
     outputs are written as .partial files and renamed only after every step passed, so an
     interrupted setup never leaves something run would mistake for a working phone."""
-    home.mkdir(parents=True, exist_ok=True)
-    bundle, base = outputs(home)
+    phone_home = paths.phone_home(inputs.phone, home)
+    phone_home.mkdir(parents=True, exist_ok=True)
+    bundle, base = outputs(home, inputs.phone)
     partials = [_partial(bundle), _partial(base)]
     for p in partials:
         p.unlink(missing_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="setup-work-", dir=home))
+    work = Path(tempfile.mkdtemp(prefix="setup-work-", dir=phone_home))
     succeeded = False
     try:
         steps = recipe(inputs, work, partials[0], partials[1], extra_nand_args)
@@ -248,7 +268,7 @@ def run_setup(inputs: SetupInputs, home: Path, run_command: RunCommand, keep_wor
             "jailbreak": inputs.payload is not None,
             "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         }
-        (home / paths.SETUP_RECORD_NAME).write_text(json.dumps(record, indent=1) + "\n")
+        paths.setup_record_path(inputs.phone, home).write_text(json.dumps(record, indent=1) + "\n")
         if inputs.set_location:
             if inputs.location is not None:
                 location.save(home, inputs.location)
@@ -263,11 +283,12 @@ def run_setup(inputs: SetupInputs, home: Path, run_command: RunCommand, keep_wor
         else:
             shutil.rmtree(work, ignore_errors=True)
         if not succeeded and not keep_work:
-            # the data home was empty before a first setup; leave nothing behind but saved state
-            try:
-                home.rmdir()
-            except OSError:
-                pass
+            # the folders were empty before a first setup; leave nothing behind but saved state
+            for folder in dict.fromkeys((phone_home, home)):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    break
     return bundle, base
 
 
@@ -295,23 +316,31 @@ def location_from_args(args: argparse.Namespace) -> tuple[location.Location | No
     return None, False
 
 
+def _run_flags(phone: str) -> str:
+    """what ./fourscore needs to start this phone when the saved options do not name it."""
+    return "" if phone == DEFAULT_PHONE else f" --phone {phone}"
+
+
 def cmd_setup(args: argparse.Namespace, run_command: RunCommand,
               start_phone: Callable[[], int] | None = None) -> int:
     """builds from flags, or opens the setup window when the flags leave the files out."""
     home = paths.data_home()
+    if args.phone is not None and args.jailbreak is not None:
+        check_jailbreak(args.phone)
     if args.ipsw is None or args.keys is None:
         return _cmd_setup_window(args, home, start_phone)
+    phone = args.phone or DEFAULT_PHONE
     try:
         chosen, set_location = location_from_args(args)
         inputs = check_inputs(args.ipsw, args.keys, args.jailbreak, home, force=args.force,
-                              progress=_hash_progress())
+                              progress=_hash_progress(), phone=phone)
         inputs = dataclasses.replace(inputs, location=chosen, set_location=set_location)
         print(file=sys.stderr)
         run_setup(inputs, home, run_command, keep_work=args.keep_work)
     except (SetupError, location.LocationError) as exc:
         print(f"\nerror: {exc}", file=sys.stderr)
         return 1
-    print(f"\nthe phone is ready in {home}")
+    print(f"\nthe phone is ready in {paths.phone_home(phone, home)}")
     chosen_now = None
     try:
         chosen_now = location.load(home)
@@ -319,11 +348,11 @@ def cmd_setup(args: argparse.Namespace, run_command: RunCommand,
         pass
     print(f"it reports {chosen_now.describe()} as its location; change it with ./fourscore location" if chosen_now
           else "it reports no location; give it one with ./fourscore location")
-    state_image = home / paths.STATE_DIR_NAME / "nand.img"
+    state_image = paths.state_dir(phone, home) / "nand.img"
     if state_image.exists():
-        print(f"your existing phone ({state_image}) was kept; ./fourscore --reset erases it and starts "
-              "again from the new build")
-    print("start it with ./fourscore, or add it to the app menu with ./fourscore install-launcher")
+        print(f"your existing phone ({state_image}) was kept; ./fourscore{_run_flags(phone)} --reset erases it "
+              "and starts again from the new build")
+    print(f"start it with ./fourscore{_run_flags(phone)}, or add it to the app menu with ./fourscore install-launcher")
     return 0
 
 
@@ -331,10 +360,14 @@ def _cmd_setup_window(args: argparse.Namespace, home: Path, start_phone: Callabl
     from . import setup_gui
 
     try:
-        outcome = setup_gui.open_setup(home, args.ipsw, args.keys, args.jailbreak, start_after=False)
+        outcome = setup_gui.open_setup(home, args.ipsw, args.keys, args.jailbreak, start_after=False,
+                                       phone=args.phone)
     except setup_gui.GuiUnavailable as exc:
+        phone = args.phone or DEFAULT_PHONE
+        jailbreak_flag = " [--jailbreak g1lbertJB]" if DEVICES[phone].jailbreak else ""
         print(f"error: {exc}; without a window, pass the files as flags:\n"
-              f"  ./fourscore setup --ipsw {DEVICE.firmware.ipsw_name} --keys keys.json [--jailbreak g1lbertJB]",
+              f"  ./fourscore setup{_run_flags(phone)} --ipsw {DEVICES[phone].firmware.ipsw_name} "
+              f"--keys keys.json{jailbreak_flag}",
               file=sys.stderr)
         return 2
     if outcome is setup_gui.Outcome.START and start_phone is not None:

@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .devices import DEFAULT_PHONE, DEVICES
+
 HOME_ENV = "FOURSCORE_HOME"
 BUNDLE_NAME = "boot.fsb"
 BASE_IMAGE_NAME = "nand-base.img"
@@ -27,17 +29,32 @@ def data_home() -> Path:
     return base / "fourscore"
 
 
-def bundle_path() -> Path:
-    return data_home() / BUNDLE_NAME
+def phone_home(phone: str = DEFAULT_PHONE, home: Path | None = None) -> Path:
+    """where one phone's files live. the first phone stays at the top, where it was before there were two.
+
+    the options, the location, and the web remote's settings are shared and stay in the data home."""
+    if phone not in DEVICES:
+        raise ValueError(f"unknown phone {phone!r}")
+    home = home if home is not None else data_home()
+    return home if phone == DEFAULT_PHONE else home / phone
 
 
-def base_image_path() -> Path:
-    return data_home() / BASE_IMAGE_NAME
+def bundle_path(phone: str = DEFAULT_PHONE, home: Path | None = None) -> Path:
+    return phone_home(phone, home) / BUNDLE_NAME
 
 
-def state_dir() -> Path:
-    return data_home() / STATE_DIR_NAME
+def base_image_path(phone: str = DEFAULT_PHONE, home: Path | None = None) -> Path:
+    return phone_home(phone, home) / BASE_IMAGE_NAME
 
 
-def setup_record_path() -> Path:
-    return data_home() / SETUP_RECORD_NAME
+def state_dir(phone: str = DEFAULT_PHONE, home: Path | None = None) -> Path:
+    return phone_home(phone, home) / STATE_DIR_NAME
+
+
+def setup_record_path(phone: str = DEFAULT_PHONE, home: Path | None = None) -> Path:
+    return phone_home(phone, home) / SETUP_RECORD_NAME
+
+
+def is_built(phone: str = DEFAULT_PHONE, home: Path | None = None) -> bool:
+    """whether setup has built this phone, so that it can start."""
+    return bundle_path(phone, home).is_file() and base_image_path(phone, home).is_file()

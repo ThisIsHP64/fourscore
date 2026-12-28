@@ -20,6 +20,9 @@ DEFAULT_RUN_ARGS: tuple[str, ...] = ()
 # what entries pinned before the launcher existed; such an entry would override the saved renderer
 OLD_DEFAULT_RUN_ARGS = ("--renderer", "vulkan")
 
+GENERIC_NAME = "iPhone Emulator"
+COMMENT = "TODO_COPY: app_menu_comment"
+
 # characters the exec key reserves inside a quoted argument (spec section "the exec key")
 _EXEC_ESCAPED = ('\\', '"', "`", "$")
 # characters that force an exec argument into quotes
@@ -65,8 +68,8 @@ def desktop_entry(script: Path, icon: Path, run_args: list[str]) -> str:
         "Type=Application",
         "Version=1.0",
         "Name=Fourscore",
-        "GenericName=iPhone 4 Emulator",
-        "Comment=Boot the emulated iPhone 4 with its saved state",
+        f"GenericName={GENERIC_NAME}",
+        f"Comment={COMMENT}",
         f"Exec={exec_line}",
         f"Icon={_value(str(icon))}",
         "Terminal=false",

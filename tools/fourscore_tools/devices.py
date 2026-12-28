@@ -62,11 +62,23 @@ class TreeValue:
 class Firmware:
     """the one supported restore image and the files the extract step makes from it."""
 
+    # the phone's exact model, as ipsw.me names it
+    model: str
+    ios_version: str
+    build: str
+    # where the user finds the restore image and its keys
+    ipsw_page: str
+    keys_url: str
     ipsw_name: str
     ipsw_sha1: str
     kernel_name: str
     devicetree_name: str
     logo_name: str
+
+    @property
+    def kernelcache_name(self) -> str:
+        """the kernelcache's name in the ipsw and in key lists, which tells the phones' key lists apart."""
+        return self.kernel_name.removesuffix(".macho")
 
 
 @dataclass(frozen=True)
@@ -85,8 +97,11 @@ class KernelSymbols:
 
 @dataclass(frozen=True)
 class Device:
-    # the qemu machine type
+    # what the setup and options screens call the phone
+    name: str
+    # the qemu machine type, and its gpu, which takes the renderer options
     machine: str
+    gpu: str
     memory: Memory
     panel: Panel
     # the kernel's pe_identify_machine panics with "epoch mismatch" on any other version
@@ -120,6 +135,16 @@ class Device:
     flash_format: Literal["yaftl", "sftl"] = "yaftl"
     # the version of the system keybag this ios writes
     keybag_version: int = 3
+    # size of the data volume setup asks for, in gib; None takes the whole partition
+    data_size_gib: str | None = None
+    # what a build needs while it runs: the image, the decrypted root filesystem, and the rebuilt system volume
+    setup_free_gib: int = 20
+    # whether setup can jailbreak it. the ssh server comes with the jailbreak
+    jailbreak: bool = False
+    # the qemu device that can report headphones in the jack
+    headset: str | None = None
+    # folder of its frames under assets/skins; empty for the folder itself
+    skins_folder: str = ""
 
 
 # an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue
@@ -174,7 +199,9 @@ _ACCELEROMETER: dict[str, bytes | int | str] = {
 }
 
 IPHONE4 = Device(
+    name="iPhone 4",
     machine="fourscore-n90",
+    gpu="s5l8930-sgx535",
     # the top of dram is carved out the way iboot does it: video memory and the persistent ram the
     # kernel scans for a previous panic log, both described by the /vram and /pram tree nodes
     memory=Memory(virt_base=0x80000000, phys_base=0x40000000, dram_size=0x20000000,
@@ -223,6 +250,11 @@ IPHONE4 = Device(
         "/arm-io/amc",
     ),
     firmware=Firmware(
+        model="iPhone 4 (GSM)",
+        ios_version="5.1.1",
+        build="9B208",
+        ipsw_page="https://ipsw.me/iPhone3,1",
+        keys_url="https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208",
         ipsw_name="iPhone3,1_5.1.1_9B208_Restore.ipsw",
         ipsw_sha1="1209f57051f675d0328c08a894b073589f9eeb20",
         kernel_name="kernelcache.release.n90.macho",
@@ -248,6 +280,10 @@ IPHONE4 = Device(
     removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x802F44E8, exit1=0x8019EA4A, external_method=0x80234B50,
                           registry_root=0x8031A254),
+    # the whole data partition, so the phone shows its full 16 GB capacity
+    data_size_gib="11.96875",
+    jailbreak=True,
+    headset="cd3282-mikey",
 )
 
 
@@ -293,7 +329,9 @@ _IPHONE5_NAND: dict[str, bytes | int | str] = {
 _COMMCENTER_CLASSIC = "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterClassic"
 
 IPHONE5 = Device(
+    name="iPhone 5",
     machine="fourscore-n42",
+    gpu="s5l8950-sgx543",
     memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
                   vram_size=0x00800000, pram_size=0x00100000, reserved_top=0x01000000),
     panel=Panel(width=640, height=1136),
@@ -341,6 +379,11 @@ IPHONE5 = Device(
         "/arm-io/isp",
     ),
     firmware=Firmware(
+        model="iPhone 5 (Global)",
+        ios_version="7.0.6",
+        build="11B651",
+        ipsw_page="https://ipsw.me/iPhone5,2",
+        keys_url="https://api.ipsw.me/v4/keys/ipsw/iPhone5,2/11B651",
         ipsw_name="iPhone5,2_7.0.6_11B651_Restore.ipsw",
         ipsw_sha1="5d053695d6423943f17a91efbdc17ca39df12c3b",
         kernel_name="kernelcache.release.n42.macho",
@@ -409,7 +452,12 @@ IPHONE5 = Device(
     ramdisk_missing_files=("/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist",),
     flash_format="sftl",
     keybag_version=4,
+    # a build peaks at 6.5, and the saved phone starts as a copy of the 2 gib image
+    setup_free_gib=10,
+    skins_folder="iphone5",
 )
 
-# the names the command line knows the phones by
+# the phone commands and saved options mean when they name none
+DEFAULT_PHONE = "iphone4"
+# the names the command line and the saved options know the phones by
 DEVICES = {"iphone4": IPHONE4, "iphone5": IPHONE5}

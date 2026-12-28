@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
+import struct
 from pathlib import Path
 
 import pytest
 
 from fourscore_tools import cli, devices, launch
+from fourscore_tools.devices import DEVICES, IPHONE5, Device
 
 
 def _sparse_file(path: Path, size: int, chunks: dict[int, bytes]) -> None:
@@ -356,9 +359,10 @@ def test_check_inputs_reports_missing_skin(tmp_path: Path) -> None:
     launch.check_inputs(cfg)
 
 
-def test_shipped_skins_exist() -> None:
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_shipped_skins_exist(device: Device) -> None:
     for name in launch.SKINS:
-        layout = launch.skin_layout(name)
+        layout = launch.LaunchConfig(device=device, skin=name).layout()
         if layout is not None:
             assert layout.is_file()
             assert (layout.parent / "frame.png").is_file()
@@ -525,3 +529,33 @@ def test_build_argv_remote_refuses_comma_and_missing_code(tmp_path: Path) -> Non
     cfg.remote_code_file = tmp_path / "a,b"
     with pytest.raises(launch.LaunchError, match="comma"):
         launch.build_argv(cfg)
+
+
+def test_build_argv_names_the_iphone5s_devices(tmp_path: Path) -> None:
+    cfg = launch.LaunchConfig(device=IPHONE5, renderer="vulkan", render_cache=tmp_path / "rc", headphones=True,
+                              skins_dir=tmp_path)
+    argv = launch.build_argv(cfg)
+    assert "s5l8950-sgx543.renderer=vulkan" in argv and f"s5l8950-sgx543.render-cache={tmp_path / 'rc'}" in argv
+    assert argv[2].endswith(f",skin={tmp_path / 'iphone5' / 'black' / 'skin.json'}")
+    # it has no model of a headset chip, and qemu would complain about the unknown device
+    assert not any("headphones" in arg or "sgx535" in arg for arg in argv)
+
+
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+@pytest.mark.parametrize("skin", [name for name in launch.SKINS if name != "none"])
+def test_shipped_layouts_fit_their_picture_and_panel(device: Device, skin: str) -> None:
+    path = launch.LaunchConfig(device=device, skin=skin).layout()
+    assert path is not None
+    table = json.loads(path.read_text())
+    width, height = table["size"]
+    # the size in the picture's own header, which qemu compares with the layout
+    assert (path.parent / table["frame"]).read_bytes()[16:24] == struct.pack(">II", width, height)
+    x, y = table["screen"]
+    screen = (x, y, device.panel.width, device.panel.height)
+    buttons = table["buttons"]
+    assert set(buttons) == {"home", "power", "ringer", "volume-up", "volume-down"}
+    for left, top, w, h in (screen, *buttons.values()):
+        assert left >= 0 and top >= 0 and left + w <= width and top + h <= height
+    for left, top, w, h in buttons.values():
+        # a button over the panel would take its touches
+        assert left + w <= x or left >= x + device.panel.width or top + h <= y or top >= y + device.panel.height

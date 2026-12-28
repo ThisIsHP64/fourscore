@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from . import (bootlogo, codesign, desktop, devicetree, devprefs, dyldcache, gdbtrace, hfsplus, hfsplus_patch, hfsplus_writer, img3, ioreg, jailbreak, kernelboot, kcalls, kernelpatch,
                kernelps, kernelstack, keybag, keys, launch, launchprefs, location, lwvm, remote, lzss, macho, nandcrypto, nandimg, paths, pds, ppnimg, ramdisk, rootfs, setup, sftl, sgxdraw, sgxdump, sgxprog, sgxregress, userspace,
                usse, vsvfl, yaftl)
-from .devices import DEVICES, IPHONE4
+from .devices import DEFAULT_PHONE, DEVICES, IPHONE4
 
 
 def _ipsw_members(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -655,10 +655,20 @@ def _notify(summary: str, body: str) -> None:
         pass
 
 
-def _needs_setup(args: argparse.Namespace) -> bool:
+def _phone_files(args: argparse.Namespace, phone: str) -> tuple[Path, Path, Path]:
+    """the bundle, base image, and state folder of a run: the paths given as flags, else the phone's own.
+
+    looked up now rather than at import, so FOURSCORE_HOME set after loading still counts."""
+    return (Path(args.bundle) if args.bundle else paths.bundle_path(phone),
+            Path(args.base) if args.base else paths.base_image_path(phone),
+            Path(args.state_dir) if args.state_dir else paths.state_dir(phone))
+
+
+def _needs_setup(args: argparse.Namespace, phone: str) -> bool:
     """true when run would use the setup outputs and they are not built yet; custom paths fail as before."""
-    defaults = Path(args.bundle) == launch.DEFAULT_BUNDLE and Path(args.base) == launch.DEFAULT_BASE
-    return defaults and not (launch.DEFAULT_BUNDLE.is_file() and launch.DEFAULT_BASE.is_file())
+    bundle, base, _ = _phone_files(args, phone)
+    defaults = bundle == paths.bundle_path(phone) and base == paths.base_image_path(phone)
+    return defaults and not paths.is_built(phone)
 
 
 def _shows_launcher(args: argparse.Namespace) -> bool:
@@ -679,12 +689,12 @@ def _upgrade_app_menu_entry() -> None:
         print(f"warning: could not update the app menu entry ({exc})", file=sys.stderr)
 
 
-def _setup_before_run() -> str | None:
+def _setup_before_run(phone: str) -> str | None:
     """opens the setup window for a first launch; returns why the phone cannot start, or None to go on."""
     from . import setup_gui
 
     try:
-        outcome = setup_gui.open_setup(paths.data_home(), start_after=True)
+        outcome = setup_gui.open_setup(paths.data_home(), start_after=True, phone=phone)
     except setup_gui.GuiUnavailable:
         return launch.SETUP_HINT
     if outcome is not setup_gui.Outcome.START:
@@ -694,9 +704,6 @@ def _setup_before_run() -> str | None:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """boots the phone in a window; the nand image persists between runs unless --ephemeral."""
-    # looked up now rather than at import, so FOURSCORE_HOME set after loading still counts
-    state_dir = Path(args.state_dir) if args.state_dir else paths.state_dir()
-
     def fail(message: str) -> int:
         print(f"error: {message}", file=sys.stderr)
         if args.notify:
@@ -724,7 +731,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # damaged options must not keep the phone from starting
         print(f"warning: {exc}; using the default options", file=sys.stderr)
         saved = launchprefs.LaunchPrefs()
-    prefs = launchprefs.merged(saved, args.renderer, args.skin, args.audio, args.net, args.headphones)
+    prefs = launchprefs.merged(saved, args.renderer, args.skin, args.audio, args.net, args.headphones, args.phone)
     ephemeral, reset = args.ephemeral, args.reset
 
     opened = False
@@ -732,9 +739,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         from . import launcher_gui, setup_gui
 
         try:
-            choice = launcher_gui.open_launcher(home, prefs, needs_setup=_needs_setup(args), ephemeral=ephemeral,
-                                                reset=reset,
-                                                has_saved_phone=(state_dir / launch.STATE_IMAGE_NAME).exists())
+            saved_image = _phone_files(args, prefs.phone)[2] / launch.STATE_IMAGE_NAME
+            # paths given as flags belong to one phone, so the window cannot offer the other
+            fixed = bool(args.bundle or args.base or args.state_dir)
+            choice = launcher_gui.open_launcher(home, prefs, needs_setup=_needs_setup(args, prefs.phone),
+                                                ephemeral=ephemeral, reset=reset,
+                                                has_saved_phone=saved_image.exists(), fixed_phone=fixed)
             opened = True
         except setup_gui.GuiUnavailable as exc:
             print(f"warning: {exc}; starting with the saved options", file=sys.stderr)
@@ -743,10 +753,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print("the launcher was closed, the phone was not started", file=sys.stderr)
                 return 0
             prefs, ephemeral, reset = choice.prefs, choice.ephemeral, choice.reset
-    if not opened and _needs_setup(args):
-        message = _setup_before_run()
+    if not opened and _needs_setup(args, prefs.phone):
+        message = _setup_before_run(prefs.phone)
         if message is not None:
             return fail(message)
+    bundle, base, state_dir = _phone_files(args, prefs.phone)
+    render_cache = launch.default_render_cache(prefs.phone) if args.render_cache is None else (
+        Path(args.render_cache) if args.render_cache else None)
     hostfwd = list(args.hostfwd) + [rule for rule in prefs.hostfwd() if rule not in args.hostfwd]
     if hostfwd and prefs.net == "none":
         return fail("--hostfwd needs a network, it cannot go with --net none")
@@ -775,19 +788,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         # taken before a reset can delete the image, and held until qemu exits
         with launch.state_lock(state_dir) as lock_fd:
             if ephemeral:
-                nand = Path(args.base)
+                nand = base
             else:
-                nand, fresh = launch.ensure_state_image(Path(args.base), state_dir, reset=reset, progress=report)
+                nand, fresh = launch.ensure_state_image(base, state_dir, reset=reset, progress=report)
                 if fresh:
-                    print(f"\ncreated persistent nand image {nand} from {args.base}", file=sys.stderr)
+                    print(f"\ncreated persistent nand image {nand} from {base}", file=sys.stderr)
                 else:
                     print(f"using persistent nand image {nand}", file=sys.stderr)
-            cfg = launch.LaunchConfig(qemu=Path(args.qemu), bundle=Path(args.bundle), nand=nand, log_dir=state_dir,
+            cfg = launch.LaunchConfig(device=DEVICES[prefs.phone], qemu=Path(args.qemu), bundle=bundle,
+                                      nand=nand, log_dir=state_dir,
                                       ephemeral=ephemeral, display=args.display,
                                       qmp=Path(args.qmp) if args.qmp else None, net=prefs.net,
                                       hostfwd=hostfwd, renderer=prefs.renderer, skin=prefs.skin,
                                       audio=prefs.audio, headphones=prefs.headphones,
-                                      render_cache=Path(args.render_cache) if args.render_cache else None,
+                                      render_cache=render_cache,
                                       extra=extra, inherit_fds=(lock_fd,),
                                       location=chosen.boot_value() if chosen else None,
                                       remote_port=remote_port, remote_code_file=remote_file)
@@ -1327,7 +1341,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_watch)
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
-    p.add_argument("--base", default=str(launch.DEFAULT_BASE),
+    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="TODO_COPY: phone_flag_help")
+    # the paths default to None because they follow the phone, which the options window can still change
+    p.add_argument("--base", default=None,
                    help="built nand image the persistent copy starts from (default from ./fourscore setup, under $FOURSCORE_HOME or ~/.local/share/fourscore)")
     p.add_argument("--state-dir", default=None,
                    help="directory for the persistent nand.img and run logs (default the state folder next to the base image)")
@@ -1335,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="discard the persistent image and start again from the base image (erases the phone)")
     p.add_argument("--ephemeral", action="store_true",
                    help="boot the base image with writes discarded at exit, the persistent image is untouched")
-    p.add_argument("--bundle", default=str(launch.DEFAULT_BUNDLE), help="boot bundle from kernel-prep (default from ./fourscore setup)")
+    p.add_argument("--bundle", default=None, help="boot bundle from kernel-prep (default from ./fourscore setup)")
     p.add_argument("--qemu", default=str(launch.DEFAULT_QEMU), help="qemu-system-arm binary")
     p.add_argument("--display", default="sdl", choices=("sdl", "none"),
                    help="sdl opens a window (default), none runs headless")
@@ -1363,7 +1379,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="report headphones in the phone's jack, so ios plays full range stereo instead of tuning "
                         "the sound for its small built in speaker (default on); --no-headphones plays as the "
                         "speaker")
-    p.add_argument("--render-cache", default=str(launch.default_render_cache()), metavar="PATH",
+    p.add_argument("--render-cache", default=None, metavar="PATH",
                    help="pipeline cache of the vulkan renderer, kept between runs (default ~/.cache/fourscore/sgx-vk); "
                         "an empty value turns it off")
     p.add_argument("--notify", action="store_true",
@@ -1376,9 +1392,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("setup", help="build the phone from your ipsw and key file (run this once before run); "
                        "opens the setup window unless --ipsw and --keys are given")
-    p.add_argument("--ipsw", type=Path, default=None, help=f"path to {setup.DEVICE.firmware.ipsw_name}")
+    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="TODO_COPY: phone_flag_help")
+    firmwares = [device.firmware for device in DEVICES.values()]
+    p.add_argument("--ipsw", type=Path, default=None,
+                   help=f"path to {' or '.join(firmware.ipsw_name for firmware in firmwares)}")
     p.add_argument("--keys", type=Path, default=None,
-                   help="firmware key list for iPhone3,1 build 9B208 as json (the ipsw.me keys api format)")
+                   help="firmware key list for " + " or ".join(
+                       f"{firmware.ipsw_name.split('_')[0]} build {firmware.build}" for firmware in firmwares)
+                   + " as json (the ipsw.me keys api format)")
     p.add_argument("--jailbreak", type=Path, default=None, metavar="G1LBERTJB_DIR",
                    help="g1lbertJB checkout (or its payload folder) to jailbreak the phone; leave out for a stock phone")
     p.add_argument("--force", action="store_true", help="rebuild even if a phone is already built (saved state is kept)")

@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from . import launch
+from .devices import DEFAULT_PHONE, DEVICES
 
 FILE_NAME = "launcher.json"
 # the ssh switch forwards this host port to the phone's sshd, bound to localhost only
@@ -26,6 +27,7 @@ class PrefsError(Exception):
 
 @dataclass(frozen=True)
 class LaunchPrefs:
+    phone: str = DEFAULT_PHONE
     renderer: str = "vulkan"
     skin: str = "black"
     audio: str = "pipewire"
@@ -35,7 +37,7 @@ class LaunchPrefs:
     headphones: bool = True
 
     def __post_init__(self) -> None:
-        for name, allowed in (("renderer", launch.RENDERERS), ("skin", launch.SKINS),
+        for name, allowed in (("phone", tuple(DEVICES)), ("renderer", launch.RENDERERS), ("skin", launch.SKINS),
                               ("audio", launch.AUDIO_DRIVERS), ("net", launch.NET_MODES)):
             value = getattr(self, name)
             if value not in allowed:
@@ -45,8 +47,8 @@ class LaunchPrefs:
                 raise PrefsError(f"{name} must be true or false")
 
     def hostfwd(self) -> list[str]:
-        """the port forwards these options add; none without a network to carry them."""
-        return [SSH_FORWARD] if self.ssh and self.net != "none" else []
+        """the port forwards these options add; none without a network or an ssh server to reach."""
+        return [SSH_FORWARD] if self.ssh and self.net != "none" and DEVICES[self.phone].jailbreak else []
 
 
 def path(home: Path) -> Path:
@@ -88,7 +90,8 @@ def save(home: Path, prefs: LaunchPrefs) -> Path:
 
 
 def merged(saved: LaunchPrefs, renderer: str | None = None, skin: str | None = None, audio: str | None = None,
-           net: str | None = None, headphones: bool | None = None) -> LaunchPrefs:
+           net: str | None = None, headphones: bool | None = None, phone: str | None = None) -> LaunchPrefs:
     """the saved options with the flags given on the command line laid over them."""
-    return replace(saved, renderer=renderer or saved.renderer, skin=skin or saved.skin, audio=audio or saved.audio,
-                   net=net or saved.net, headphones=saved.headphones if headphones is None else headphones)
+    return replace(saved, phone=phone or saved.phone, renderer=renderer or saved.renderer, skin=skin or saved.skin,
+                   audio=audio or saved.audio, net=net or saved.net,
+                   headphones=saved.headphones if headphones is None else headphones)

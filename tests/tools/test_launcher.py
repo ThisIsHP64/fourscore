@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from fourscore_tools import cli, desktop, ios5, launch, launcher_gui, launchprefs, location, remote, setup_gui
-from fourscore_tools.devices import IPHONE4
+from fourscore_tools import cli, desktop, ios5, launch, launcher_gui, launchprefs, location, paths, remote, setup_gui
+from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5
 
 
 def _base(tmp_path: Path) -> Path:
@@ -186,8 +186,7 @@ def test_closing_the_launcher_boots_nothing(tmp_path: Path, monkeypatch: pytest.
 
 def test_launcher_runs_setup_when_no_phone_is_built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bundle, base = tmp_path / "boot.fsb", tmp_path / "nand-base.img"
-    monkeypatch.setattr(launch, "DEFAULT_BUNDLE", bundle)
-    monkeypatch.setattr(launch, "DEFAULT_BASE", base)
+    monkeypatch.setenv(paths.HOME_ENV, str(tmp_path))
     seen = _open(monkeypatch, None)
     args = ["run", "--bundle", str(bundle), "--base", str(base), "--state-dir", str(tmp_path / "state")]
     assert cli.main(args) == 0
@@ -379,7 +378,7 @@ def test_wizard_walks_to_the_build(app: Any, tmp_path: Path, monkeypatch: pytest
     ipsw = d / IPHONE4.firmware.ipsw_name
     ipsw.write_bytes(b"stand in firmware")
     firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(ipsw.read_bytes()).hexdigest())
-    monkeypatch.setattr(setup_gui.setup, "DEVICE", replace(IPHONE4, firmware=firmware))
+    monkeypatch.setitem(DEVICES, "iphone4", replace(IPHONE4, firmware=firmware))
     model = setup_gui.SetupModel(tmp_path / "home", free_bytes=lambda p: 1 << 40, apps_dir=tmp_path / "apps")
     model.prefill(ipsw, None, None, dirs=[])
     done: list[bool] = []
@@ -428,3 +427,116 @@ def test_thank_you_adds_to_the_app_menu(app: Any, tmp_path: Path) -> None:
     assert model.launcher_installed()
     thanks.on_return()
     assert done == [True]
+
+
+# two phones
+
+
+def _build(home: Path, phone: str) -> None:
+    paths.phone_home(phone, home).mkdir(parents=True, exist_ok=True)
+    paths.bundle_path(phone, home).write_bytes(b"bundle")
+    paths.base_image_path(phone, home).write_bytes(b"base")
+
+
+def test_old_options_file_means_the_iphone4(tmp_path: Path) -> None:
+    launchprefs.path(tmp_path).write_text('{"renderer": "cpu", "ssh": true}')
+    prefs = launchprefs.load(tmp_path)
+    assert prefs.phone == "iphone4" and prefs.hostfwd() == [launchprefs.SSH_FORWARD]
+    # the iphone 5 has no ssh server to forward to
+    assert replace(prefs, phone="iphone5").hostfwd() == []
+    launchprefs.path(tmp_path).write_text('{"phone": "../x"}')
+    with pytest.raises(launchprefs.PrefsError):
+        launchprefs.load(tmp_path)
+
+
+def test_switching_phones_follows_what_is_built(tmp_path: Path) -> None:
+    _build(tmp_path, "iphone4")
+    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), reset=True)
+    state.set_phone("iphone5")
+    assert state.needs_setup and not state.has_saved_phone
+    # erasing was asked for the other phone
+    assert not state.reset
+    _build(tmp_path, "iphone5")
+    paths.state_dir("iphone5", tmp_path).mkdir()
+    (paths.state_dir("iphone5", tmp_path) / launch.STATE_IMAGE_NAME).write_bytes(b"saved")
+    state.set_phone("iphone5")
+    assert not state.needs_setup and state.has_saved_phone
+    assert state.save().prefs.phone == launchprefs.load(tmp_path).phone == "iphone5"
+
+
+def _cell_labels(monkeypatch: pytest.MonkeyPatch, screen: ios5.Screen) -> list[str]:
+    seen: list[str] = []
+    real = ios5.Form.group
+    with monkeypatch.context() as m:
+        m.setattr(ios5.Form, "group", lambda form, cells: (seen.extend(c.label for c in cells), real(form, cells))[1])
+        screen.refresh()
+    return seen
+
+
+def test_options_fit_the_chosen_phone(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _build(tmp_path, "iphone4")
+    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), apps_dir=tmp_path / "apps")
+    launcher_gui.Launcher(app, state, needs_setup=False)
+    options = app.top
+    labels = _cell_labels(monkeypatch, options)
+    assert labels[0] == "iPhone" and {"Headphones", "SSH Access", "Rebuild iPhone"} <= set(labels)
+    assert options.right_button().label == "Start"
+    options.open_phones()
+    _settle(app)
+    app.top.choose("iphone5")
+    app.pop()
+    _settle(app)
+    assert not {"Headphones", "SSH Access", "Rebuild iPhone"} & set(_cell_labels(monkeypatch, options))
+    assert options.right_button().label == "Set Up"
+    options.right_button().action()
+    _settle(app)
+    # the phone is already chosen, so its wizard starts with the firmware
+    assert isinstance(app.top, setup_gui.FileScreen) and app.top.model.phone == "iphone5"
+
+
+def test_first_launch_asks_which_phone(app: Any, tmp_path: Path) -> None:
+    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), needs_setup=True)
+    launcher = launcher_gui.Launcher(app, state, needs_setup=True)
+    assert isinstance(app.top, setup_gui.WelcomeScreen)
+    app.top.on_return()
+    _settle(app)
+    assert isinstance(app.top, setup_gui.PhoneScreen)
+    app.top.pick("iphone5")
+    assert launcher.flow is not None and launcher.flow.model.phone == "iphone5"
+    _build(tmp_path, "iphone5")
+    launcher.after_setup()
+    assert state.prefs.phone == "iphone5" and not state.needs_setup
+
+
+def test_flags_that_name_files_fix_the_phone(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), fixed_phone=True)
+    launcher_gui.Launcher(app, state, needs_setup=False)
+    assert "iPhone" not in _cell_labels(monkeypatch, app.top)
+
+
+def test_iphone5_skips_the_jailbreak_step(app: Any, tmp_path: Path) -> None:
+    model = setup_gui.SetupModel(tmp_path, "iphone5")
+    model.rows[setup_gui.KEYS].state = setup_gui.RowState.OK
+    flow = setup_gui.SetupFlow(app, model, lambda: None, "hint")
+    keys = setup_gui.FileScreen(flow, setup_gui.KEYS)
+    app.push(keys, animate=False)
+    keys.right_button().action()
+    _settle(app)
+    assert isinstance(app.top, setup_gui.LocationScreen)
+    app.push(setup_gui.ReviewScreen(flow), animate=False)
+
+
+def test_run_starts_the_chosen_phone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                     isolated_data_home: Path) -> None:
+    for phone in DEVICES:
+        _build(isolated_data_home, phone)
+    captured = _capture(monkeypatch)
+    assert cli.main(["run", "--phone", "iphone5"]) == 0
+    assert cli.main(["run"]) == 0
+    launchprefs.save(isolated_data_home, launchprefs.LaunchPrefs(phone="iphone5"))
+    assert cli.main(["run"]) == 0
+    five = isolated_data_home / "iphone5"
+    assert [cfg.device for cfg in captured] == [IPHONE5, IPHONE4, IPHONE5]
+    assert captured[0].bundle == five / "boot.fsb" and captured[0].nand == five / "state" / "nand.img"
+    assert captured[0].log_dir == five / "state" and captured[1].log_dir == isolated_data_home / "state"
+    assert captured[0].render_cache != captured[1].render_cache

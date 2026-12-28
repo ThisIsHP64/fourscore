@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from fourscore_tools import cli, jailbreak, launch, paths, setup
-from fourscore_tools.devices import IPHONE4
+from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5
 
 PLENTY = 1 << 40
 
@@ -19,7 +19,8 @@ def _keys_file(path: Path, images: tuple[str, ...] = setup.REQUIRED_KEY_IMAGES) 
         if image == "RootFS":
             entries.append({"image": image, "filename": "038-5508-003.dmg", "key": "11" * 36})
         else:
-            entries.append({"image": image, "filename": f"{image}.img3", "iv": "22" * 16, "key": "33" * 32})
+            name = IPHONE4.firmware.kernelcache_name if image == "Kernelcache" else f"{image}.img3"
+            entries.append({"image": image, "filename": name, "iv": "22" * 16, "key": "33" * 32})
     path.write_text(json.dumps({"identifier": "iPhone3,1", "buildid": "9B208", "keys": entries}))
     return path
 
@@ -39,7 +40,7 @@ def ipsw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path.write_bytes(b"not really an ipsw")
     # the real hash cannot be produced by a test file, so the expected value follows the stand in
     firmware = replace(IPHONE4.firmware, ipsw_sha1=hashlib.sha1(path.read_bytes()).hexdigest())
-    monkeypatch.setattr(setup, "DEVICE", replace(IPHONE4, firmware=firmware))
+    monkeypatch.setitem(DEVICES, "iphone4", replace(IPHONE4, firmware=firmware))
     return path
 
 
@@ -82,7 +83,7 @@ def test_check_inputs_accepts_good_inputs(tmp_path: Path, ipsw: Path) -> None:
     seen: list[int] = []
     got = setup.check_inputs(ipsw, keys_path, None, tmp_path / "home", free_bytes=lambda p: PLENTY,
                              progress=lambda d, t: seen.append(d))
-    assert got.payload is None and got.ipsw_sha1 == setup.DEVICE.firmware.ipsw_sha1
+    assert got.payload is None and got.ipsw_sha1 == DEVICES["iphone4"].firmware.ipsw_sha1
     assert seen[-1] == ipsw.stat().st_size
     assert not (tmp_path / "home").exists()
 
@@ -287,3 +288,79 @@ def test_location_from_setup_flags(monkeypatch: pytest.MonkeyPatch) -> None:
         flags("--location", "north")
     with pytest.raises(SystemExit):
         flags("--location", "1, 2", "--no-location")
+
+
+# two phones
+
+
+def test_each_phone_has_its_own_files(isolated_data_home: Path) -> None:
+    # the first phone stays where it was before there were two
+    assert paths.phone_home() == paths.phone_home("iphone4") == isolated_data_home
+    assert paths.state_dir("iphone5") == isolated_data_home / "iphone5" / "state"
+    assert paths.bundle_path("iphone5", Path("/x")) == Path("/x/iphone5/boot.fsb")
+    with pytest.raises(ValueError):
+        paths.phone_home("../elsewhere")
+
+
+def test_iphone5_recipe_parses_with_the_real_cli(tmp_path: Path) -> None:
+    inputs = replace(_inputs(tmp_path), phone="iphone5")
+    parser = cli.build_parser()
+    steps = {s.argv[0]: parser.parse_args(s.argv)
+             for s in setup.recipe(inputs, tmp_path / "work", tmp_path / "b", tmp_path / "n")}
+    nand, patch, prep = steps["nand-build"], steps["kernel-patch"], steps["kernel-prep"]
+    assert nand.device == prep.device == "iphone5"
+    assert nand.patch_file == list(IPHONE5.file_patches) and nand.job_program == list(IPHONE5.job_programs)
+    # the image command fills the partition by itself
+    assert nand.data_size is None and nand.jailbreak is None
+    assert patch.vxd390_decoder_context and not patch.vxd_decoder_context and not patch.sandbox_allow_all
+    assert patch.kernel.name == prep.devicetree.name.replace(IPHONE5.firmware.devicetree_name,
+                                                             IPHONE5.firmware.kernel_name)
+
+
+def test_iphone4_recipe_names_its_device(tmp_path: Path) -> None:
+    steps = {s.argv[0]: s.argv for s in setup.recipe(_inputs(tmp_path), tmp_path, tmp_path / "b", tmp_path / "n")}
+    for name in ("kernel-prep", "nand-build"):
+        assert steps[name][1:3] == ["--device", "iphone4"]
+
+
+def _wiki_keys(path: Path, kernelcache: str) -> Path:
+    page = "Page_11B651_(iPhone5,2)#1##"
+    images = {"applelogo": "applelogo.img3", "devicetree": "DeviceTree.img3", "kernelcache": kernelcache}
+    doc = {page + image: {"filename": [name], "iv": ["22" * 16], "key": ["33" * 32]} for image, name in images.items()}
+    doc[page + "rootfs"] = {"filename": ["058-2387-001.dmg"], "key": ["11" * 36]}
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def test_keys_must_be_the_phones_own(tmp_path: Path) -> None:
+    iphone4 = _keys_file(tmp_path / "4.json")
+    # the wiki's lowercase image names count as well
+    iphone5 = _wiki_keys(tmp_path / "5.json", IPHONE5.firmware.kernelcache_name)
+    setup.check_keys(iphone4, "iphone4")
+    setup.check_keys(iphone5, "iphone5")
+    for path, phone in ((iphone4, "iphone5"), (iphone5, "iphone4")):
+        with pytest.raises(setup.SetupError, match="keys_wrong_phone"):
+            setup.check_keys(path, phone)
+
+
+def test_iphone5_refuses_the_jailbreak(tmp_path: Path) -> None:
+    with pytest.raises(setup.SetupError, match="jailbreak_unsupported"):
+        setup.check_inputs(tmp_path / "x", tmp_path / "k", tmp_path, tmp_path / "home", phone="iphone5")
+    assert cli.main(["setup", "--phone", "iphone5", "--jailbreak", str(tmp_path)]) == 1
+
+
+def test_building_one_phone_leaves_the_other_alone(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    setup.run_setup(_inputs(tmp_path), home, _fake_build, log=lambda m: None)
+    first = {p.name: p.stat().st_mtime_ns for p in home.iterdir()}
+    bundle, base = setup.run_setup(replace(_inputs(tmp_path), phone="iphone5"), home, _fake_build, log=lambda m: None)
+    assert bundle.parent == base.parent == home / "iphone5"
+    assert sorted(p.name for p in bundle.parent.iterdir()) == ["boot.fsb", "nand-base.img", "setup.json"]
+    assert {p.name: p.stat().st_mtime_ns for p in home.iterdir() if p.is_file()} == first
+
+
+def test_failed_iphone5_setup_leaves_no_folders(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    with pytest.raises(setup.SetupError):
+        setup.run_setup(replace(_inputs(tmp_path), phone="iphone5"), home, lambda argv: 1, log=lambda m: None)
+    assert not home.exists()
