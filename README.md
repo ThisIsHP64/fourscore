@@ -1,22 +1,34 @@
 # Fourscore
 
-An iPhone 4 (GSM, `iPhone3,1`) emulator for Linux, built on QEMU. It boots iOS 5.1.1 straight into its kernel
-(no iBoot, no restore), and the phone it builds is jailbroken offline if you want.
+An iPhone emulator for Linux, built on QEMU. It builds two phones, and you can keep both:
 
-What works: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan), 3D games,
-video in Safari and YouTube, touch through the mouse, the hardware buttons on a clickable device frame, rotation,
-sound out, the microphone, Wi-Fi with real Internet (Safari, App Store pages), a location you choose, the clock,
-persistence between runs, a clean power off, the jailbreak, and a web remote for driving it from another phone.
+- **iPhone 4** (GSM, `iPhone3,1`) on iOS 5.1.1, jailbroken offline if you want
+- **iPhone 5** (Global, `iPhone5,2`) on iOS 7.0.6
+
+Each boots straight into its kernel (no iBoot, no restore).
+
+What works on both: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan),
+video in Safari, touch through the mouse, the hardware buttons on a clickable device frame, rotation,
+sound out, the microphone, Wi-Fi with real Internet, a location you choose, the clock,
+persistence between runs, a clean power off, and a web remote for driving it from another phone. 3D games, YouTube, and
+the jailbreak have only been done on the iPhone 4.
 
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
-keyboard passthrough.
+keyboard passthrough. On the iPhone 5 also:
+
+- There is no jailbreak yet, and so no SSH access.
+- Control Center does not open.
+- Maps shows an empty grid, because Apple no longer serves its tiles to iOS 7.
+- Video is H.264 only, not MPEG-4.
+- There is no gyroscope, no shake gesture, and no headphones option.
+- It starts on silent. Click the ringer switch on the frame once to hear alerts.
 
 No Apple software ships with this project. You supply the firmware and keys yourself.
 
 ## Requirements
 
-- Linux on x86_64 with about 20 GiB of free disk space to build (the phone's flash image takes about 15 GiB), plus
-  room for the saved phone, which grows as it is used
+- Linux on x86_64 with free disk space to build: about 20 GiB for the iPhone 4 (its flash image takes about 15 GiB), or
+  10 GiB for the iPhone 5 (about 2 GiB), plus room for the saved phone, which grows as it is used
 - Python 3.12 or newer, with tkinter for the setup and options windows (`python3-tk` on Debian and Ubuntu)
 - To build QEMU: gcc or clang, meson, ninja, pkg-config, and the development packages for glib, pixman, SDL2,
   libslirp, epoxy, Vulkan, PipeWire, and libjpeg-turbo (the last only for the web remote)
@@ -42,14 +54,18 @@ python3 -m venv .venv
 
 ## Get the firmware
 
-Put these anywhere you like:
+Put these anywhere you like. Each phone needs its own two files:
 
-1. **The iOS 5.1.1 restore image for the iPhone 4 (GSM)**, `iPhone3,1_5.1.1_9B208_Restore.ipsw`. It is listed on
-   ipsw.me under iPhone 4 (GSM). Setup checks its SHA1 (`1209f57051f675d0328c08a894b073589f9eeb20`) and refuses any
-   other file.
-2. **The firmware keys for that build** as JSON. Save the response of
-   `https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208` to a file, such as `keys.json`.
-3. **Optional, for the jailbreak:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the jailbreak bootstrap).
+| | iPhone 4 | iPhone 5 |
+|---|---|---|
+| Restore image | `iPhone3,1_5.1.1_9B208_Restore.ipsw` | `iPhone5,2_7.0.6_11B651_Restore.ipsw` |
+| On ipsw.me under | iPhone 4 (GSM), iOS 5.1.1 | iPhone 5 (Global), iOS 7.0.6 |
+| SHA1 | `1209f57051f675d0328c08a894b073589f9eeb20` | `5d053695d6423943f17a91efbdc17ca39df12c3b` |
+| Keys | `https://api.ipsw.me/v4/keys/ipsw/iPhone3,1/9B208` | `https://api.ipsw.me/v4/keys/ipsw/iPhone5,2/11B651` |
+
+1. **The restore image.** Setup checks its SHA1 and refuses any other file.
+2. **The firmware keys** as JSON. Save the response of the address above to a file, such as `keys.json`.
+3. **Optional, for the iPhone 4's jailbreak:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the jailbreak bootstrap).
    Leave it out for a stock phone.
 
 ## Set up the phone (once)
@@ -58,12 +74,15 @@ Put these anywhere you like:
 ./fourscore setup
 ```
 
-A window styled after the phone's own Setup Assistant walks through it one step at a time: slide to set up, the
-firmware, its keys, the jailbreak, the location, and a last look before **Build**. It looks for the files in the current
+A window styled after the phone's own Setup Assistant walks through it one step at a time: slide to set up, which
+iPhone, the firmware, its keys, the jailbreak (iPhone 4), the location, and a last look before **Build**. It looks for the files in the current
 folder, this folder, Downloads, Desktop, and your home folder first, and checks each one as soon as it is chosen.
 Building takes a minute or two: it decrypts the firmware, patches the kernel, and builds the boot bundle and the
-phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use another folder). The decrypted
-intermediate files are deleted when it finishes.
+phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use another folder). The iPhone 5 has its
+own folder in there, `iphone5`. The decrypted intermediate files are deleted when it finishes.
+
+To add the other phone later, run `./fourscore setup` again, or pick it under **iPhone** on the options screen and press
+**Set Up**. The phone you already have is not touched.
 
 Running `./fourscore` before setup, or clicking the app menu icon, opens the same steps and goes on to the options
 screen once the phone is built. To rebuild, for example to add the jailbreak later, use **Rebuild iPhone** on the options
@@ -74,6 +93,7 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 ```sh
 ./fourscore setup --ipsw path/to/iPhone3,1_5.1.1_9B208_Restore.ipsw --keys path/to/keys.json \
     [--jailbreak path/to/g1lbertJB] [--force] [--location "LAT, LON" | --location-here | --no-location]
+./fourscore setup --phone iphone5 --ipsw path/to/iPhone5,2_7.0.6_11B651_Restore.ipsw --keys path/to/keys.json
 ```
 
 ## Run
@@ -81,24 +101,27 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 ```sh
 ./fourscore                      # the options screen, then the phone in a window
 ./fourscore --no-launcher        # boot at once with the saved options
+./fourscore --phone iphone5      # start this phone; the options screen can also switch between them
 ./fourscore --renderer cpu       # draw with the software renderer instead of the GPU
 ./fourscore --skin white         # white frame; none shows the bare screen
 ./fourscore install-launcher     # add Fourscore to the app menu
 ./fourscore --help               # every option
 ```
 
-Every launch first opens an options screen in the style of the phone's Settings app: the renderer, the device
+Every launch first opens an options screen in the style of the phone's Settings app: which iPhone, the renderer, the device
 frame, the audio output, the Internet and SSH switches, the location, and the web remote. Press **Start** to boot.
-What is on screen then is remembered for the next launch (in `launcher.json`, beside the phone). A flag such as
+What is on screen then is remembered for the next launch (in `launcher.json`, beside the phone). Both phones share
+these options, but each has its own apps, settings, and data, and both can run at once. A flag such as
 `--renderer cpu` fills in that option for the launch. **Don't Save Changes** and **Erase iPhone** apply to one start
 only. Closing the window starts nothing. Runs with `--qmp` or `--display none`, and runs without a display, skip the
 screen and use the saved options.
 
 - Click the frame's buttons for Home, Sleep/Wake, volume, and the mute switch. Drag on the screen to swipe.
-- The phone keeps its state between runs in `~/.local/share/fourscore/state`. `./fourscore --reset` erases it and
+- The phone keeps its state between runs in `~/.local/share/fourscore/state`, the iPhone 5 in `iphone5/state` there.
+  `./fourscore --reset` erases the phone it starts and
   starts again from the freshly built image. `--ephemeral` runs without saving anything.
 - Power off from inside iOS (hold Sleep/Wake, then slide), or simply close the window.
-- To reach the phone's SSH server (the jailbreak installs OpenSSH), turn on **SSH Access** (or add
+- To reach the iPhone 4's SSH server (the jailbreak installs OpenSSH), turn on **SSH Access** (or add
   `--hostfwd tcp::2222-:22`), then `ssh -p 2222 root@localhost` (password `alpine`; change it).
 
 ## Location
@@ -144,12 +167,13 @@ While it is on, each launch opens a small window with the QR code; scan it with 
 holds an access code that stays the same between launches, so a bookmark keeps working. Only addresses on your home
 network may connect. If the phone cannot connect, a firewall may be blocking the port, for example with ufw:
 `sudo ufw allow from 192.168.0.0/16 to any port 8064 proto tcp`. The QR code needs `.venv/bin/pip install segno`.
-The remote shows one finger and has no sound yet.
+The remote shows one finger and has no sound yet. When both phones run, the one started first has it.
 
 ## Docs
 
 `docs/kernel-boot.md` is the engineering log of the boot. `docs/sgx535.md` covers the GPU, `docs/vxd375.md` the video
 decoder, `docs/nand-a4.md` the flash, and `docs/asid-jump-cache.md` how address translations survive process switches.
+The iPhone 5 has its own set in `docs/iphone5/`, starting with `kernel-boot.md`.
 
 ## AI Usage Disclosure
 I built Fourscore with the assistance of Claude Code. If you do not want to use it because of this, I entirely understand. I thoroughly tested every feature by hand before adding it.

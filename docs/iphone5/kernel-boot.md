@@ -6,6 +6,9 @@ what each session found.
 
 ## Running it
 
+`./fourscore setup --phone iphone5` builds the phone and `./fourscore --phone iphone5` starts it, see the README. The steps below
+are what they do, for work on the emulator:
+
 ```
 fourscore-tools kernel-prep --device iphone5 ...
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -display none -serial file:uart.log -d guest_errors,unimp
@@ -54,7 +57,7 @@ to compare the GPU's with.
 The patch of lockdownd gets Setup past "Connect to iTunes". The others, and the job, are for CommCenter: see session 8.
 
 The machine takes the iPhone 4's options `skin`, `remote-port`, and `remote-token-file`. A skin is what gives the mouse its
-five buttons. There is no artwork for this phone yet, so a layout without a picture has to do. The web remote is off unless
+five buttons; this phone's are in `assets/skins/iphone5/`. The web remote is off unless
 it is given a port, and it does not start without its access code file. It only sends new pictures while QEMU has a window.
 
 With a root filesystem in memory:
@@ -96,6 +99,32 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 14, 2026-12-28: setup and launcher
+
+Stage 8. The setup window, the options screen, and the command line know both phones. What differs between them is in `devices.py`,
+and the iPhone 5 keeps its files in the subfolder `iphone5` of the data folder. QEMU is unchanged.
+
+- **Key files.** This phone's file on ipsw.me writes `applelogo` where the iPhone 4's has `AppleLogo`, so setup refused it.
+- **Free space.** A build peaks at 6.7 GiB and leaves an image of 1.9 GiB, so setup asks for 10 GiB.
+- **Render cache.** Each phone has its own, so both can run at once.
+
+### Checked
+
+- Builds from the window and from the command line, 26 to 60 s each. Setup to the home screen, all five buttons on both frames,
+  both landscape directions, Wi-Fi, 48.858400, 2.294500 in Safari, H.264 with a tone of 1000.0 Hz, and the web remote.
+- The first memo from a real microphone, played back.
+- The slider powers off in 22 s, and the finished Setup is still there afterwards. `--reset` goes back to "Hello".
+- Both phones at once. The iPhone 4's files stay the same while the iPhone 5 is rebuilt and erased.
+
+### Found, not fixed
+
+- **A kernel panic, once in five boots: `CDMA 35 should be stopped: 00000000`**, as a sound ended. The interrupt handler
+  (0x80a12b60) turns the channel's clock on. When the clock was off, because the other core had just stopped the channel, bits 17
+  and 16 of the control register must read 2, for halted (0x80a12bf6). `cdma.c` never sets bit 17. The checks before a new
+  transfer (0x80a12d22, 0x80a13234) accept that value too. The phone's data was intact at the next start.
+- **It always starts silent.** The first click on the ringer switch shows the bell, the second one "Silent". iOS 7 reads this
+  pin the other way around than the iPhone 4, whose level `gpio.c` uses for both.
 
 ## Session 13, 2026-12-28: video
 
