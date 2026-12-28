@@ -234,7 +234,8 @@ The decoder has its own file, `vxd390.md`.
 - The iPhone 4 models fit. SPI n is at 0x32000000 + n * 0x100000 with irq 28 + n, UART n at 0x32500000 + n * 0x100000 with
   irq 21 + n.
 - GPIO has eight groups of interrupt pins instead of the A4's six.
-- CDMA has 45 channel windows. The channel registers and descriptors are the A4's (0x80a12d20, 0x80a13230).
+- CDMA has 45 channel windows. The channel registers and descriptors are the A4's (0x80a12d20, 0x80a13230), but a channel that
+  has stopped reads 2 in bits 17 and 16 of its control register, for halted. The driver checks it at 0x80a12bf6.
 
 ### Audio
 
@@ -267,8 +268,8 @@ The boot loader's requests and the message headers are at the top of `qemu/hw/ar
   (`_mt_InitM68SurfaceSpecifics`, 0x32978fc8 in the shared cache): 409/92 mm for y and 749/150 mm for x. Positions run from
   the middle of the first cell to the middle of the last, plus 42/256 of a cell at each end (0x32978b88). That is -81 to
   4575 for x and -72 to 8518 for y, in 0.01 mm, with y running upwards.
-- The buttons are gpio pins 0 to 4: home, power, volume up, volume down, and the ringer switch, all active low but the
-  switch, which reads high at silent.
+- The buttons are gpio pins 0 to 4: home, power, volume up, volume down, and the ringer switch. All are active low, and the
+  switch reads low at silent, the other way around than on the iPhone 4.
 - `AppleSamsungSPI` (0x80548ff0) needs both clocks of its port. They are slots 43 and 59 for SPI1, and 43 and 61 for SPI3.
   Slots 58 to 62 come straight from the 24 MHz crystal.
 - CLCD register 0x2c, bit 6, has new timings taken over and clears when that is done. The driver polls it at 0x80e5c75c.

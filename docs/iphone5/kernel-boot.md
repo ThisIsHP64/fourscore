@@ -103,7 +103,7 @@ no model, with the pc that made it.
 ## Session 14, 2026-12-28: setup and launcher
 
 Stage 8. The setup window, the options screen, and the command line know both phones. What differs between them is in `devices.py`,
-and the iPhone 5 keeps its files in the subfolder `iphone5` of the data folder. QEMU is unchanged.
+and the iPhone 5 keeps its files in the subfolder `iphone5` of the data folder.
 
 - **Key files.** This phone's file on ipsw.me writes `applelogo` where the iPhone 4's has `AppleLogo`, so setup refused it.
 - **Free space.** A build peaks at 6.7 GiB and leaves an image of 1.9 GiB, so setup asks for 10 GiB.
@@ -117,14 +117,27 @@ and the iPhone 5 keeps its files in the subfolder `iphone5` of the data folder. 
 - The slider powers off in 22 s, and the finished Setup is still there afterwards. `--reset` goes back to "Hello".
 - Both phones at once. The iPhone 4's files stay the same while the iPhone 5 is rebuilt and erased.
 
-### Found, not fixed
+### Two faults found and fixed
 
 - **A kernel panic, once in five boots: `CDMA 35 should be stopped: 00000000`**, as a sound ended. The interrupt handler
   (0x80a12b60) turns the channel's clock on. When the clock was off, because the other core had just stopped the channel, bits 17
-  and 16 of the control register must read 2, for halted (0x80a12bf6). `cdma.c` never sets bit 17. The checks before a new
-  transfer (0x80a12d22, 0x80a13234) accept that value too. The phone's data was intact at the next start.
-- **It always starts silent.** The first click on the ringer switch shows the bell, the second one "Silent". iOS 7 reads this
-  pin the other way around than the iPhone 4, whose level `gpio.c` uses for both.
+  and 16 of the control register must read 2, for halted (0x80a12bf6). `cdma.c` never set bit 17; now it does with
+  `halted-status`, which only the A6 has on. The iPhone 4's driver has no such check. The checks before a new transfer
+  (0x80a12d22, 0x80a13234) accept the value too.
+
+  Waiting for the panic takes too long, but the late interrupt can be made: with the channel stopped, set bit 21 of the interrupt
+  controller's software request at 0x3f204008 through the gdb stub, and clear it at 0x3f204088. Once was enough for the same
+  panic at the same address on the old QEMU. The new one took it 11 times and went on.
+- **It always started silent.** iOS 7 reads the ringer switch the other way around than iOS 5 on the iPhone 4. `gpio.c` has
+  `ringer-active-low` for it. Now the first click shows "Silent" and the second one the bell. The iPhone 4 is as before.
+
+`fourscore-n42-test` (90) has a new case for the halted status, and its button test expected the wrong level for the switch.
+`fourscore-n90-test` (157) is unchanged.
+
+### Known issues
+
+- Two tries to play a sound in Safari after one start gave silence, and reloading the page brought it back. It did not happen again
+  in the same phone or after one more start, also with an iPhone 4 beside it. The cause is not known.
 
 ## Session 13, 2026-12-28: video
 

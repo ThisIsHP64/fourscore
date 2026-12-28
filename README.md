@@ -21,7 +21,6 @@ keyboard passthrough. On the iPhone 5 also:
 - Maps shows an empty grid, because Apple no longer serves its tiles to iOS 7.
 - Video is H.264 only, not MPEG-4.
 - There is no gyroscope, no shake gesture, and no headphones option.
-- It starts on silent. Click the ringer switch on the frame once to hear alerts.
 
 No Apple software ships with this project. You supply the firmware and keys yourself.
 
