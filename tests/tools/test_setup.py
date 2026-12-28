@@ -146,6 +146,8 @@ def test_recipe_parses_with_the_real_cli(tmp_path: Path) -> None:
         nand = parser.parse_args(steps[-1].argv)
         assert nand.patch_file == list(IPHONE4.file_patches)
         assert nand.job_program == list(IPHONE4.job_programs)
+        assert nand.disable_daemon == list(IPHONE4.disabled_daemons)
+        assert nand.remove_setting == list(IPHONE4.removed_settings)
         assert nand.jailbreak == payload
         assert nand.keystore_seed == 1
         assert not nand.keybagd_console

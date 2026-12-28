@@ -109,6 +109,9 @@ class Device:
     symbols: KernelSymbols
     # nand-build --job-program arguments
     job_programs: tuple[str, ...] = ()
+    # nand-build --disable-daemon and --remove-setting arguments
+    disabled_daemons: tuple[str, ...] = ()
+    removed_settings: tuple[str, ...] = ()
     # folders whose contents a ram disk root leaves out, because the whole system volume does not fit in dram
     ramdisk_empty_folders: tuple[str, ...] = ()
     # single files it leaves out
@@ -117,6 +120,13 @@ class Device:
     flash_format: Literal["yaftl", "sftl"] = "yaftl"
     # the version of the system keybag this ios writes
     keybag_version: int = 3
+
+
+# an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue
+# one by one, which keeps ios 7 busy for minutes after each start
+_UPDATE_DAEMONS = ("com.apple.softwareupdateservicesd",)
+# the row in settings, general that would wait for the service
+_UPDATE_SETTINGS = ("/Applications/Preferences.app/General.plist:SOFTWARE_UPDATE_LINK",)
 
 
 def _tree(path: str, values: dict[str, bytes | int | str]) -> tuple[TreeValue, ...]:
@@ -231,6 +241,8 @@ IPHONE4 = Device(
         # registration goes on
         "/System/Library/CoreServices/SpringBoard.app/SpringBoard:e39aa:5dd1:5de0",
     ),
+    disabled_daemons=_UPDATE_DAEMONS,
+    removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x802F44E8, exit1=0x8019EA4A, external_method=0x80234B50,
                           registry_root=0x8031A254),
 )
@@ -352,6 +364,8 @@ IPHONE5 = Device(
     # this phone's CommCenter uses the baseband without checking that there is one, crashes, and holds up
     # springboard. ios runs CommCenterClassic on the iphone 4 and on ipads without a radio, and that one copes
     job_programs=(f"com.apple.CommCenter:{_COMMCENTER_CLASSIC}",),
+    disabled_daemons=_UPDATE_DAEMONS,
+    removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
     # apps, media, fonts, language data, and resources of frameworks only apps use; nothing that starts before
     # the home screen reads them. framework code is in the shared cache, so it is not affected

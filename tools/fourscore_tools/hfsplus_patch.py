@@ -271,6 +271,25 @@ def set_job_program(image_path: str, label: str, argv: list[str]) -> None:
     set_job_keys(image_path, daemon_job_path(label), {"ProgramArguments": argv})
 
 
+def parse_setting(spec: str) -> tuple[str, str]:
+    """splits /PLIST:ID into the settings page's path and the id of one of its rows."""
+    path, _, item_id = spec.partition(":")
+    if not path.startswith("/") or not item_id:
+        raise ValueError(f"expected /PLIST:ID, got {spec!r}")
+    return path, item_id
+
+
+def remove_setting(image_path: str, page_path: str, item_id: str) -> None:
+    """takes the row with this id off a page of the settings app."""
+    with hfsplus.Volume(image_path) as vol:
+        page = plistlib.loads(vol.read_file(vol.resolve(page_path, follow_final_symlink=True)))
+    kept = [item for item in page["items"] if item.get("id") != item_id]
+    if len(kept) == len(page["items"]):
+        raise hfsplus.HfsError(f"{page_path} has no row {item_id}")
+    page["items"] = kept
+    replace_inline_decmpfs(image_path, page_path, plistlib.dumps(page, fmt=plistlib.FMT_BINARY))
+
+
 # a profiling daemon whose program (/Developer/usr/bin/shark) is not on the retail rootfs, so the job is free to reuse
 BOOT_JOB_LABEL = "com.apple.sharktrace"
 

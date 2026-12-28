@@ -27,6 +27,10 @@ for patch in IPHONE5.file_patches:
     print("--patch-file", patch)
 for job in IPHONE5.job_programs:
     print("--job-program", job)
+for daemon in IPHONE5.disabled_daemons:
+    print("--disable-daemon", daemon)
+for row in IPHONE5.removed_settings:
+    print("--remove-setting", row)
 EOF
 xargs -a nand-args fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 ```

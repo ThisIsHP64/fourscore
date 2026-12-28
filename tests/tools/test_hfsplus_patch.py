@@ -209,6 +209,28 @@ def test_set_job_program_replaces_only_the_arguments(rootfs_copy: Path) -> None:
         hp.set_job_program(str(rootfs_copy), "com.apple.mediaserverd", ["/usr/libexec/missing"])
 
 
+def test_parse_setting() -> None:
+    assert hp.parse_setting("/a/General.plist:ROW") == ("/a/General.plist", "ROW")
+    for bad in ("General.plist:ROW", "/a/General.plist", "/a/General.plist:"):
+        with pytest.raises(ValueError):
+            hp.parse_setting(bad)
+
+
+def test_remove_setting_takes_only_that_row(rootfs_copy: Path) -> None:
+    import plistlib
+    page = "/Applications/Preferences.app/General.plist"
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
+        before = plistlib.loads(vol.read_file(vol.resolve(page, True)))
+    hp.remove_setting(str(rootfs_copy), page, "SOFTWARE_UPDATE_LINK")
+    with hfsplus.Volume(str(rootfs_copy)) as vol:
+        after = plistlib.loads(vol.read_file(vol.resolve(page, True)))
+    rows = [row for row in before["items"] if row.get("id") != "SOFTWARE_UPDATE_LINK"]
+    assert len(rows) == len(before["items"]) - 1
+    assert after == {**before, "items": rows}
+    with pytest.raises(hfsplus.HfsError, match="no row"):
+        hp.remove_setting(str(rootfs_copy), page, "SOFTWARE_UPDATE_LINK")
+
+
 def test_parse_file_patch() -> None:
     assert hp.parse_file_patch("/usr/libexec/configd:f3fa:5fe0:5de0") == ("/usr/libexec/configd", 0xF3FA,
                                                                           b"\x5f\xe0", b"\x5d\xe0")

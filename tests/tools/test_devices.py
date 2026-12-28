@@ -79,7 +79,7 @@ def _value(device: Device, path: str, name: str) -> bytes | int | str:
     return next(v.value for v in device.tree_values if (v.path, v.name) == (path, name))
 
 
-@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES.keys())
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
 def test_panel_driver_finds_an_id(device: Device) -> None:
     # the kernel's panel driver refuses to start on zero, and then nothing ever reaches the screen
     assert _value(device, "/arm-io/mipi-dsim/lcd", "lcd-panel-id") != 0
@@ -195,6 +195,15 @@ def test_iphone5_keeps_the_node_that_marks_a_phone() -> None:
 def test_iphone5_keeps_the_port_its_modem_driver_waits_for() -> None:
     # without it, powering off ends in a kernel panic
     assert "/arm-io/usb-complex/usb-ehci/hsic-baseband" not in IPHONE5.absent_hardware
+
+
+@pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)
+def test_removed_services_and_settings_parse(device: Device) -> None:
+    assert device.disabled_daemons and device.removed_settings
+    for label in device.disabled_daemons:
+        hfsplus_patch.daemon_job_path(label)
+    for spec in device.removed_settings:
+        hfsplus_patch.parse_setting(spec)
 
 
 @pytest.mark.parametrize("device", DEVICES.values(), ids=DEVICES)

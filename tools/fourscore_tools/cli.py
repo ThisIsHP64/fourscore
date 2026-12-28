@@ -120,7 +120,8 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
                          jailbreak_payload: jailbreak.Payload | None = None,
                          system_free_bytes: int = 0,
                          system_files: list[str] | None = None,
-                         backboardd_env: dict[str, str] | None = None) -> tuple[Path, Path | None]:
+                         backboardd_env: dict[str, str] | None = None,
+                         removed_settings: list[str] | None = None) -> tuple[Path, Path | None]:
     """patches a copy of the root filesystem and formats a data volume from its var template. returns both images.
 
     with a jailbreak payload the system volume is rebuilt from the patched copy (the stock one
@@ -133,6 +134,9 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
     for spec in job_programs or []:
         label, argv = hfsplus_patch.parse_job_program(spec)
         hfsplus_patch.set_job_program(str(system), label, argv)
+    for spec in removed_settings or []:
+        page, item_id = hfsplus_patch.parse_setting(spec)
+        hfsplus_patch.remove_setting(str(system), page, item_id)
     if configd_quiet:
         hfsplus_patch.patch_configd_quiet_without_wifi(str(system))
     for spec in file_patches or []:
@@ -272,7 +276,7 @@ def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
                           int(args.data_journal_mib) << 20,
                           jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
                           int(args.system_free_mib) << 20, args.system_file,
-                          _parse_env(args.backboardd_env))
+                          _parse_env(args.backboardd_env), args.remove_setting)
 
 
 def _build_ppn_image(args: argparse.Namespace) -> int:
@@ -1116,11 +1120,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--springboard-root", action="store_true",
                    help="debug: run the springboard job as root (needed to write /dev/console)")
     p.add_argument("--disable-daemon", action="append", default=[], metavar="PLIST",
-                   help="debug: disable a launchd daemon job by its plist name without .plist, such as "
+                   help="disable a launchd daemon job by its plist name without .plist, such as "
                         "com.apple.mediaserverd (repeatable)")
     p.add_argument("--job-program", action="append", default=[], metavar="PLIST:/PROGRAM[:ARG...]",
                    help="make a launchd daemon job, named by its plist without .plist, run another program of the "
                         "root filesystem (repeatable)")
+    p.add_argument("--remove-setting", action="append", default=[], metavar="/PLIST:ID",
+                   help="take the row with this id off a page of the settings app (repeatable)")
     p.add_argument("--configd-quiet-without-wifi", action="store_true",
                    help="patch configd so it announces iokit quiet without a built in network interface, which "
                         "otherwise blocks commcenter, lockdownd and datamigrator (needs the code signing boot-args)")
