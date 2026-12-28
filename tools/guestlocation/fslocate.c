@@ -1,9 +1,9 @@
 /*
- * fslocate: gives the emulated iphone 4 the location the host chose.
+ * fslocate: gives the emulated phone the location the host chose.
  *
  * the phone has no gps, cell or real wi-fi to locate itself with, so this boot
- * job feeds locationd one fixed position through ios 5's own simulation service
- * (CLSimulationManager, the one xcode uses). the host launcher puts the position
+ * job feeds locationd one fixed position through ios's own simulation service
+ * (CLSimulationManager, the one xcode uses), which ios 5 and ios 7 both have. the host launcher puts the position
  * on the kernel command line as fs_location=LAT,LON; without it any earlier
  * simulation is stopped, so clearing the location on the host takes effect at
  * the next boot. locationd forgets the simulation when it restarts or when

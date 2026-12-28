@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import dataclasses
+import plistlib
+import shutil
 import struct
 from pathlib import Path
 
 import pytest
 
-from fourscore_tools import devicetree, hfsplus_patch, kernelboot, launch, macho
+from fourscore_tools import devicetree, hfsplus, hfsplus_patch, kernelboot, launch, macho, setup
 from fourscore_tools.cli import build_parser
 from fourscore_tools.devicetree import DtNode
 from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5, Device, Memory, TreeValue
@@ -91,6 +93,7 @@ def test_iphone5_speeds_match_the_nominal_and_boost_periods() -> None:
 
 
 N42 = Path(__file__).resolve().parents[2] / "firmware/n42/decrypted"
+IPHONE5_ROOTFS = N42.parent / "rootfs" / "rootfs.hfs"
 
 
 def test_iphone5_flash_geometry_is_consistent() -> None:
@@ -148,6 +151,23 @@ def test_iphone5_activation_patch_removes_one_branch() -> None:
     old, new = (int.from_bytes(bytes.fromhex(h), "little") for h in patches[0].split(":")[2:])
     # a two byte conditional branch becomes a nop, so the code after it still starts where it did
     assert old >> 12 == 0xD and new == 0xBF00
+
+
+@pytest.mark.skipif(not IPHONE5_ROOTFS.is_file(), reason="needs the decrypted iphone 5 root filesystem")
+def test_iphone5_takes_the_location_helper(tmp_path: Path) -> None:
+    copy = tmp_path / "rootfs.hfs"
+    shutil.copyfile(IPHONE5_ROOTFS, copy)
+    try:
+        job = hfsplus_patch.set_boot_job(str(copy), [setup.LOCATION_HELPER_GUEST])
+        with hfsplus.Volume(str(copy)) as vol:
+            def plist(label: str) -> object:
+                return plistlib.loads(vol.read_file(vol.resolve(hfsplus_patch.daemon_job_path(label), True)))
+            assert plist(hfsplus_patch.BOOT_JOB_LABEL) == job
+            daemon = plist("com.apple.locationd")
+    finally:
+        # pytest keeps old folders, and this file is 1.7 gb
+        copy.unlink(missing_ok=True)
+    assert isinstance(daemon, dict) and "com.apple.locationd.simulation" in daemon["MachServices"]
 
 
 def test_iphone5_registration_patch_answers_not_registered() -> None:

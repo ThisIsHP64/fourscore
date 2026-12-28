@@ -31,6 +31,13 @@ EOF
 xargs -a nand-args fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 ```
 
+For a location, add the iPhone 4's helper to the image, and put `fs_location=LAT,LON` on the bundle's command line (`location.py`
+does that for the launcher):
+
+```
+--data-file tools/guestlocation/fslocate:/var/root/fslocate:755 --boot-job /var/root/fslocate
+```
+
 With `--backboardd-env CA_ENABLE_OGL=0` as well, iOS draws with the cpu and leaves the GPU alone. That gives a second picture
 to compare the GPU's with.
 
@@ -76,6 +83,30 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 11, 2026-12-28: a chosen location
+
+Stage 6, part D. iOS 7 still has the location simulation of iOS 5: the same class and methods, the same mach service, and the
+same entitlement. The iPhone 4's helper, `tools/guestlocation/fslocate`, works on the iPhone 5 unchanged, from the same file.
+
+- **Maps cannot be the check.** Apple Maps no longer loads its map on old iOS, so it shows the blue dot on an empty grid. The
+  iPhone 4 has Google Maps, which still works. A page on the host that asks Safari for the position shows the coordinates
+  instead (`http://10.0.2.2:PORT/`). Compass does not help either: it first wants to be calibrated by tilting the phone.
+- **iOS 7 keeps the simulation** when Location Services is switched on in Setup, or off and on in Settings. The helper only
+  applied the location a second time once, during the first boot.
+- iOS sets the time zone from the location.
+
+### Checked
+
+- A new image: Location Services switched on in Setup, and the clock changed to Paris time at once. Maps shows the dot. After a
+  restart, Safari gets 48.858400, 2.294500 within 5 m, and the same again after Location Services was switched off and on.
+- Two boots side by side with another command line: Sydney's coordinates and time zone, and no position without a location.
+- All tool tests, `mypy --strict`. QEMU and the helper's binary did not change, so the QEMU tests and the iPhone 4 were not run.
+
+### Not done yet
+
+- `fourscore setup` and the launcher still build and start only the iPhone 4 (Stage 8), so the iPhone 5's location is set by
+  hand as shown under "Running it".
 
 ## Session 10, 2026-12-28: Wi-Fi
 
