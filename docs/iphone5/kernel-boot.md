@@ -81,12 +81,65 @@ no model, with the pc that made it.
 | USB host, and the Wi-Fi chip on its port 4 | `ehci.c`, `bcm4334.c` in `hw/arm/s5l8950/` |
 | The Wi-Fi chip's firmware, both phones | `hw/arm/s5l8930/bcm-wlan-fw.c` |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
+| Accelerometer | `lis3dsh.c` in `hw/arm/s5l8950/` |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
 | Wiring of touch, device frame, and web remote, both phones | `hw/arm/s5l8930/input.c` |
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 12, 2026-12-28: speed and rotation
+
+Stage 7, parts A to D. Video is part E.
+
+### Speed
+
+- **The load after a start with Wi-Fi** was `softwareupdateservicesd`, which asks `mobileassetd` about every asset in Apple's
+  catalogue. Both phones now leave the service out, and its row in Settings.
+- **`SEV` woke all four cores.** It now wakes only those that wait in `WFE`. The helper cores went from 8 to 10% down to 2%.
+  The old code also lost a wake-up now and then, which `tests/tools/test_wfe_sev.py` provokes.
+- **The display refreshed about 55 times a second**, not 60, because each refresh was counted from the end of the work of the
+  one before. This was so on both phones.
+- **A render** loads only the rows it draws, after its geometry is known, and converts pixels in bulk. Draws that share no tile
+  run on the graphics card at the same time. The average went from 3.2 ms to 2.2 ms.
+
+Pictures on time, and pictures per second, on the graphics card. "Before" was measured at the 55 Hz refresh:
+
+| Gesture | Before | After |
+|---|---|---|
+| Home screen swipes | 99%, 55 | 100%, 59.8 |
+| Settings scrolling | 79%, 46 | 97 to 99%, 58 to 59.5 |
+| Safari scrolling | 94%, 52 | 98 to 100%, 59 to 59.7 |
+| Notification Center scrolling | 26%, 32 | 94 to 96%, 56 to 57.5 |
+| Notification Center, dragged open and closed | 34%, 33 | 94%, 56.5 |
+
+In Notification Center the render thread is still about 95% busy. A render that covers its whole target still loads it, and
+the next render's geometry still waits for the graphics card. Both could be improved if it is ever too slow.
+
+### Rotation
+
+The accelerometer (`lis3dsh.c`, driver class `AppleAP3DSH`) is a LIS3DSH, register for register.
+
+- The driver does not start without a factory calibration, as on the iPhone 4. The tools write the identity.
+- Its axes are the phone's, except for z, which is negated. Upright is y = -1 g.
+- **Two ways of reading.** Down to 10 ms between samples it lets the chip collect them, and int1 (GPIO 30) says when there are
+  more than the watermark. Slower than that it polls. Safari uses both.
+- For transfers of several registers it sets bit 7 of the address, which this chip does not need, but older ones did.
+- A page gets no `devicemotion` events, because Safari makes them with the gyroscope, which has no model.
+- Shake is not modelled: its registers are only stored.
+
+### Checked
+
+- Safari turns to both landscape directions and back, from the window's keys and from the web remote. Held upside down, it
+  keeps its last direction, as on a real iPhone. Marks drawn by a page show that touches land in every pose. They sit 8 points
+  above the click, towards the top of the page in each direction, so iOS adds that shift itself.
+- All captured renders of both phones are the same on the CPU, on the graphics card, and before the changes.
+- `fourscore-n42-test` (80), `fourscore-n90-test` (157), the SGX, VXD, and remote unit tests, and `mypy --strict`.
+- The iPhone 4: a copy of a used phone reaches its home screen, swipes with 115 of 118 pictures on time, and runs a 3D game.
+
+A crash came up while testing rotation, and is fixed: a render whose shapes all have no size drew nothing, and then stored a
+picture that was never loaded. `execute-empty` in `test-sgx-render.c` covers it.
 
 ## Session 11, 2026-12-28: a chosen location
 

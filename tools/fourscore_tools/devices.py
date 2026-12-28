@@ -166,6 +166,13 @@ _IPHONE4_NAND: dict[str, bytes | int | str] = {
     "device-readid": struct.pack("<Q", 0x000043547294D7EC),
 }
 
+# the accelerometer drivers of both phones fail their start when this factory calibration is all zero (the restore
+# image ships it blank, iboot fills it from syscfg). words 0, 4, and 8 are the 16.16 diagonal of the axis gain matrix,
+# so identity passes the samples through unchanged; the tenth word is not read
+_ACCELEROMETER: dict[str, bytes | int | str] = {
+    "accel-sensitivity-calibration": struct.pack("<10I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0),
+}
+
 IPHONE4 = Device(
     machine="fourscore-n90",
     # the top of dram is carved out the way iboot does it: video memory and the persistent ram the
@@ -193,11 +200,7 @@ IPHONE4 = Device(
         # iboot reads the panel id over mipi and stores it here; ApplePinotLCD::start refuses to start (and
         # AppleCLCD then waits forever on function-lcd_enable) while it is zero. bits 5:3 pick the panel class
         *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
-        # AppleEmbeddedAccelerometer fails its start when this factory calibration is all zero (the restore image
-        # ships it blank, iboot fills it from syscfg). words 0, 4 and 8 are the 16.16 diagonal of the axis gain
-        # matrix, so identity passes the samples through unchanged; the tenth word is not read
-        *_tree("/arm-io/i2c2/accelerometer", {
-            "accel-sensitivity-calibration": struct.pack("<10I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x10000, 0)}),
+        *_tree("/arm-io/i2c2/accelerometer", _ACCELEROMETER),
     ),
     wifi_node="/arm-io/sdio",
     wifi_nic="bcm4329-sdio",
@@ -324,6 +327,7 @@ IPHONE5 = Device(
         # as on the iphone 4, ApplePinotLCD does not start while this is zero. the id of a real panel is not
         # known; bits 5:3 pick the panel class, and 1 selects the first
         *_tree("/arm-io/mipi-dsim/lcd", {"lcd-panel-id": 1}),
+        *_tree("/arm-io/i2c1/accelerometer", _ACCELEROMETER),
     ),
     wifi_node="/arm-io/usb-complex/usb-ehci/wlan",
     wifi_nic="bcm4334-usb",
