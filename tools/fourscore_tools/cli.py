@@ -430,6 +430,9 @@ def cmd_kernel_patch(args: argparse.Namespace) -> int:
     if args.vxd_decoder_context:
         kernel = kernelpatch.patch_vxd_decoder_context(kernel)
         applied.append("vxd-decoder-context")
+    if args.vxd390_decoder_context:
+        kernel = kernelpatch.patch_vxd390_decoder_context(kernel)
+        applied.append("vxd390-decoder-context")
     if args.root_remount_rw:
         kernel = kernelpatch.patch_root_remount_rw(kernel)
         applied.append("root-remount-rw")
@@ -1202,6 +1205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vxd-decoder-context", action="store_true",
                    help="pass the kernel's video decoder object to the emulated vxd375 "
                         "so it can read the stream's parameter sets")
+    p.add_argument("--vxd390-decoder-context", action="store_true",
+                   help="the same for the vxd390 of the iphone 5")
     p.add_argument("--root-remount-rw", action="store_true",
                    help="let launchd remount the root volume read-write, for an iphone 5 root on a ram disk")
     p.set_defaults(func=cmd_kernel_patch)

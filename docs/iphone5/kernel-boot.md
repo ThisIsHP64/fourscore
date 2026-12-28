@@ -11,7 +11,13 @@ fourscore-tools kernel-prep --device iphone5 ...
 qemu-system-arm -M fourscore-n42,boot-bundle=<file> -display none -serial file:uart.log -d guest_errors,unimp
 ```
 
-From flash, with the kernel as Apple shipped it. The image is sparse and starts at about 2 GB:
+For video, the kernel first needs the patch that `vxd390.md` describes. Without it everything else works:
+
+```
+fourscore-tools kernel-patch --kernel <kernelcache> --out kernel-vxd.macho --vxd390-decoder-context
+```
+
+From flash, where the kernel needs no other patch. The image is sparse and starts at about 2 GB:
 
 ```
 fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
@@ -82,12 +88,40 @@ no model, with the pc that made it.
 | The Wi-Fi chip's firmware, both phones | `hw/arm/s5l8930/bcm-wlan-fw.c` |
 | Backlight, and storage for the MIPI and DWI blocks | `lm3534.c`, `regs.c` in `hw/arm/s5l8950/` |
 | Accelerometer | `lis3dsh.c` in `hw/arm/s5l8950/` |
+| Video decoder, both phones, see `vxd390.md` | `vxd375.c`, `vxd375-render.c`, and `vxd/` in `hw/arm/s5l8930/`; `vxd390` is what differs |
+| Scalers and their DART, both phones | `m2scaler.c` and `dart.c` there; `version` is what differs |
 | Boot bundle loader, both phones | `hw/arm/fourscore-bundle.c` |
 | Touch controller, both phones | `hw/arm/s5l8930/multitouch-n1.c`; `family-id` picks the sensor |
 | Wiring of touch, device frame, and web remote, both phones | `hw/arm/s5l8930/input.c` |
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 13, 2026-12-28: video
+
+Stage 7, part E. H.264 plays in Safari, upright and landscape, with sound. The decoder has its own file, `vxd390.md`; the scaler and
+the video plane are under "Video" in `hardware.md`.
+
+What stood in the way, in order:
+
+1. **Black, upright.** The display pipe's page tables start at the surface's own page, not at address 0. Windows work the same way,
+   but theirs start at 0, so it never showed. The test of the window's tables had the wrong idea too, and is corrected.
+2. **Black, landscape.** The turned picture lies at device address 0, which the iPhone 4 uses for "off". Here a layer bit says so.
+3. **The scaler's version** read 0. iOS then does not trust it with turned video and has the GPU do it.
+4. **Red instead of dark red** in still pictures: the flag for a video range source is bit 10 here, not bit 9.
+5. **Late pictures**, with two causes:
+   - Decoding ran on the emulated CPU's thread, 5 ms for each picture at 1080p. It has its own thread now, on both phones.
+   - **The phone's clock was 1.65% fast.** QEMU rounds a tick of the 24 MHz timer from 41.67 to 41 ns. The sound is right, so
+     iOS showed pictures early or late to stay with it. The conversion is now exact. The iPhone 4 has no such timer.
+
+Pictures shown on a later refresh than the clip's own schedule asks for:
+
+| Clip | Upright | Landscape |
+|---|---|---|
+| 640x360, 30 a second | 6 of 1049 | 0 of 420 |
+| 1920x1080, 30 a second, 8 Mbit/s | 6 of 330 | 0 of 330 |
+
+The phone's clock against the host's, over 40 s: 1.0165 before, 1.0001 after.
 
 ## Session 12, 2026-12-28: speed and rotation
 

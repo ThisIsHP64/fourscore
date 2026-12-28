@@ -154,6 +154,34 @@ def patch_vxd_decoder_context(kernel: bytes) -> bytes:
     return patched
 
 
+# the vxd390 kext of 7.0.6 (com.apple.driver.AppleVXD390) hands over its decoder object the same way, in two
+# places. its user client (vma 0x8051e2b0) passes its words +0x84 and +0x88 to the submit path, where the first is
+# never read; moving the pair by one word passes +0x8c, the decoder object:
+# ldrd r2,r3,[r4,#0x84] ; ldr r1,[r5,#0x7c] ; ldr r0,[r4,#0x78]
+VXD390_SUBMIT_ORIGINAL = bytes.fromhex("d4e92123" "e96f" "a06f")
+VXD390_SUBMIT_PATCHED = bytes.fromhex("d4e92223" "e96f" "a06f")
+# the message builder (vma 0x8051b9be) then writes the core's page directory over that word. the core already has
+# the page directory in a register, so the builder stores what the user client passed:
+# ldr.w r0,[r4,#0x29c] ; bl ; str r0,[sp,#0x40] ; ldr r0,[r6,#0x14]
+VXD390_MESSAGE_ORIGINAL = bytes.fromhex("d4f89c02" "17f0e5fc" "1090" "7069")
+# ldr r0,[sp,#0x18] ; nop ; nop.w ; str r0,[sp,#0x40] ; ldr r0,[r6,#0x14]
+VXD390_MESSAGE_PATCHED = bytes.fromhex("0698" "00bf" "aff30080" "1090" "7069")
+
+
+def patch_vxd390_decoder_context(kernel: bytes) -> bytes:
+    """puts the in-kernel decoder object pointer into word +0xc of every vxd390 render message.
+
+    the iphone 5 form of patch_vxd_decoder_context.
+    """
+    for original, replacement in ((VXD390_SUBMIT_ORIGINAL, VXD390_SUBMIT_PATCHED),
+                                  (VXD390_MESSAGE_ORIGINAL, VXD390_MESSAGE_PATCHED)):
+        if kernel.count(original) != 1:
+            raise KernelPatchError(
+                f"expected exactly one vxd390 sequence {original.hex()}, found {kernel.count(original)}")
+        kernel = kernel.replace(original, replacement)
+    return kernel
+
+
 # mount_common in the 7.0.6 kernel turns every mount over the root volume into an update and answers EPERM
 # unless it is read only (vma 0x80132e98). the match runs from the load of the root's mount to that branch:
 # ldr.w r0,[r6,#0x84] ; ldrb.w r0,[r0,#0x3d] ; tst.w r0,#0x40 ; beq ; bic r5,r4,#0x10000 ; tst.w r4,#0x20 ;

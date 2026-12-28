@@ -216,3 +216,44 @@ def test_cli_applies_the_vxd_patch(tmp_path: Path, capsys: pytest.CaptureFixture
     assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out), "--vxd-decoder-context"]) == 0
     assert "vxd-decoder-context" in capsys.readouterr().out
     assert out.read_bytes() == kernelpatch.patch_vxd_decoder_context(src.read_bytes())
+
+
+def _vxd390_kernel() -> bytes:
+    """an image carrying both sequences of the iphone 5's video kext, filler elsewhere."""
+    return (b"\x22" * 0x100 + kernelpatch.VXD390_MESSAGE_ORIGINAL + b"\x33" * 0x80
+            + kernelpatch.VXD390_SUBMIT_ORIGINAL + b"\x44" * 0x40)
+
+
+def test_vxd390_patch_changes_only_its_two_places() -> None:
+    kernel = _vxd390_kernel()
+    patched = kernelpatch.patch_vxd390_decoder_context(kernel)
+    assert len(patched) == len(kernel)
+    changed = [i for i, (a, b) in enumerate(zip(kernel, patched)) if a != b]
+    submit = kernel.index(kernelpatch.VXD390_SUBMIT_ORIGINAL)
+    # one load and one call in the message builder, whose store and next load stay, and the ldrd offset
+    assert changed == [*range(0x100, 0x108), submit + 2]
+    assert patched[submit + 2] == 0x22 and kernel[submit + 2] == 0x21
+
+
+@pytest.mark.parametrize("missing", [kernelpatch.VXD390_SUBMIT_ORIGINAL, kernelpatch.VXD390_MESSAGE_ORIGINAL])
+def test_vxd390_patch_needs_each_place_exactly_once(missing: bytes) -> None:
+    kernel = _vxd390_kernel()
+    with pytest.raises(kernelpatch.KernelPatchError, match="found 0"):
+        kernelpatch.patch_vxd390_decoder_context(kernel.replace(missing, b"\x00" * len(missing)))
+    with pytest.raises(kernelpatch.KernelPatchError, match="found 2"):
+        kernelpatch.patch_vxd390_decoder_context(kernel + missing)
+
+
+def test_vxd390_patch_refuses_an_already_patched_image() -> None:
+    once = kernelpatch.patch_vxd390_decoder_context(_vxd390_kernel())
+    with pytest.raises(kernelpatch.KernelPatchError):
+        kernelpatch.patch_vxd390_decoder_context(once)
+
+
+def test_cli_applies_the_vxd390_patch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "k.macho"
+    out = tmp_path / "k2.macho"
+    src.write_bytes(_vxd390_kernel())
+    assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out), "--vxd390-decoder-context"]) == 0
+    assert "vxd390-decoder-context" in capsys.readouterr().out
+    assert out.read_bytes() == kernelpatch.patch_vxd390_decoder_context(src.read_bytes())

@@ -347,7 +347,8 @@ IPHONE5 = Device(
         devicetree_name="DeviceTree.n42ap.img3.dec",
         logo_name="applelogo@2x~iphone.s5l8950x.img3.dec",
     ),
-    kernel_patches=(),
+    # the video decoder needs the kernel's decoder object, as on the iPhone 4
+    kernel_patches=("--vxd390-decoder-context",),
     jailbreak_kernel_patches=(),
     ramdisk_kernel_patches=("--root-remount-rw",),
     file_patches=(

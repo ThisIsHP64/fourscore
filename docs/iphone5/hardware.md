@@ -23,8 +23,10 @@ Stage 4 is done: touch and the buttons work, and the phone gets through Setup to
 
 Stage 5 is done: iOS draws with the GPU, on the cpu or on the host's graphics card (`sgx543.md`).
 
-Stage 6 is under way: "No Service", sound, and Wi-Fi work (`kernel-boot.md`, sessions 8 to 10). See "Audio" and "Wi-Fi"
-below.
+Stage 6 is done: "No Service", sound, Wi-Fi, and a chosen location work (`kernel-boot.md`, sessions 8 to 11). See "Audio" and
+"Wi-Fi" below.
+
+Stage 7 is done: speed, rotation, and video (`kernel-boot.md`, sessions 12 and 13). See "Video" below and `vxd390.md`.
 
 Source files, relative to `reference/orchard-linux`:
 
@@ -144,6 +146,8 @@ further down, this is right.
 - The interrupt enters at the fiq vector (`fleh_decirq`, 0x8001cb18), but the handler takes the return state from the irq
   mode bank and relies on CPSR.I to mask it. So Swift takes this fiq in irq mode.
 - CNTV_CVAL must be in the future when the kernel is entered.
+- The counter runs at 24 MHz. QEMU used to give every tick 41 whole nanoseconds, which made the phone's clock 1.65% fast. Its clock
+  then drifted from its own sound, and every video dropped pictures to keep up.
 
 ### AIC (driver at 0x80b4b000)
 
@@ -200,13 +204,30 @@ A4's: FIFO 0x103c, commit 0x1034, done 0x1048, status 0x102c. The FIFO header iO
 - **Window.** Position +0x54 and size +0x58, 11 bit fields; origin in the surface +0x4c. The corners at +0x60 and +0x70 lie inside
   the surface. +0x88 and +0x8c are the scale, 0x100000 for none.
 - **Pipe mmu**, one per window: +0x90 turns it on, and +0x98 starts a list of 64 table addresses for 4 MiB each. A table has 1024
-  words with the page address in bits 31:12 and bit 0 for valid. The surface address is then an offset, usually 0. No DART is used.
+  words with the page address in bits 31:12 and bit 0 for valid. The first entry is the page the surface address lies in, whatever that
+  address is (0x80bb3cda). No DART is used.
 - **Interrupts.** The pipe's mask is at 0x1028 (iOS uses 0x1fa42 and 0x1fa43), the CLCD's at 0x64 and 0x68.
 - **MIPI**, 0x39500000 and 0x3f110000: the driver polls a few status bits, the rest is storage.
 - **Backlight.** LM3534 on I2C0 at 0x63: bit 0 of register 0x10 is on or off. The levels go through DWI, 0x3f700000: word at
   +0x44, `0xa0000000 | level` with 11 bits, started at +0x40, where bit 0 reads as busy.
 - **Guess: `lcd-panel-id`.** iBoot reads it from the panel. The driver refuses 0 (0x80d5a7ac), so `devices.py` sets 1. The value of a
   real panel is not known.
+
+### Video
+
+The decoder has its own file, `vxd390.md`.
+
+- **Video plane**, pipe +0x3000. Three signed 10 bit offsets in quarters at +0x20, the 4.12 matrix at +0x2c, control +0x70 (bit 0),
+  luma +0x7c, chroma +0x80, pitches +0x88 and +0x8c, source sizes +0x94 and +0x98, size +0x9c and corner +0xa0 on the panel.
+- **Its mmu.** Luma and chroma have one each: on at 0x3d58 and 0x3d5c, 32 tables each at 0x3d70 and 0x3df0.
+- **On or off** is bit 10 of 0x1038 (0x80bb4602). A surface address of 0 does not mean off.
+- **Scalers**, 0x38300000 and 0x38400000 (kext 0x8048f000). The registers are the iPhone 4's, with these additions:
+  - 0x58 turns the picture: 3 for 90 degrees clockwise, 2 for 180, 1 for 270. Bits 3:2 mirror it (0x80490a8c).
+  - 0x04 bit 10 says that the source has video range, and bit 9 that the destination has (0x8049ae06, 0x8049ae1e).
+  - 0x260 is the version. The driver takes its limits from a table at 0x804ada74, and does not turn video without a known version.
+    **Guess:** 0x4000a, one of the eight in the table.
+- **Their DART**, `dart-nrt` at 0x38b00000, is the iPhone 4's model. Both scalers are on stream 2.
+- Mirrors, offsets, and a change of range are not modelled. Such a job completes without a picture and counts in `jobs-skipped`.
 
 ### UART, SPI, GPIO, and CDMA
 
@@ -285,6 +306,8 @@ The boot loader's requests and the message headers are at the top of `qemu/hw/ar
 | 0x36400000 | 0x10000 | EHCI, HSIC port 4 is Wi-Fi | 12 |
 | 0x37000000 | 0x2d000 | CDMA, channel n interrupts on 50 + n | 51 and up |
 | 0x38100000 | 0x100000 | VXD390 video decoder | 50 |
+| 0x38300000, 0x38400000 | 0x1000 | Scalers | 9, 10 |
+| 0x38b00000 | 0x1000 | DART of the scalers (`dart-nrt`) | 116 |
 | 0x39200000, 0x3a100000 | | CLCD position window, display pipe | 42, 43 |
 | 0x3a000000 | 0x100000 | Camera isp, its DART at 0x3a400000 | 7, 117 |
 | 0x3f100000 | 0x7000 | PMGR, power states at +0x1000 | |
