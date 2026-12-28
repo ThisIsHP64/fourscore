@@ -138,7 +138,7 @@ def check_keys(keys_path: Path, phone: str = DEFAULT_PHONE) -> None:
         raise SetupError(f"key file {keys_path} has no entry for {', '.join(missing)}")
     # every phone's list has the same images, so only the kernel's file name says whose keys these are
     if DEVICES[phone].firmware.kernelcache_name not in keydb:
-        raise SetupError("TODO_COPY: keys_wrong_phone")
+        raise SetupError("Selected keys do not match this device.")
 
 
 def check_helper(helper: Path = LOCATION_HELPER) -> None:

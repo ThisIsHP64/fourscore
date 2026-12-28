@@ -21,7 +21,10 @@ DEFAULT_RUN_ARGS: tuple[str, ...] = ()
 OLD_DEFAULT_RUN_ARGS = ("--renderer", "vulkan")
 
 GENERIC_NAME = "iPhone Emulator"
-COMMENT = "TODO_COPY: app_menu_comment"
+COMMENT = "An iPhone emulator"
+# what entries said while there was only one phone; they are recognised by it
+OLD_GENERIC_NAME = "iPhone 4 Emulator"
+OLD_COMMENT = "Boot the emulated iPhone 4 with its saved state"
 
 # characters the exec key reserves inside a quoted argument (spec section "the exec key")
 _EXEC_ESCAPED = ('\\', '"', "`", "$")
@@ -60,7 +63,8 @@ def _value(text: str) -> str:
     return text.replace("\\", "\\\\")
 
 
-def desktop_entry(script: Path, icon: Path, run_args: list[str]) -> str:
+def desktop_entry(script: Path, icon: Path, run_args: list[str],
+                  generic_name: str = GENERIC_NAME, comment: str = COMMENT) -> str:
     """the text of the desktop entry that runs script with run_args."""
     exec_line = " ".join(_exec_arg(a) for a in [str(script), *run_args])
     return "\n".join([
@@ -68,8 +72,8 @@ def desktop_entry(script: Path, icon: Path, run_args: list[str]) -> str:
         "Type=Application",
         "Version=1.0",
         "Name=Fourscore",
-        f"GenericName={GENERIC_NAME}",
-        f"Comment={COMMENT}",
+        f"GenericName={generic_name}",
+        f"Comment={comment}",
         f"Exec={exec_line}",
         f"Icon={_value(str(icon))}",
         "Terminal=false",
@@ -125,14 +129,20 @@ def uninstall(apps_dir: Path | None = None) -> Path | None:
 
 
 def upgrade_old_entry(apps_dir: Path | None = None, script: Path = LAUNCHER_SCRIPT, icon: Path = ICON) -> bool:
-    """rewrites an installed entry that holds exactly the old default options; True when it did.
+    """rewrites an installed entry that is exactly an earlier default one; True when it did.
 
     an entry the user installed with options of their own is left alone."""
     path = entry_path(apps_dir)
     if not path.is_file() or not script.is_file() or not icon.is_file():
         return False
-    old = desktop_entry(script.resolve(), icon.resolve(), entry_args(list(OLD_DEFAULT_RUN_ARGS)))
-    if path.read_text(encoding="utf-8") != old:
+    script_path, icon_path = script.resolve(), icon.resolve()
+    pinned, plain = entry_args(list(OLD_DEFAULT_RUN_ARGS)), entry_args(list(DEFAULT_RUN_ARGS))
+    old = (
+        desktop_entry(script_path, icon_path, pinned),
+        desktop_entry(script_path, icon_path, pinned, OLD_GENERIC_NAME, OLD_COMMENT),
+        desktop_entry(script_path, icon_path, plain, OLD_GENERIC_NAME, OLD_COMMENT),
+    )
+    if path.read_text(encoding="utf-8") not in old:
         return False
-    install(entry_args(list(DEFAULT_RUN_ARGS)), apps_dir=apps_dir, script=script, icon=icon)
+    install(plain, apps_dir=apps_dir, script=script, icon=icon)
     return True

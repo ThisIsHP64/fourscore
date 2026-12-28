@@ -773,7 +773,7 @@ class PhoneScreen(_FlowScreen):
     title = "iPhone"
 
     def content(self, form: ios5.Form) -> None:
-        form.paragraph("TODO_COPY: setup_phone_intro", 15)
+        form.paragraph("Choose a device to build.", 15)
         form.gap(10)
         chosen = self.model.phone
         form.group([ios5.Cell(device.name, f"iOS {device.firmware.ios_version}", accessory="check",

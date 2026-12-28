@@ -1341,7 +1341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kernproc", type=lambda v: int(v, 16), default=IPHONE4.symbols.kernproc)
     p.set_defaults(func=cmd_watch)
     p = sub.add_parser("run", help="boot the phone in a window, keeping the nand image between runs")
-    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="TODO_COPY: phone_flag_help")
+    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="Choose which device to use.")
     # the paths default to None because they follow the phone, which the options window can still change
     p.add_argument("--base", default=None,
                    help="built nand image the persistent copy starts from (default from ./fourscore setup, under $FOURSCORE_HOME or ~/.local/share/fourscore)")
@@ -1392,7 +1392,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("setup", help="build the phone from your ipsw and key file (run this once before run); "
                        "opens the setup window unless --ipsw and --keys are given")
-    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="TODO_COPY: phone_flag_help")
+    p.add_argument("--phone", default=None, choices=tuple(DEVICES), help="Choose which device to use.")
     firmwares = [device.firmware for device in DEVICES.values()]
     p.add_argument("--ipsw", type=Path, default=None,
                    help=f"path to {' or '.join(firmware.ipsw_name for firmware in firmwares)}")

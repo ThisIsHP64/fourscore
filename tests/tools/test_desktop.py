@@ -61,6 +61,35 @@ def test_install_and_uninstall(tmp_path: Path) -> None:
     assert desktop.uninstall(apps) is None
 
 
+def _old_entry(tmp_path: Path, options: str) -> tuple[Path, Path, Path]:
+    """an entry as it was written while there was only the iPhone 4, spelled out in full."""
+    script, icon, apps = _script(tmp_path), tmp_path / "icon.png", tmp_path / "apps"
+    icon.write_bytes(b"png")
+    apps.mkdir()
+    (apps / desktop.DESKTOP_FILE_NAME).write_text(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Fourscore\nGenericName=iPhone 4 Emulator\n"
+        f"Comment=Boot the emulated iPhone 4 with its saved state\nExec={script} {options}--notify\nIcon={icon}\n"
+        "Terminal=false\nCategories=Game;Emulator;\nStartupNotify=false\nStartupWMClass=fourscore\n")
+    return apps, script, icon
+
+
+@pytest.mark.parametrize("options", ["", "--renderer vulkan "])
+def test_an_entry_from_the_one_phone_days_is_updated_once(tmp_path: Path, options: str) -> None:
+    apps, script, icon = _old_entry(tmp_path, options)
+    assert desktop.upgrade_old_entry(apps, script, icon)
+    keys = _keys((apps / desktop.DESKTOP_FILE_NAME).read_text())
+    assert keys["GenericName"] == desktop.GENERIC_NAME and keys["Comment"] == desktop.COMMENT
+    assert keys["Exec"] == f"{script} --notify"
+    assert not desktop.upgrade_old_entry(apps, script, icon)
+
+
+def test_an_old_entry_with_options_of_its_own_is_left_alone(tmp_path: Path) -> None:
+    apps, script, icon = _old_entry(tmp_path, "--skin white ")
+    before = (apps / desktop.DESKTOP_FILE_NAME).read_text()
+    assert not desktop.upgrade_old_entry(apps, script, icon)
+    assert (apps / desktop.DESKTOP_FILE_NAME).read_text() == before
+
+
 def test_install_refuses_missing_pieces(tmp_path: Path) -> None:
     with pytest.raises(desktop.DesktopError, match="script"):
         desktop.install([], tmp_path, tmp_path / "nope", tmp_path / "icon.png")

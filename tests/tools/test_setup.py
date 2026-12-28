@@ -339,7 +339,7 @@ def test_keys_must_be_the_phones_own(tmp_path: Path) -> None:
     setup.check_keys(iphone4, "iphone4")
     setup.check_keys(iphone5, "iphone5")
     for path, phone in ((iphone4, "iphone5"), (iphone5, "iphone4")):
-        with pytest.raises(setup.SetupError, match="keys_wrong_phone"):
+        with pytest.raises(setup.SetupError, match="Selected keys do not match this device."):
             setup.check_keys(path, phone)
 
 

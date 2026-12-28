@@ -227,7 +227,7 @@ class OptionsScreen(ios5.Screen):
     def open_phones(self) -> None:
         assert self.app is not None
         self.app.push(ChoiceScreen("iPhone", PHONE_LABELS, lambda: self.state.prefs.phone, self._pick_phone,
-                                   "TODO_COPY: options_phone_note"))
+                                   "No data is shared between devices."))
 
     def _pick_phone(self, phone: str) -> None:
         self.state.set_phone(phone)
