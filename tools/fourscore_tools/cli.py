@@ -1163,7 +1163,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ecid", type=lambda s: int(s, 0), default=kernelboot.BootConfig.ecid)
     p.add_argument("--serial", default=kernelboot.BootConfig.serial_number)
     p.add_argument("--wifi-mac", type=_mac_address, default=kernelboot.DEFAULT_WIFI_MAC,
-                   help="wi-fi mac address as aa:bb:cc:dd:ee:ff (must match qemu's bcm4329-sdio.mac)")
+                   help="wi-fi mac address as aa:bb:cc:dd:ee:ff (must match the mac of qemu's wi-fi chip)")
     p.add_argument("--physical-dt-pointer", action="store_true",
                    help="store the device tree pointer in boot_args as a physical address")
     p.add_argument("--logo", type=Path, default=None,
