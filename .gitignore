@@ -9,10 +9,12 @@ firmware/
 # third party jailbreak bootstrap (cydia, debs) used by nand-build --jailbreak; not ours to redistribute
 g1lbertJB-main/
 EverPwnage-main/
+aquila-main/
 
 # build outputs
 build/
 tools/guestprobe/glprobe
+tools/fpslog/fpslog.deb
 __pycache__/
 *.egg-info/
 .pytest_cache/

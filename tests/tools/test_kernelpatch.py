@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from fourscore_tools import cli, kernelpatch, macho
+from fourscore_tools.devices import IPHONE5
 
 SCHEME_XML = (
     b"<dict><key>IOFlashPartitionScheme</key><dict><key>IOClass</key><string>IOFlashPartitionScheme</string>"
@@ -257,3 +258,56 @@ def test_cli_applies_the_vxd390_patch(tmp_path: Path, capsys: pytest.CaptureFixt
     assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out), "--vxd390-decoder-context"]) == 0
     assert "vxd390-decoder-context" in capsys.readouterr().out
     assert out.read_bytes() == kernelpatch.patch_vxd390_decoder_context(src.read_bytes())
+
+
+N42_KERNEL = Path(__file__).resolve().parents[2] / "firmware/n42/decrypted" / IPHONE5.firmware.kernel_name
+
+
+def _sandbox7_kernel() -> bytes:
+    """an image carrying the ios 7 evaluator prologue at its offset, filler elsewhere."""
+    off, original = kernelpatch.SANDBOX7_EVAL_OFFSET, kernelpatch.SANDBOX7_EVAL_ORIGINAL
+    return b"\x11" * off + original + b"\x11" * 16
+
+
+def test_ios7_sandbox_patch_changes_only_the_prologue() -> None:
+    kernel = _sandbox7_kernel()
+    patched = kernelpatch.patch_sandbox_ios7_allow_all(kernel)
+    off = kernelpatch.SANDBOX7_EVAL_OFFSET
+    # movs r1, #0; str r1, [r0]; movs r1, #0x18; str r1, [r0, #4]; bx lr
+    stub = struct.pack("<5H", 0x2100, 0x6001, 0x2118, 0x6041, 0x4770)
+    assert patched == kernel[:off] + stub + kernel[off + len(stub):]
+
+
+def test_ios7_sandbox_patch_rejects_other_or_patched_kernels() -> None:
+    off = kernelpatch.SANDBOX7_EVAL_OFFSET
+    once = kernelpatch.patch_sandbox_ios7_allow_all(_sandbox7_kernel())
+    for kernel in (b"\x00" * (off + 32), b"short", once):
+        with pytest.raises(kernelpatch.KernelPatchError, match=f"{off:#x} does not match"):
+            kernelpatch.patch_sandbox_ios7_allow_all(kernel)
+
+
+def test_cli_applies_the_ios7_sandbox_patch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "k.macho"
+    out = tmp_path / "k2.macho"
+    src.write_bytes(_sandbox7_kernel())
+    assert cli.main(["kernel-patch", "--kernel", str(src), "--out", str(out), "--ios7-sandbox-allow-all"]) == 0
+    assert "ios7-sandbox-allow-all" in capsys.readouterr().out
+    assert out.read_bytes() == kernelpatch.patch_sandbox_ios7_allow_all(src.read_bytes())
+
+
+@pytest.mark.skipif(not N42_KERNEL.is_file(), reason="needs the decrypted iphone 5 firmware")
+def test_all_jailbreak_patches_apply_to_the_real_iphone5_kernel(tmp_path: Path) -> None:
+    stock, jailbroken = tmp_path / "stock", tmp_path / "jailbroken"
+    base = ["kernel-patch", "--kernel", str(N42_KERNEL), "--out"]
+    assert cli.main([*base, str(stock), *IPHONE5.kernel_patches]) == 0
+    assert cli.main([*base, str(jailbroken), *IPHONE5.kernel_patches, *IPHONE5.jailbreak_kernel_patches]) == 0
+    before, after = stock.read_bytes(), jailbroken.read_bytes()
+    off = kernelpatch.SANDBOX7_EVAL_OFFSET
+    allow = kernelpatch.SANDBOX7_EVAL_ALLOW
+    assert before[off:off + len(allow)] == kernelpatch.SANDBOX7_EVAL_ORIGINAL
+    remount = before.index(kernelpatch.ROOT_REMOUNT_CHECK) + len(kernelpatch.ROOT_REMOUNT_CHECK)
+    expected = bytearray(before)
+    expected[off:off + len(allow)] = allow
+    expected[remount:remount + len(kernelpatch.NOP_W)] = kernelpatch.NOP_W
+    # a stock phone gets neither patch, and a jailbroken one gets nothing else
+    assert after == expected

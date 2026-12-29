@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import plistlib
+import struct
 import tarfile
 from pathlib import Path
 
 import pytest
 
 from conftest import FIRMWARE, ROOT
-from fourscore_tools import devprefs, hfsplus, hfsplus_writer as hw, jailbreak, lwvm
+from fourscore_tools import cli, devprefs, hfsplus, hfsplus_writer as hw, jailbreak, lwvm, ppnimg, sftl
 
 ROOTFS = FIRMWARE / "rootfs" / "rootfs.hfs"
 G1LBERT_PAYLOAD = ROOT / "g1lbertJB-main" / "payload"
@@ -274,6 +275,143 @@ def test_aquila_install_keeps_the_stock_signature_library(tmp_path: Path) -> Non
     # either file would make dyld load a stand in for libmis, which hangs setup
     assert not system.exists("/usr/lib/libmis.dylib")
     assert not system.exists("/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache")
+
+
+def _aquila_checkout(tmp_path: Path) -> Path:
+    """a checkout with small archives shaped like the real ones."""
+    resources = tmp_path / "aquila" / "resources"
+    resources.mkdir(parents=True)
+    prefs = plistlib.dumps({"FromBootstrap": 1}, fmt=plistlib.FMT_BINARY)
+    _tar(tmp_path, [
+        ("./", tarfile.DIRTYPE, 0o775, 1000, 1000, b""),
+        ("./Applications/Cydia.app/", tarfile.DIRTYPE, 0o755, 0, 0, b""),
+        ("./Applications/Cydia.app/Cydia", tarfile.REGTYPE, 0o6755, 0, 0, b"cydia"),
+        ("./private/var/lib/dpkg/", tarfile.DIRTYPE, 0o755, 0, 0, b""),
+        ("./private/var/lib/dpkg/status", tarfile.REGTYPE, 0o644, 0, 0, b"Package: cydia\n"),
+        ("./private/var/mobile/Library/Preferences/", tarfile.DIRTYPE, 0o755, 501, 501, b""),
+        ("./private/var/mobile/Library/Preferences/com.apple.springboard.plist", tarfile.REGTYPE, 0o600, 501, 501, prefs),
+    ]).rename(resources / "bootstrap.tar")
+    _tar(tmp_path, [
+        ("./private/var/Keychains/", tarfile.DIRTYPE, 0o755, 0, 0, b""),
+        ("./private/var/Keychains/TrustStore.sqlite3", tarfile.REGTYPE, 0o644, 0, 0, b"trust"),
+    ]).rename(resources / "truststore.tar")
+    return resources.parent
+
+
+def test_aquila_install_sets_up_cydia_and_the_boot_job(tmp_path: Path) -> None:
+    system, data = _system(), _data()
+    data.add_dir("/mobile/Library", 0o755, 501, 501)
+    data.add_dir("/mobile/Library/Caches", 0o755, 501, 501)
+    data.add_file(jailbreak.MOBILE_INSTALL_CACHE, plistlib.dumps({"User": {"stale": 1}}), 0o644, 501, 501)
+    payload = jailbreak.AquilaPayload.from_dir(_aquila_checkout(tmp_path))
+    jailbreak.apply_aquila(payload, system, data, "N42AP")
+
+    assert system.read("/private/etc/fstab").decode() == jailbreak.edit_fstab(FSTAB)
+    assert "com.apple.afc2" in plistlib.loads(system.read("/System/Library/Lockdown/Services.plist"))
+    assert system.exists(jailbreak.AQUILA_MARKER) and system.exists(jailbreak.NO_STASH_MARKER)
+    # ios 7 has no capabilities file, and one must not be made up for it
+    assert not system.exists(jailbreak.SPRINGBOARD_CAPS_DIR)
+    job = plistlib.loads(system.read(jailbreak.BOOT_JOB_PLIST))
+    assert job["ProgramArguments"] == [jailbreak.BOOT_SCRIPT] and job["RunAtLoad"] is True
+    assert system.read(jailbreak.BOOT_SCRIPT).startswith(b"#!/bin/sh\n")
+
+    assert data.read("/Keychains/TrustStore.sqlite3") == b"trust"
+    prefs = plistlib.loads(data.read(jailbreak.SPRINGBOARD_PREFS_IN_DATA))
+    assert prefs == {"FromBootstrap": 1, "SBShowNonDefaultSystemApps": True}
+    # an empty table makes springboard look for apps again, and so find cydia
+    assert plistlib.loads(data.read(jailbreak.MOBILE_INSTALL_CACHE)) == {}
+
+    with hfsplus.Volume(str(_write(tmp_path, system))) as vol:
+        script, plist = vol.resolve(jailbreak.BOOT_SCRIPT), vol.resolve(jailbreak.BOOT_JOB_PLIST)
+        # launchd runs the script directly, and ignores a job others could write to
+        assert (script.mode & 0o7777, script.uid, script.gid) == (0o755, 0, 0)
+        assert (plist.mode & 0o7777, plist.uid, plist.gid) == (0o644, 0, 0)
+
+
+def test_aquila_shows_cydia_where_a_capabilities_file_exists(tmp_path: Path) -> None:
+    system = _system()
+    path = f"{jailbreak.SPRINGBOARD_CAPS_DIR}/N42AP.plist"
+    for folder in ("/System/Library/CoreServices", jailbreak.SPRINGBOARD_CAPS_DIR):
+        system.add_dir(folder)
+    system.add_file(path, plistlib.dumps({"capabilities": {"hide-non-default-apps": True, "wifi": True}}))
+    payload = jailbreak.AquilaPayload.from_dir(_aquila_checkout(tmp_path))
+    jailbreak.apply_aquila(payload, system, _data(), "N42AP")
+    assert plistlib.loads(system.read(path)) == {"capabilities": {"hide-non-default-apps": False, "wifi": True}}
+
+
+def _rootfs(tmp_path: Path) -> Path:
+    system = _system()
+    for path, owner in (("/private/var", 0), ("/private/var/mobile", 501), ("/private/var/root", 0),
+                        ("/private/var/mobile/Library", 501), ("/private/var/mobile/Library/Preferences", 501)):
+        system.add_dir(path, 0o755, owner, owner)
+    return _write(tmp_path, system, "rootfs.hfs")
+
+
+def _partitions(image: Path, tmp_path: Path) -> list[Path]:
+    """the system and data volumes of a finished iphone 5 image, read back through its flash layout."""
+    paths = []
+    with ppnimg.PpnImage(image) as img:
+        flash = sftl.Volume.mount(img)
+        header = flash.read(0)
+        for index, name in enumerate(("system.out", "data.out")):
+            begin, end = struct.unpack_from("<QQ", header, lwvm.RECORD_OFFSET + index * lwvm.RECORD_BYTES + 32)
+            first, last = begin // sftl.LBA_BYTES, end // sftl.LBA_BYTES
+            path = tmp_path / name
+            with path.open("wb") as f:
+                f.truncate(end - begin)
+                for run in flash.map.runs():
+                    for lba in range(max(run.lba, first), min(run.lba + run.count, last)):
+                        f.seek((lba - first) * sftl.LBA_BYTES)
+                        f.write(flash.read(lba))
+            paths.append(path)
+    return paths
+
+
+def _build_iphone5(tmp_path: Path, *extra: str) -> Path:
+    out = tmp_path / "nand.img"
+    assert cli.main(["nand-build", "--device", "iphone5", "--rootfs", str(_rootfs(tmp_path)), "--out", str(out),
+                     "--keystore-seed", "1", *extra]) == 0
+    return out
+
+
+def test_jailbroken_iphone5_image_holds_both_volumes(tmp_path: Path) -> None:
+    # more free space than the stock partition has, so the data partition has to shrink to fit
+    out = _build_iphone5(tmp_path, "--jailbreak", str(_aquila_checkout(tmp_path)), "--system-free-mib", "1536")
+    system, data = _partitions(out, tmp_path)
+    assert system.stat().st_size > 1536 * MIB
+    assert data.stat().st_size < lwvm.data_partition_bytes(32 * MIB)
+    with hfsplus.Volume(str(system)) as vol:
+        assert vol.read_file(vol.resolve("/Applications/Cydia.app/Cydia")) == b"cydia"
+        assert vol.resolve(jailbreak.BOOT_JOB_PLIST) is not None
+        assert vol.read_file(vol.resolve("/private/etc/fstab")).decode() == jailbreak.edit_fstab(FSTAB)
+    with hfsplus.Volume(str(data)) as vol:
+        assert vol.read_file(vol.resolve("/lib/dpkg/status")) == b"Package: cydia\n"
+        assert vol.read_file(vol.resolve("/keybags/systembag.kb"))
+        prefs = plistlib.loads(vol.read_file(vol.resolve(jailbreak.SPRINGBOARD_PREFS_IN_DATA)))
+        assert prefs == {"FromBootstrap": 1, "SBShowNonDefaultSystemApps": True,
+                         "SBAutoLockTime": devprefs.AUTOLOCK_NEVER}
+
+
+def test_stock_iphone5_image_has_no_jailbreak(tmp_path: Path) -> None:
+    system, data = _partitions(_build_iphone5(tmp_path), tmp_path)
+    assert data.stat().st_size == lwvm.data_partition_bytes(32 * MIB)
+    with hfsplus.Volume(str(system)) as vol:
+        assert vol.read_file(vol.resolve("/private/etc/fstab")).decode() == FSTAB
+        for path in ("/Applications/Cydia.app", jailbreak.AQUILA_MARKER, jailbreak.BOOT_JOB_PLIST):
+            with pytest.raises(hfsplus.HfsError):
+                vol.resolve(path)
+    with hfsplus.Volume(str(data)) as vol:
+        with pytest.raises(hfsplus.HfsError):
+            vol.resolve("/lib/dpkg/status")
+
+
+def test_image_build_refuses_the_other_phones_jailbreak(tmp_path: Path) -> None:
+    checkout = _aquila_checkout(tmp_path)
+    for device, folder, missing in (("iphone4", checkout, "Cydia.tar"), ("iphone5", tmp_path, "bootstrap.tar")):
+        args = cli.build_parser().parse_args(["nand-build", "--device", device, "--out", str(tmp_path / "n"),
+                                              "--jailbreak", str(folder)])
+        with pytest.raises(jailbreak.JailbreakError, match=missing):
+            cli._make_payload(args)
 
 
 def test_springboard_prefs_merge_keeps_bootstrap_keys() -> None:
