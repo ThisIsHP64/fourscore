@@ -44,6 +44,9 @@ EOF
 xargs -a nand-args fourscore-tools nand-build --device iphone5 --rootfs rootfs.hfs --out nand.img
 ```
 
+For the jailbreak, add `--jailbreak <Aquila checkout>` to that `nand-build`, and the patches in `IPHONE5.jailbreak_kernel_patches`
+to `kernel-patch`.
+
 For a location, add the iPhone 4's helper to the image, and put `fs_location=LAT,LON` on the bundle's command line (`location.py`
 does that for the launcher):
 
@@ -99,6 +102,51 @@ no model, with the pc that made it.
 | UART, SPI, GPIO, CDMA, both phones | `hw/arm/s5l8930/`; `ic-groups`, `pull-ups`, and `channels` are what differs |
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
+
+## Session 15, 2026-12-29: the jailbreak
+
+Stage 9. The jailbreak is laid into the flash image while it is built, as on the iPhone 4, and its files come from Aquila.
+Aquila's exploit and untether are not used, since the tools patch the kernel themselves. `jailbreak.py` holds the install.
+
+- **What goes in.** `bootstrap.tar` and `truststore.tar`, a writable root in `fstab`, afc2, Aquila's package source, and the
+  setting that shows Cydia's icon. The system volume is rebuilt with 1 GiB free, and the data volume shrinks to match.
+- **The boot job.** `com.fourscore.jailbreak-boot` does what the untether would: it loads `/Library/LaunchDaemons`, runs
+  `/etc/rc.d`, and starts Substrate if it is installed.
+- **Two kernel patches.** `--root-remount-rw`, without which the phone restarts at boot, because the kernel refuses to make the
+  root writable. `--ios7-sandbox-allow-all` makes the check at file offset 0xb28ef4 allow everything. Without it Safari, Mail, Web,
+  and WebSheet refuse to load Substrate (errno 1). Code signing is already off through the boot arguments. Patches for memory
+  protection, `task_for_pid`, and the debugger check were tried and made no difference, so they are gone.
+- **Left out: Aquila's `libmis.dylib`.** With it in `/usr/lib`, services crash and Setup hangs after Diagnostics.
+
+### Checked
+
+- A build through the setup window, which found the Aquila folder by itself, and Setup to the home screen, with Cydia on its
+  second page.
+- In Cydia: a refresh of the sources, OpenSSH, Substrate, and two Safari tweaks. SafariTabCount puts the number of tabs on
+  Safari's button. FlatSafariURL loads, by Safari's list of libraries, but changes nothing that can be seen.
+- `ssh` through the launcher's switch. The forward listens on 127.0.0.1 only.
+- After a restart, SSH answers, both tweaks load into Safari again, and SafariTabCount still works. The number was missing from
+  the button in one picture taken right after Safari opened.
+- A stock iPhone 5: the home screen and Safari work, and there is no Cydia. Its kernel has neither patch.
+- A freshly built, jailbroken iPhone 4: Cydia, OpenSSH, and Substrate installed themselves, and SSH works. It was not taken past
+  Setup.
+
+### Notes
+
+- Installing OpenSSH makes Cydia remove Patcyh from the bootstrap. That is harmless: the package is for iOS 8.3 and later.
+- `repo666.ultrasn0w.com`, one of the bootstrap's sources, is gone, so every refresh ends with an error about it. The other
+  sources work.
+
+### Not checked
+
+- Whether SpringBoard itself loads Substrate after a restart. It starts early, and the boot job may only get to Substrate after it.
+  Tweaks for the home screen would depend on that.
+
+### Known issue
+
+An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
+the kernel for an event of the display driver (AppleCLCD, object + 0x208). The pipe's interrupt status was 0, its mask 1, and its
+last finished packet 9, so the end of a swap may have been missed. Starting the phone again helped. The cause is not known.
 
 ## Session 14, 2026-12-28: setup and launcher
 

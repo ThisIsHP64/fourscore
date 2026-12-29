@@ -2,21 +2,20 @@
 
 An iPhone emulator for Linux, built on QEMU. It builds two phones, and you can keep both:
 
-- **iPhone 4** (GSM, `iPhone3,1`) on iOS 5.1.1, jailbroken offline if you want
+- **iPhone 4** (GSM, `iPhone3,1`) on iOS 5.1.1
 - **iPhone 5** (Global, `iPhone5,2`) on iOS 7.0.6
 
-Each boots straight into its kernel (no iBoot, no restore).
+Each boots straight into its kernel (no iBoot, no restore), and can be jailbroken while it is built if you want.
 
 What works on both: the full Setup flow, the home screen and the stock apps, GPU rendering (software or Vulkan),
 video in Safari, touch through the mouse, the hardware buttons on a clickable device frame, rotation,
 sound out, the microphone, Wi-Fi with real Internet, a location you choose, the clock,
-persistence between runs, a clean power off, and a web remote for driving it from another phone. 3D games, YouTube, and
-the jailbreak have only been done on the iPhone 4.
+persistence between runs, a clean power off, a web remote for driving it from another phone, and the jailbreak with Cydia,
+tweaks, and SSH. 3D games and YouTube have only been done on the iPhone 4.
 
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
 keyboard passthrough. On the iPhone 5 also:
 
-- There is no jailbreak yet, and so no SSH access.
 - Control Center does not open.
 - Maps shows an empty grid, because Apple no longer serves its tiles to iOS 7.
 - Video is H.264 only, not MPEG-4.
@@ -64,8 +63,10 @@ Put these anywhere you like. Each phone needs its own two files:
 
 1. **The restore image.** Setup checks its SHA1 and refuses any other file.
 2. **The firmware keys** as JSON. Save the response of the address above to a file, such as `keys.json`.
-3. **Optional, for the iPhone 4's jailbreak:** a copy of the [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB) repository (its `payload/` folder holds the jailbreak bootstrap).
-   Leave it out for a stock phone.
+3. **Optional, for the jailbreak:** a copy of the repository that holds the phone's jailbreak bootstrap. Leave it out for a
+   stock phone.
+   - iPhone 4: [g1lbertJB](https://github.com/g1lbertJB/g1lbertJB), which has it in `payload/`
+   - iPhone 5: [Aquila](https://github.com/staturnzz/aquila), which has it in `resources/`
 
 ## Set up the phone (once)
 
@@ -74,7 +75,7 @@ Put these anywhere you like. Each phone needs its own two files:
 ```
 
 A window styled after the phone's own Setup Assistant walks through it one step at a time: slide to set up, which
-iPhone, the firmware, its keys, the jailbreak (iPhone 4), the location, and a last look before **Build**. It looks for the files in the current
+iPhone, the firmware, its keys, the jailbreak, the location, and a last look before **Build**. It looks for the files in the current
 folder, this folder, Downloads, Desktop, and your home folder first, and checks each one as soon as it is chosen.
 Building takes a minute or two: it decrypts the firmware, patches the kernel, and builds the boot bundle and the
 phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use another folder). The iPhone 5 has its
@@ -92,7 +93,8 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 ```sh
 ./fourscore setup --ipsw path/to/iPhone3,1_5.1.1_9B208_Restore.ipsw --keys path/to/keys.json \
     [--jailbreak path/to/g1lbertJB] [--force] [--location "LAT, LON" | --location-here | --no-location]
-./fourscore setup --phone iphone5 --ipsw path/to/iPhone5,2_7.0.6_11B651_Restore.ipsw --keys path/to/keys.json
+./fourscore setup --phone iphone5 --ipsw path/to/iPhone5,2_7.0.6_11B651_Restore.ipsw --keys path/to/keys.json \
+    [--jailbreak path/to/aquila] [--force] [--location "LAT, LON" | --location-here | --no-location]
 ```
 
 ## Run
@@ -120,8 +122,11 @@ screen and use the saved options.
   `./fourscore --reset` erases the phone it starts and
   starts again from the freshly built image. `--ephemeral` runs without saving anything.
 - Power off from inside iOS (hold Sleep/Wake, then slide), or simply close the window.
-- To reach the iPhone 4's SSH server (the jailbreak installs OpenSSH), turn on **SSH Access** (or add
-  `--hostfwd tcp::2222-:22`), then `ssh -p 2222 root@localhost` (password `alpine`; change it).
+- To reach a jailbroken phone over SSH, turn on **SSH Access** (or add `--hostfwd tcp::2222-:22`), then
+  `ssh -p 2222 root@localhost` (password `alpine`; change it). Only this computer can connect. The phone has to be on its
+  Wi-Fi network, and its old SSH server needs `-o HostKeyAlgorithms=+ssh-rsa`.
+  The iPhone 4 installs OpenSSH on its first start and runs it from the second one on. On the iPhone 5, install it from
+  Cydia: press **Refresh** under Sources first, since a new phone has no package lists yet.
 
 ## Location
 
