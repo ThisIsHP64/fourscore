@@ -8,6 +8,7 @@ firmware/
 *.macho
 # third party jailbreak bootstrap (cydia, debs) used by nand-build --jailbreak; not ours to redistribute
 g1lbertJB-main/
+EverPwnage-main/
 
 # build outputs
 build/

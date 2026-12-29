@@ -1,0 +1,13 @@
+Package: net.fourscore.fpslog
+Name: FPS Counter
+Version: 1.1
+Architecture: iphoneos-arm
+Depends: mobilesubstrate
+Section: Tweaks
+Maintainer: ThisIsHP64
+Author: ThisIsHP64
+Description: shows the frames per second of OpenGL ES apps
+ Apps that draw with OpenGL ES show their frame rate and worst frame time
+ in the top left corner, updated every second, and append the frame rate,
+ average frame time, and worst frame time to tmp/fpslog.txt in their own
+ folder.
