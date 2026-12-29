@@ -8,6 +8,7 @@ and prelink offsets stay valid.
 
 from __future__ import annotations
 
+
 from .macho import MachO, MachOError
 
 
@@ -204,3 +205,46 @@ def patch_root_remount_rw(kernel: bytes) -> bytes:
         raise KernelPatchError(f"expected exactly one root remount check, found {kernel.count(target)}")
     pos = kernel.index(target) + len(ROOT_REMOUNT_CHECK)
     return bytes(kernel[:pos]) + NOP_W + bytes(kernel[pos + len(NOP_W):])
+
+
+# the ios 7 sandbox exec-map evaluator at file 0xb28ef4. Aquila's find_sb_patch_ios_7
+# finder resolves this from the "control_name" string backwards through a literal ref
+# to the function's push/LR prologue; the same finder gave 0xb28ef4 for the 7.0.6
+# kernelcache. Aquila installs a code hook here that reads the vnode's path via
+# vn_getpath and allows reads of /private/var/mobile and /private/var/mobile/Library/
+# Preferences (but not its com.apple subfolder). the hook's allow path writes {0, 0x18}
+# to the caller's result struct and returns; that is the convention our stub reproduces.
+# Aquila needs vn_getpath and memcmp because it wants per-path scoping; we allow every
+# path, so the path check goes and the stub is the whole logic.
+SANDBOX7_EVAL_OFFSET = 0xb28ef4
+# the 10 byte prologue: push {r4, r5, r6, r7, lr} ; add r7, sp, #0xc ;
+# push.w {r8, sl, fp} ; sub sp, #0x140
+SANDBOX7_EVAL_ORIGINAL = bytes.fromhex("f0b503af2de9000dd0b0")
+# movs r1,#0 ; str r1,[r0] ; movs r1,#0x18 ; str r1,[r0,#4] ; bx lr
+# arg1 is the caller's result struct pointer (r0 on entry); the caller reads {code, extra}
+# from it. 0x18 is the extra field Aquila's allow path writes; r0 is preserved as arg1.
+SANDBOX7_EVAL_ALLOW = bytes.fromhex("00210160182141607047")
+
+
+def patch_sandbox_ios7_allow_all(kernel: bytes) -> bytes:
+    """makes the ios 7 sandbox exec-map evaluator return allow for every check.
+
+    this is what fixes Substrate loading into the hardened apps (Safari, Mail, Web, WebSheet):
+    without it they crash once Substrate is installed, as they did on the iPhone 4 with iOS 5.
+    overwrites the evaluator's 10 byte prologue with a return-allow stub (same size, so the
+    mach-o layout is unchanged). the stub writes {0, 0x18} to the caller's result struct
+    and returns, matching Aquila's L_allow convention. r0 is left as the arg1 pointer the
+    caller passed in, matching Aquila; r1 is clobbered (caller saved per aapcs).
+    """
+    got = kernel[SANDBOX7_EVAL_OFFSET:SANDBOX7_EVAL_OFFSET + len(SANDBOX7_EVAL_ORIGINAL)]
+    if got != SANDBOX7_EVAL_ORIGINAL:
+        raise KernelPatchError(
+            f"sandbox7 evaluator at {SANDBOX7_EVAL_OFFSET:#x} does not match: "
+            f"got {got.hex()}, expected {SANDBOX7_EVAL_ORIGINAL.hex()}")
+    if len(SANDBOX7_EVAL_ALLOW) != len(SANDBOX7_EVAL_ORIGINAL):
+        raise KernelPatchError("sandbox7 replacement size mismatch")
+    patched = (bytes(kernel[:SANDBOX7_EVAL_OFFSET]) + SANDBOX7_EVAL_ALLOW
+               + bytes(kernel[SANDBOX7_EVAL_OFFSET + len(SANDBOX7_EVAL_ALLOW):]))
+    if len(patched) != len(kernel):
+        raise KernelPatchError("patched image changed size")
+    return patched

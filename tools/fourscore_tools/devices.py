@@ -96,6 +96,18 @@ class KernelSymbols:
 
 
 @dataclass(frozen=True)
+class JailbreakSource:
+    """the third party repository that supplies the offline jailbreak for this device."""
+
+    name: str
+    project_url: str
+    # folder names in a downloads directory that start with this (lowercase) are candidates
+    folder_prefix: str
+    # which payload format the checkout ships: "g1lbertjb" for ios 5 phones, "aquila" for ios 7
+    kind: Literal["g1lbertjb", "aquila"]
+
+
+@dataclass(frozen=True)
 class Device:
     # what the setup and options screens call the phone
     name: str
@@ -122,6 +134,8 @@ class Device:
     # nand-build --patch-file arguments
     file_patches: tuple[str, ...]
     symbols: KernelSymbols
+    # the hw.model the SpringBoard.app capabilities plist is named after (N90AP, N42AP)
+    hw_model: str
     # nand-build --job-program arguments
     job_programs: tuple[str, ...] = ()
     # nand-build --disable-daemon and --remove-setting arguments
@@ -139,12 +153,19 @@ class Device:
     data_size_gib: str | None = None
     # what a build needs while it runs: the image, the decrypted root filesystem, and the rebuilt system volume
     setup_free_gib: int = 20
-    # whether setup can jailbreak it. the ssh server comes with the jailbreak
-    jailbreak: bool = False
+    # the third party source that supplies the offline jailbreak; None means the phone cannot be
+    # jailbroken. the ssh server comes with the jailbreak (and on ios 7 must be installed from cydia
+    # by the user, since the bootstrap ships without openssh)
+    jailbreak_source: JailbreakSource | None = None
     # the qemu device that can report headphones in the jack
     headset: str | None = None
     # folder of its frames under assets/skins; empty for the folder itself
     skins_folder: str = ""
+
+    @property
+    def jailbreak(self) -> bool:
+        """whether setup can jailbreak this phone; the ssh server comes with the jailbreak."""
+        return self.jailbreak_source is not None
 
 
 # an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue
@@ -280,9 +301,15 @@ IPHONE4 = Device(
     removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x802F44E8, exit1=0x8019EA4A, external_method=0x80234B50,
                           registry_root=0x8031A254),
+    hw_model="N90AP",
     # the whole data partition, so the phone shows its full 16 GB capacity
     data_size_gib="11.96875",
-    jailbreak=True,
+    jailbreak_source=JailbreakSource(
+        name="g1lbertJB",
+        project_url="https://github.com/g1lbertJB/g1lbertJB",
+        folder_prefix="g1lbertjb",
+        kind="g1lbertjb",
+    ),
     headset="cd3282-mikey",
 )
 
@@ -392,7 +419,9 @@ IPHONE5 = Device(
     ),
     # the video decoder needs the kernel's decoder object, as on the iPhone 4
     kernel_patches=("--vxd390-decoder-context",),
-    jailbreak_kernel_patches=(),
+    # the boot arguments already turn code signing off, so tweaks only need the sandbox to let apps load them.
+    # the jailbreak also makes the root writable in fstab, and the stock kernel refuses that remount
+    jailbreak_kernel_patches=("--ios7-sandbox-allow-all", "--root-remount-rw"),
     ramdisk_kernel_patches=("--root-remount-rw",),
     file_patches=(
         # the same activation check as on the iPhone 4: without this patch setup stops at "connect to itunes"
@@ -415,6 +444,7 @@ IPHONE5 = Device(
     disabled_daemons=_UPDATE_DAEMONS,
     removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
+    hw_model="N42AP",
     # apps, media, fonts, language data, and resources of frameworks only apps use; nothing that starts before
     # the home screen reads them. framework code is in the shared cache, so it is not affected
     ramdisk_empty_folders=(
@@ -454,6 +484,12 @@ IPHONE5 = Device(
     keybag_version=4,
     # a build peaks at 6.5, and the saved phone starts as a copy of the 2 gib image
     setup_free_gib=10,
+    jailbreak_source=JailbreakSource(
+        name="Aquila",
+        project_url="https://github.com/staturnzz/aquila",
+        folder_prefix="aquila",
+        kind="aquila",
+    ),
     skins_folder="iphone5",
 )
 

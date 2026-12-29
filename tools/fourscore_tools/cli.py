@@ -117,11 +117,12 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
                          configd_quiet: bool = False, data_files: list[str] | None = None,
                          boot_job: list[str] | None = None,
                          data_journal_bytes: int = hfsplus_writer.DEFAULT_JOURNAL_BYTES,
-                         jailbreak_payload: jailbreak.Payload | None = None,
+                         jailbreak_payload: jailbreak.Payload | jailbreak.AquilaPayload | None = None,
                          system_free_bytes: int = 0,
                          system_files: list[str] | None = None,
                          backboardd_env: dict[str, str] | None = None,
-                         removed_settings: list[str] | None = None) -> tuple[Path, Path | None]:
+                         removed_settings: list[str] | None = None,
+                         hw_model: str = "") -> tuple[Path, Path | None]:
     """patches a copy of the root filesystem and formats a data volume from its var template. returns both images.
 
     with a jailbreak payload the system volume is rebuilt from the patched copy (the stock one
@@ -170,7 +171,7 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
             hfsplus_writer.populate_from_template(builder, vol, VAR_TEMPLATE)
         if jailbreak_payload is not None:
             system = _build_jailbroken_system(system, work, builder, jailbreak_payload, system_free_bytes,
-                                              system_files or [])
+                                              system_files or [], hw_model)
         if store is not None:
             builder.add_dir("/keybags", 0o755, 0, 0)
             builder.add_file("/keybags/systembag.kb", store.systembag, 0o600, 0, 0)
@@ -193,7 +194,8 @@ def _build_volumes(rootfs_path: Path, data_size: int, work: Path,
 
 
 def _build_jailbroken_system(patched: Path, work: Path, data: hfsplus_writer.VolumeBuilder,
-                             payload: jailbreak.Payload, free_bytes: int, extra_files: list[str]) -> Path:
+                             payload: jailbreak.Payload | jailbreak.AquilaPayload, free_bytes: int,
+                             extra_files: list[str], hw_model: str) -> Path:
     """rebuilds the system volume from the patched copy with the bootstrap laid over both volumes."""
     with hfsplus.Volume(str(patched)) as vol:
         # journaled with the device's 8 KiB blocks like the stock root, so a writable root
@@ -202,7 +204,10 @@ def _build_jailbroken_system(patched: Path, work: Path, data: hfsplus_writer.Vol
                                               journal_bytes=hfsplus_writer.DEFAULT_JOURNAL_BYTES,
                                               block_bytes=hfsplus_writer.DEVICE_BLOCK_BYTES)
         copied = hfsplus_writer.copy_volume(system, vol)
-    stats = jailbreak.apply(payload, system, data)
+    if isinstance(payload, jailbreak.AquilaPayload):
+        stats = jailbreak.apply_aquila(payload, system, data, hw_model)
+    else:
+        stats = jailbreak.apply(payload, system, data)
     for spec in extra_files:
         host, guest, mode = parse_system_file(spec)
         if system.exists(guest):
@@ -266,6 +271,25 @@ def _parse_env(items: list[str]) -> dict[str, str]:
     return table
 
 
+def _make_payload(args: argparse.Namespace) -> jailbreak.Payload | jailbreak.AquilaPayload | None:
+    """loads the jailbreak payload for the chosen device, from the same --jailbreak directory.
+
+    each device's JailbreakSource names which payload format its upstream ships: g1lbertJB's
+    payload/ folder for the iPhone 4, an Aquila checkout (or its resources/ folder) for the
+    iPhone 5. returning None when --jailbreak is not given is what makes a stock build."""
+    if not args.jailbreak:
+        return None
+    device = DEVICES[args.device]
+    source = device.jailbreak_source
+    if source is None:
+        raise jailbreak.JailbreakError(f"the {device.name} has no offline jailbreak")
+    if source.kind == "aquila":
+        return jailbreak.AquilaPayload.from_dir(args.jailbreak)
+    if source.kind == "g1lbertjb":
+        return jailbreak.Payload.from_dir(args.jailbreak)
+    raise jailbreak.JailbreakError(f"unknown jailbreak source {source.kind!r}")
+
+
 def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
                        store: keybag.Keystore | None) -> tuple[Path, Path | None]:
     return _build_volumes(args.rootfs, data_size, work, store, args.keybagd_console,
@@ -274,15 +298,16 @@ def _volumes_from_args(args: argparse.Namespace, data_size: int, work: Path,
                           args.configd_quiet_without_wifi, args.data_file,
                           shlex.split(args.boot_job) if args.boot_job else None,
                           int(args.data_journal_mib) << 20,
-                          jailbreak.Payload.from_dir(args.jailbreak) if args.jailbreak else None,
+                          _make_payload(args),
                           int(args.system_free_mib) << 20, args.system_file,
-                          _parse_env(args.backboardd_env), args.remove_setting)
+                          _parse_env(args.backboardd_env), args.remove_setting,
+                          DEVICES[args.device].hw_model)
 
 
 def _build_ppn_image(args: argparse.Namespace) -> int:
     """the iphone 5's flash: partition table, vfl, and an ftl holding both volumes."""
-    if args.rootfs is None or args.payload or args.jailbreak or args.no_whitening:
-        print("error: this phone's image takes --rootfs, and no --payload, --jailbreak, or --no-whitening",
+    if args.rootfs is None or args.payload or args.no_whitening:
+        print("error: this phone's image takes --rootfs, and no --payload or --no-whitening",
               file=sys.stderr)
         return 1
     data_size = 0
@@ -302,6 +327,16 @@ def _build_ppn_image(args: argparse.Namespace) -> int:
             ppnimg.write_effaceable_unit(img, store.effaceable_unit)
         sftl.write_vfl(img)
         system, data = _volumes_from_args(args, data_size, Path(tmp), store)
+        # a jailbreak grows the system volume (bootstrap + free space), so a data_size computed from
+        # the stock system no longer fits inside the partition budget. recompute from the rebuilt system.
+        rebuilt_size = system.stat().st_size
+        if args.rootfs is not None and rebuilt_size > args.rootfs.stat().st_size:
+            new_data_size = lwvm.data_partition_bytes(rebuilt_size)
+            if args.data_size is not None:
+                new_data_size = min(new_data_size, int(args.data_size * GIB))
+            if new_data_size < data_size:
+                data_size = new_data_size
+                system, data = _volumes_from_args(args, data_size, Path(tmp), store)
         source = lwvm.LwvmBlocks(system, data)
         try:
             used = sftl.write_ftl(img, source)
@@ -436,6 +471,9 @@ def cmd_kernel_patch(args: argparse.Namespace) -> int:
     if args.root_remount_rw:
         kernel = kernelpatch.patch_root_remount_rw(kernel)
         applied.append("root-remount-rw")
+    if args.ios7_sandbox_allow_all:
+        kernel = kernelpatch.patch_sandbox_ios7_allow_all(kernel)
+        applied.append("ios7-sandbox-allow-all")
     if not applied:
         print("error: no patch selected", file=sys.stderr)
         return 1
@@ -1156,9 +1194,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="run this command line as root at boot, output on the uart console (reuses the unused "
                         "sharktrace launchd job), such as '/var/root/glprobe --delay 200'")
     p.add_argument("--jailbreak", type=Path, default=None, metavar="PAYLOAD_DIR",
-                   help="lay g1lbertJB's bootstrap into the image offline: the bootstrap tarball, writable suid root, afc2, "
-                        "openssl/openssh/substrate/safe mode queued for the first boot autoinstall "
-                        "(PAYLOAD_DIR is g1lbertJB's payload folder)")
+                   help="lay the offline jailbreak bootstrap into the image: for the iphone 4 the directory "
+                        "holding g1lbertJB's payload (Cydia.tar and debs), for the iphone 5 an Aquila "
+                        "checkout or its resources/ folder (bootstrap.tar and truststore.tar)")
     p.add_argument("--system-free-mib", type=int, default=1024,
                    help="free space left on the rebuilt system volume for packages (default 1024, with --jailbreak)")
     p.add_argument("--system-file", action="append", default=[], metavar="HOST:GUEST[:MODE]",
@@ -1223,6 +1261,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the same for the vxd390 of the iphone 5")
     p.add_argument("--root-remount-rw", action="store_true",
                    help="let launchd remount the root volume read-write, for an iphone 5 root on a ram disk")
+    p.add_argument("--ios7-sandbox-allow-all", action="store_true",
+                   help="make the ios 7 sandbox exec-map evaluator return allow for every check, so "
+                        "tweaks load in Safari, Mail, Web, and WebSheet")
     p.set_defaults(func=cmd_kernel_patch)
     p = sub.add_parser("trace", help="log registers at guest addresses through qemu's gdb stub (-s -S)")
     p.add_argument("--port", type=int, default=1234)
@@ -1400,8 +1441,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="firmware key list for " + " or ".join(
                        f"{firmware.ipsw_name.split('_')[0]} build {firmware.build}" for firmware in firmwares)
                    + " as json (the ipsw.me keys api format)")
-    p.add_argument("--jailbreak", type=Path, default=None, metavar="G1LBERTJB_DIR",
-                   help="g1lbertJB checkout (or its payload folder) to jailbreak the phone; leave out for a stock phone")
+    p.add_argument("--jailbreak", type=Path, default=None, metavar="PAYLOAD_DIR",
+                   help="the jailbreak source for this phone (g1lbertJB checkout or its payload folder for the "
+                        "iphone 4, Aquila checkout or its resources folder for the iphone 5); leave out for a "
+                        "stock phone")
     p.add_argument("--force", action="store_true", help="rebuild even if a phone is already built (saved state is kept)")
     p.add_argument("--keep-work", action="store_true", help="keep the decrypted intermediate files")
     where = p.add_mutually_exclusive_group()

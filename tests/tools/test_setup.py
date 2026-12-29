@@ -343,10 +343,13 @@ def test_keys_must_be_the_phones_own(tmp_path: Path) -> None:
             setup.check_keys(path, phone)
 
 
-def test_iphone5_refuses_the_jailbreak(tmp_path: Path) -> None:
-    with pytest.raises(setup.SetupError, match="jailbreak_unsupported"):
+def test_iphone5_accepts_the_jailbreak(tmp_path: Path) -> None:
+    # iphone 5 is jailbreakable now (Aquila); check_inputs proceeds past check_jailbreak to the ipsw check
+    with pytest.raises(setup.SetupError, match="ipsw"):
         setup.check_inputs(tmp_path / "x", tmp_path / "k", tmp_path, tmp_path / "home", phone="iphone5")
-    assert cli.main(["setup", "--phone", "iphone5", "--jailbreak", str(tmp_path)]) == 1
+    # without --ipsw and --keys the command opens the setup window
+    assert cli.main(["setup", "--phone", "iphone5", "--jailbreak", str(tmp_path),
+                     "--ipsw", str(tmp_path / "x"), "--keys", str(tmp_path / "k")]) == 1
 
 
 def test_building_one_phone_leaves_the_other_alone(tmp_path: Path) -> None:

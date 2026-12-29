@@ -259,6 +259,23 @@ def test_payload_from_dir_reports_missing_files(tmp_path: Path) -> None:
         jailbreak.Payload.from_dir(tmp_path)
 
 
+def test_aquila_from_dir_reports_missing_files(tmp_path: Path) -> None:
+    with pytest.raises(jailbreak.JailbreakError, match="bootstrap.tar and truststore.tar"):
+        jailbreak.AquilaPayload.from_dir(tmp_path)
+
+
+def test_aquila_install_keeps_the_stock_signature_library(tmp_path: Path) -> None:
+    for name in jailbreak.AQUILA_TARS:
+        with tarfile.open(tmp_path / name, "w"):
+            pass
+    system, data = _system(), _data()
+    jailbreak.apply_aquila(jailbreak.AquilaPayload.from_dir(tmp_path), system, data, "N42AP")
+    assert system.exists(jailbreak.AQUILA_SOURCE_PATH)
+    # either file would make dyld load a stand in for libmis, which hangs setup
+    assert not system.exists("/usr/lib/libmis.dylib")
+    assert not system.exists("/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache")
+
+
 def test_springboard_prefs_merge_keeps_bootstrap_keys() -> None:
     base = plistlib.dumps({"SBShowNonDefaultSystemApps": True}, fmt=plistlib.FMT_BINARY)
     merged = plistlib.loads(devprefs.springboard_prefs(base=base))

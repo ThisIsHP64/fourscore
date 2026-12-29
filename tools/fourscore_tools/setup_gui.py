@@ -25,8 +25,6 @@ from typing import IO, Any, Callable, Union
 from . import desktop, ios5, launch, launchprefs, location, paths, setup
 from .devices import DEFAULT_PHONE, DEVICES, Device, Firmware
 
-G1LBERTJB_PAGE = "https://github.com/g1lbertJB/g1lbertJB"
-G1LBERTJB_PREFIX = "g1lbertjb"
 # key lists are a few kilobytes; skipping big json keeps the search instant
 MAX_KEYS_BYTES = 1 << 20
 # bounds the scan of a crowded downloads folder
@@ -171,16 +169,20 @@ def find_keys(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
     return None
 
 
-def find_payload(dirs: list[Path]) -> Path | None:
+def find_payload(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
+    source = DEVICES[phone].jailbreak_source
+    if source is None:
+        return None
+    prefix = source.folder_prefix
     for d in dirs:
         try:
-            children = sorted(c for c in d.iterdir() if c.name.lower().startswith(G1LBERTJB_PREFIX))
+            children = sorted(c for c in d.iterdir() if c.name.lower().startswith(prefix))
         except OSError:
             continue
         for candidate in children:
             try:
                 if candidate.is_dir():
-                    setup.resolve_payload(candidate)
+                    setup.resolve_payload(candidate, phone)
                     return candidate
             except (OSError, setup.SetupError):
                 continue
@@ -318,6 +320,9 @@ class SetupModel:
         for name, row in self.rows.items():
             # the next generation, so a check of the old phone's file that is still running is ignored
             self.rows[name] = Row(generation=row.generation + 1)
+        ipsw, keys, _payload, dirs = self._given
+        # the previous phone's payload folder does not fit the new one, so it is looked for afresh
+        self._given = (ipsw, keys, None, dirs)
         self.prefill(*self._given)
 
     def prefill(self, ipsw: Path | None, keys: Path | None, payload: Path | None,
@@ -330,7 +335,7 @@ class SetupModel:
         if not self.device.jailbreak:
             payload = None
         elif payload is None:
-            payload = find_payload(search)
+            payload = find_payload(search, self.phone)
         if ipsw is not None:
             self.choose(IPSW, ipsw)
         if keys is not None:
@@ -355,7 +360,7 @@ class SetupModel:
                 firmware = self.device.firmware
                 row.message = f"keys for iOS {firmware.ios_version} ({firmware.build})"
             else:
-                payload = setup.resolve_payload(path)
+                payload = setup.resolve_payload(path, self.phone)
                 row.message = f"jailbreak bootstrap found in {payload}"
             row.state = RowState.OK
         except (setup.SetupError, OSError) as exc:
@@ -429,7 +434,7 @@ class SetupModel:
         if self.cydia:
             chosen = self.rows[PAYLOAD].path
             assert chosen is not None
-            payload = setup.resolve_payload(chosen)
+            payload = setup.resolve_payload(chosen, self.phone)
         return setup.SetupInputs(ipsw.path, keys.path, payload, self.device.firmware.ipsw_sha1,
                                  location=self.chosen_location(), set_location=True, phone=self.phone)
 
@@ -566,18 +571,23 @@ def _format(loc: location.Location) -> str:
     return f"{loc.lat:.{location.DECIMALS}f}, {loc.lon:.{location.DECIMALS}f}"
 
 
-ROW_TITLES = {IPSW: "Firmware", KEYS: "Firmware Keys", PAYLOAD: "g1lbertJB"}
+ROW_TITLES = {IPSW: "Firmware", KEYS: "Firmware Keys", PAYLOAD: "Jailbreak"}
 
 
-def row_text(name: str, firmware: Firmware) -> tuple[str, str, str]:
+def row_text(name: str, device: Device) -> tuple[str, str, str]:
     """what a file is, and the label and address of the link to get it."""
+    firmware = device.firmware
     if name == IPSW:
         return (f"Fourscore builds the phone from Apple's iOS {firmware.ios_version} restore image for the "
                 f"{firmware.model}, {firmware.ipsw_name}.", "Get it from ipsw.me", firmware.ipsw_page)
     if name == KEYS:
         return ("The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
                 "save the page, for example as keys.json.", "Get the keys from ipsw.me", firmware.keys_url)
-    return ("A copy of the g1lbertJB repository holds the jailbreak bootstrap.", "Get it on GitHub", G1LBERTJB_PAGE)
+    source = device.jailbreak_source
+    if source is None:
+        return ("", "", "")
+    return (f"A copy of the {source.name} repository holds the jailbreak bootstrap.",
+            "Get it on GitHub", source.project_url)
 
 
 COLORS = ios5.COLORS
@@ -800,7 +810,7 @@ class FileScreen(_FlowScreen):
         self.title = ROW_TITLES[name]
 
     def content(self, form: ios5.Form) -> None:
-        explain, link_text, url = row_text(self.name, self.model.device.firmware)
+        explain, link_text, url = row_text(self.name, self.model.device)
         form.paragraph(explain, 15)
         form.gap(10)
         form.group(file_cells(self, self.name, "Choose File..."))
@@ -841,7 +851,9 @@ def choose_file(screen: _FlowScreen, name: str) -> None:
     start = str(current.parent if current is not None else Path.home())
     root = screen.flow.app.root
     if name == PAYLOAD:
-        chosen = filedialog.askdirectory(parent=root, title="Choose the g1lbertJB folder", initialdir=start,
+        source = model.device.jailbreak_source
+        folder = source.name if source else "jailbreak"
+        chosen = filedialog.askdirectory(parent=root, title=f"Choose the {folder} folder", initialdir=start,
                                          mustexist=True)
     else:
         types = [("Firmware", "*.ipsw")] if name == IPSW else [("Key list", "*.json")]
@@ -864,9 +876,10 @@ class JailbreakScreen(_FlowScreen):
                     ios5.Cell("Don't Install", accessory="check", on=not model.cydia, chosen=not model.cydia,
                               action=lambda: self.pick(False))])
         if model.cydia:
-            form.header("g1lbertJB Folder")
+            source = model.device.jailbreak_source
+            form.header(f"{source.name} Folder" if source else "Jailbreak Folder")
             form.group(file_cells(self, PAYLOAD, "Choose Folder..."))
-            _, link_text, url = row_text(PAYLOAD, model.device.firmware)
+            _, link_text, url = row_text(PAYLOAD, model.device)
             form.link(link_text, url)
 
     def pick(self, on: bool) -> None:

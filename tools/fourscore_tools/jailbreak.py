@@ -17,6 +17,7 @@ import posixpath
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .hfsplus_writer import PERM_MASK, HfsWriteError, VolumeBuilder
 
@@ -241,6 +242,191 @@ def apply(payload: Payload, system: VolumeBuilder, data: VolumeBuilder) -> Overl
         _ensure_dirs(data, AUTOINSTALL_DIR, 0o755, ROOT_ID, ROOT_ID)
         for deb in payload.debs:
             data.add_file(posixpath.join(AUTOINSTALL_DIR, deb.name), deb.read_bytes(), 0o644, ROOT_ID, ROOT_ID)
+    except (HfsWriteError, UnicodeDecodeError) as exc:
+        raise JailbreakError(str(exc)) from exc
+    return stats
+
+
+# --- Aquila (iPhone 5, iOS 7) ---------------------------------------------------------------
+#
+# the offline install for ios 7. lays the two bootstrap tars, adds the cydia source and both
+# springboard markers so cydia shows on the home screen, drops an empty
+# com.apple.mobile.installation.plist to trigger a rebuild of the icon database, and installs
+# a boot job in /System/Library/LaunchDaemons that replaces the untether: it waits for
+# /private/var, loads /Library/LaunchDaemons, runs /etc/rc.d/* and starts substrate if it is
+# there. no substrate.deb, safemode.deb or openssh (the user installs those from cydia after
+# first boot), and no runtime hooks.
+#
+# aquila's amfi bypass, a stand-in /usr/lib/libmis.dylib, is left out: the boot args already
+# keep amfi from checking signatures, and in this emulator the library crashed system
+# services and hung setup after the diagnostics screen.
+
+AQUILA_RESOURCES = Path("resources")
+AQUILA_TARS = ("bootstrap.tar", "truststore.tar")
+
+AQUILA_MARKER = "/.aquila_installed"
+NO_STASH_MARKER = "/.cydia_no_stash"
+AQUILA_SOURCE_PATH = "/private/etc/apt/sources.list.d/aquila.list"
+AQUILA_SOURCE_TEXT = "deb https://lukezgd.github.io/repo ./\n"
+SPRINGBOARD_CAPS_DIR = "/System/Library/CoreServices/SpringBoard.app"
+SPRINGBOARD_PREFS_IN_DATA = "/mobile/Library/Preferences/com.apple.springboard.plist"
+MOBILE_INSTALL_CACHE = "/mobile/Library/Caches/com.apple.mobile.installation.plist"
+
+BOOT_JOB_LABEL = "com.fourscore.jailbreak-boot"
+BOOT_JOB_PLIST = "/System/Library/LaunchDaemons/" + BOOT_JOB_LABEL + ".plist"
+BOOT_SCRIPT = "/usr/libexec/fourscore-jailbreak-boot"
+BOOT_SCRIPT_BODY = b"""#!/bin/sh
+while [ ! -d /private/var/mobile ]; do
+    sleep 1
+done
+/bin/launchctl load /Library/LaunchDaemons/*.plist 2>/dev/null
+if [ -d /etc/rc.d ]; then
+    for script in /etc/rc.d/*; do
+        [ -x "$script" ] && "$script"
+    done
+fi
+if [ -x /usr/libexec/substrate ]; then
+    /usr/libexec/substrate
+fi
+exit 0
+"""
+
+
+@dataclass(frozen=True)
+class AquilaPayload:
+    """the parts of an Aquila checkout the offline install uses."""
+
+    resources: Path
+
+    @classmethod
+    def from_dir(cls, root: Path) -> "AquilaPayload":
+        """accepts an Aquila checkout (resources/ inside) or the resources folder itself."""
+        for candidate in (root / AQUILA_RESOURCES, root):
+            if all((candidate / n).is_file() for n in AQUILA_TARS):
+                return cls(candidate)
+        raise JailbreakError(
+            f"{root} has no Aquila bootstrap: expected {' and '.join(AQUILA_TARS)} "
+            f"in it or in its {AQUILA_RESOURCES}/ folder"
+        )
+
+
+def _ensure_file(vol: VolumeBuilder, path: str, body: bytes, mode: int) -> None:
+    _ensure_dirs(vol, posixpath.dirname(path), 0o755, ROOT_ID, ROOT_ID)
+    if vol.exists(path):
+        vol.replace_file(path, body, mode, ROOT_ID, ROOT_ID)
+    else:
+        vol.add_file(path, body, mode, ROOT_ID, ROOT_ID)
+
+
+def _edit_plist(vol: VolumeBuilder, path: str, action: Callable[[dict[str, object]], None],
+                uid: int, gid: int) -> None:
+    """reads a property list, runs action on the dict, writes it back in the same format."""
+    fmt = plistlib.FMT_BINARY
+    table: dict[str, object] = {}
+    if vol.exists(path):
+        raw = vol.read(path)
+        fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+        try:
+            loaded = plistlib.loads(raw)
+        except plistlib.InvalidFileException as exc:
+            raise JailbreakError(f"{path} is not a property list") from exc
+        if isinstance(loaded, dict):
+            table = loaded
+    action(table)
+    body = plistlib.dumps(table, fmt=fmt, sort_keys=True)
+    if vol.exists(path):
+        vol.replace_file(path, body, 0o644, uid, gid)
+    else:
+        vol.add_file(path, body, 0o644, uid, gid)
+
+
+def _springboard_caps(system: VolumeBuilder, hw_model: str) -> None:
+    """sets hide-non-default-apps to false in SpringBoard.app/<hw_model>.plist, when such a file exists.
+
+    ios 5 and 6 shipped a per-model capabilities plist (N90AP.plist etc.) that SpringBoard read to
+    decide whether to hide apps without a provisioning profile. ios 7 dropped it: a 7.0.6 rootfs has
+    no *.plist matching hw.model under SpringBoard.app. Aquila's own show_non_default_apps does the
+    same edit_plist call and does not check the -1 it gets when the file is missing, so a missing
+    file is treated as best effort here too. SBShowNonDefaultSystemApps in _springboard_prefs is the
+    mechanism ios 7 actually relies on to unhide Cydia.
+    """
+    path = f"{SPRINGBOARD_CAPS_DIR}/{hw_model}.plist"
+    if not system.exists(path):
+        return
+
+    def action(table: dict[str, object]) -> None:
+        caps = table.get("capabilities")
+        if not isinstance(caps, dict):
+            caps = {}
+            table["capabilities"] = caps
+        caps["hide-non-default-apps"] = False
+
+    _edit_plist(system, path, action, ROOT_ID, ROOT_ID)
+
+
+def _springboard_prefs(data: VolumeBuilder) -> None:
+    """sets SBShowNonDefaultSystemApps to true so cydia's icon appears."""
+    def action(table: dict[str, object]) -> None:
+        table["SBShowNonDefaultSystemApps"] = True
+
+    _ensure_dirs(data, posixpath.dirname(SPRINGBOARD_PREFS_IN_DATA), 0o755, MOBILE_ID, MOBILE_ID)
+    _edit_plist(data, SPRINGBOARD_PREFS_IN_DATA, action, MOBILE_ID, MOBILE_ID)
+
+
+def _drop_installation_cache(data: VolumeBuilder) -> None:
+    """empties com.apple.mobile.installation.plist so springboard rescans /Applications and picks
+    up cydia at first boot. VolumeBuilder has no remove() yet, so the plist is replaced with an
+    empty dict (springboard treats an empty table as "no apps known" and rebuilds). the launch-
+    services .csstore cache is left alone; if springboard shows stale icons on the first build,
+    we add a remove() method to VolumeBuilder and delete that too."""
+    if data.exists(MOBILE_INSTALL_CACHE):
+        data.replace_file(MOBILE_INSTALL_CACHE, plistlib.dumps({}, fmt=plistlib.FMT_XML),
+                          0o644, MOBILE_ID, MOBILE_ID)
+
+
+def _install_boot_job(system: VolumeBuilder) -> None:
+    """writes the boot script and its plist in /System/Library/LaunchDaemons so launchd picks it up
+    at boot, and it in turn loads /Library/LaunchDaemons and runs /etc/rc.d."""
+    _ensure_file(system, BOOT_SCRIPT, BOOT_SCRIPT_BODY, 0o755)
+    body = plistlib.dumps({
+        "Label": BOOT_JOB_LABEL,
+        "ProgramArguments": [BOOT_SCRIPT],
+        "RunAtLoad": True,
+        "KeepAlive": False,
+        "ThrottleInterval": 10,
+        "ProcessType": "Background",
+    }, fmt=plistlib.FMT_XML, sort_keys=True)
+    _ensure_file(system, BOOT_JOB_PLIST, body, 0o644)
+
+
+def apply_aquila(payload: AquilaPayload, system: VolumeBuilder, data: VolumeBuilder,
+                 hw_model: str) -> OverlayStats:
+    """the whole offline install for ios 7: bootstrap, truststore, cydia source,
+    springboard markers, first-boot job. no untether, no substrate, no ssh."""
+    try:
+        ids = IdMap(parse_ids(system.read(PASSWD_PATH).decode("utf-8")),
+                    parse_ids(system.read(GROUP_PATH).decode("utf-8")))
+    except (HfsWriteError, UnicodeDecodeError) as exc:
+        raise JailbreakError(f"cannot read the system's user and group files: {exc}") from exc
+    stats = OverlayStats()
+    try:
+        for name in AQUILA_TARS:
+            result = overlay_tar(payload.resources / name, system, data, ids)
+            stats.added += result.added
+            stats.replaced += result.replaced
+            stats.kept_dirs += result.kept_dirs
+
+        system.replace_file(FSTAB_PATH, edit_fstab(system.read(FSTAB_PATH).decode("utf-8")).encode("utf-8"))
+        system.replace_file(SERVICES_PLIST, add_afc2(system.read(SERVICES_PLIST)))
+
+        _ensure_file(system, AQUILA_SOURCE_PATH, AQUILA_SOURCE_TEXT.encode(), 0o644)
+        _ensure_file(system, AQUILA_MARKER, b"", 0o644)
+        _ensure_file(system, NO_STASH_MARKER, b"", 0o644)
+
+        _springboard_caps(system, hw_model)
+        _install_boot_job(system)
+        _springboard_prefs(data)
+        _drop_installation_cache(data)
     except (HfsWriteError, UnicodeDecodeError) as exc:
         raise JailbreakError(str(exc)) from exc
     return stats

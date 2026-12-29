@@ -40,3 +40,16 @@ def no_launcher_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "_shows_launcher", lambda args: False)
     monkeypatch.setattr(cli, "_upgrade_app_menu_entry", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_window_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """fails a test that would leave a real setup or launcher window waiting for someone to use it."""
+    from fourscore_tools import ios5
+
+    def refuse(app: ios5.App) -> None:
+        app.close()
+        # pytest.fail is not an Exception, so the code under test cannot catch it
+        pytest.fail("a test opened a real window")
+
+    monkeypatch.setattr(ios5.App, "run", refuse)

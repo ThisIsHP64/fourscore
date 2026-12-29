@@ -75,6 +75,14 @@ def test_kernel_patch_flags_exist() -> None:
     build_parser().parse_args(["kernel-patch", "--kernel", "k", "--out", "o", *flags])
 
 
+def test_jailbroken_iphone5_kernel_has_only_the_patches_it_needs() -> None:
+    flags = [*IPHONE5.kernel_patches, *IPHONE5.jailbreak_kernel_patches]
+    args = build_parser().parse_args(["kernel-patch", "--kernel", "k", "--out", "o", *flags])
+    # without these the phone restarts at boot, and safari and mail cannot load tweaks
+    assert args.root_remount_rw and args.ios7_sandbox_allow_all
+    assert IPHONE5.jailbreak_kernel_patches == ("--ios7-sandbox-allow-all", "--root-remount-rw")
+
+
 def _value(device: Device, path: str, name: str) -> bytes | int | str:
     return next(v.value for v in device.tree_values if (v.path, v.name) == (path, name))
 

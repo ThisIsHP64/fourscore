@@ -4,8 +4,8 @@ the pipeline is the same five commands used during development (extract,
 rootfs-extract, kernel-patch, kernel-prep, nand-build). each step is kept as the
 argv of its subcommand, so the recipe reads like the documented commands and
 stays checked against the real parser. nothing apple or third party ships with
-the project: the user brings the ipsw, its published keys and, for cydia, the
-g1lbertJB payload.
+the project: the user brings the ipsw, its published keys and, for cydia, a
+jailbreak payload (g1lbertJB for ios 5 phones, Aquila for ios 7 phones).
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ class SetupError(Exception):
 class SetupInputs:
     ipsw: Path
     keys: Path
-    # the folder holding common/Cydia.tar and debs/, or None for a stock phone
+    # the payload folder the device's jailbreak source needs, or None for a stock phone
     payload: Path | None
     ipsw_sha1: str
     # the location the phone reports from its first boot; None reports none
@@ -89,20 +89,35 @@ def sha1_file(path: Path, progress: Callable[[int, int], None] | None = None) ->
 
 def check_jailbreak(phone: str) -> None:
     if not DEVICES[phone].jailbreak:
-        raise SetupError("TODO_COPY: jailbreak_unsupported")
+        raise SetupError(f"the {DEVICES[phone].name} has no offline jailbreak")
 
 
-def resolve_payload(path: Path) -> Path:
-    """accepts a g1lbertJB checkout or its payload folder and returns the payload folder."""
-    candidates = [path, path / "payload"]
-    for candidate in candidates:
-        if (candidate / jailbreak.CYDIA_TAR).is_file():
-            try:
-                jailbreak.Payload.from_dir(candidate)
-            except jailbreak.JailbreakError as exc:
-                raise SetupError(str(exc)) from exc
-            return candidate
-    raise SetupError(f"{path} is not a g1lbertJB checkout: no {jailbreak.CYDIA_TAR} in it or in its payload folder")
+def resolve_payload(path: Path, phone: str = DEFAULT_PHONE) -> Path:
+    """accepts a jailbreak source checkout or its payload folder and returns the payload folder.
+
+    g1lbertJB ships its payload in payload/ (Cydia.tar + debs/); Aquila ships it in resources/
+    (bootstrap.tar and truststore.tar). the returned path is what cli.py's
+    _make_payload calls .from_dir on for the same phone."""
+    device = DEVICES[phone]
+    source = device.jailbreak_source
+    if source is None:
+        raise SetupError(f"the {device.name} has no offline jailbreak")
+    if source.kind == "aquila":
+        try:
+            return jailbreak.AquilaPayload.from_dir(path).resources
+        except jailbreak.JailbreakError as exc:
+            raise SetupError(str(exc)) from exc
+    if source.kind == "g1lbertjb":
+        candidates = [path, path / "payload"]
+        for candidate in candidates:
+            if (candidate / jailbreak.CYDIA_TAR).is_file():
+                try:
+                    jailbreak.Payload.from_dir(candidate)
+                except jailbreak.JailbreakError as exc:
+                    raise SetupError(str(exc)) from exc
+                return candidate
+        raise SetupError(f"{path} is not a g1lbertJB checkout: no {jailbreak.CYDIA_TAR} in it or in its payload folder")
+    raise SetupError(f"unknown jailbreak source {source.kind!r}")
 
 
 def _existing_parent(path: Path) -> Path:
@@ -186,7 +201,7 @@ def check_inputs(ipsw: Path, keys_path: Path, payload: Path | None, home: Path, 
     if not ipsw.is_file():
         raise SetupError(f"ipsw {ipsw} not found")
     check_keys(keys_path, phone)
-    resolved = resolve_payload(payload) if payload is not None else None
+    resolved = resolve_payload(payload, phone) if payload is not None else None
     check_space(home, free_bytes, phone)
     digest = check_ipsw(ipsw, progress, phone)
     return SetupInputs(ipsw, keys_path, resolved, digest, phone=phone)
@@ -364,7 +379,8 @@ def _cmd_setup_window(args: argparse.Namespace, home: Path, start_phone: Callabl
                                        phone=args.phone)
     except setup_gui.GuiUnavailable as exc:
         phone = args.phone or DEFAULT_PHONE
-        jailbreak_flag = " [--jailbreak g1lbertJB]" if DEVICES[phone].jailbreak else ""
+        source = DEVICES[phone].jailbreak_source
+        jailbreak_flag = f" [--jailbreak {source.name}]" if source else ""
         print(f"error: {exc}; without a window, pass the files as flags:\n"
               f"  ./fourscore setup{_run_flags(phone)} --ipsw {DEVICES[phone].firmware.ipsw_name} "
               f"--keys keys.json{jailbreak_flag}",

@@ -442,8 +442,8 @@ def test_old_options_file_means_the_iphone4(tmp_path: Path) -> None:
     launchprefs.path(tmp_path).write_text('{"renderer": "cpu", "ssh": true}')
     prefs = launchprefs.load(tmp_path)
     assert prefs.phone == "iphone4" and prefs.hostfwd() == [launchprefs.SSH_FORWARD]
-    # the iphone 5 has no ssh server to forward to
-    assert replace(prefs, phone="iphone5").hostfwd() == []
+    # both phones get the ssh forward when ssh is enabled (iphone 5 installs openssh from cydia)
+    assert replace(prefs, phone="iphone5").hostfwd() == [launchprefs.SSH_FORWARD]
     launchprefs.path(tmp_path).write_text('{"phone": "../x"}')
     with pytest.raises(launchprefs.PrefsError):
         launchprefs.load(tmp_path)
@@ -486,7 +486,8 @@ def test_options_fit_the_chosen_phone(app: Any, tmp_path: Path, monkeypatch: pyt
     app.top.choose("iphone5")
     app.pop()
     _settle(app)
-    assert not {"Headphones", "SSH Access", "Rebuild iPhone"} & set(_cell_labels(monkeypatch, options))
+    # iphone 5 is now jailbreakable; ssh access is offered (as on the iphone 4)
+    assert "SSH Access" in _cell_labels(monkeypatch, options)
     assert options.right_button().label == "Set Up"
     options.right_button().action()
     _settle(app)
@@ -514,7 +515,7 @@ def test_flags_that_name_files_fix_the_phone(app: Any, tmp_path: Path, monkeypat
     assert "iPhone" not in _cell_labels(monkeypatch, app.top)
 
 
-def test_iphone5_skips_the_jailbreak_step(app: Any, tmp_path: Path) -> None:
+def test_iphone5_shows_the_jailbreak_step(app: Any, tmp_path: Path) -> None:
     model = setup_gui.SetupModel(tmp_path, "iphone5")
     model.rows[setup_gui.KEYS].state = setup_gui.RowState.OK
     flow = setup_gui.SetupFlow(app, model, lambda: None, "hint")
@@ -522,7 +523,7 @@ def test_iphone5_skips_the_jailbreak_step(app: Any, tmp_path: Path) -> None:
     app.push(keys, animate=False)
     keys.right_button().action()
     _settle(app)
-    assert isinstance(app.top, setup_gui.LocationScreen)
+    assert isinstance(app.top, setup_gui.JailbreakScreen)
     app.push(setup_gui.ReviewScreen(flow), animate=False)
 
 
