@@ -257,6 +257,9 @@ def apply(payload: Payload, system: VolumeBuilder, data: VolumeBuilder) -> Overl
 # there. no substrate.deb, safemode.deb or openssh (the user installs those from cydia after
 # first boot), and no runtime hooks.
 #
+# springboard is up before the job gets to substrate and would run without its tweaks, so the
+# job stops it afterwards and launchd starts it again.
+#
 # aquila's amfi bypass, a stand-in /usr/lib/libmis.dylib, is left out: the boot args already
 # keep amfi from checking signatures, and in this emulator the library crashed system
 # services and hung setup after the diagnostics screen.
@@ -287,6 +290,7 @@ if [ -d /etc/rc.d ]; then
 fi
 if [ -x /usr/libexec/substrate ]; then
     /usr/libexec/substrate
+    /bin/launchctl stop com.apple.SpringBoard
 fi
 exit 0
 """

@@ -112,6 +112,9 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
   setting that shows Cydia's icon. The system volume is rebuilt with 1 GiB free, and the data volume shrinks to match.
 - **The boot job.** `com.fourscore.jailbreak-boot` does what the untether would: it loads `/Library/LaunchDaemons`, runs
   `/etc/rc.d`, and starts Substrate if it is installed.
+- **SpringBoard starts twice.** It is up before the boot job gets to Substrate, and ran without it after every restart, so home
+  screen tweaks were lost (seen in the library list of a forced crash report). The job now stops SpringBoard once Substrate has
+  run, and launchd starts it again. That shows the Apple logo a second time, for about 12 s, only with Substrate installed.
 - **Two kernel patches.** `--root-remount-rw`, without which the phone restarts at boot, because the kernel refuses to make the
   root writable. `--ios7-sandbox-allow-all` makes the check at file offset 0xb28ef4 allow everything. Without it Safari, Mail, Web,
   and WebSheet refuse to load Substrate (errno 1). Code signing is already off through the boot arguments. Patches for memory
@@ -127,6 +130,8 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
 - `ssh` through the launcher's switch. The forward listens on 127.0.0.1 only.
 - After a restart, SSH answers, both tweaks load into Safari again, and SafariTabCount still works. The number was missing from
   the button in one picture taken right after Safari opened.
+- With the restart of SpringBoard, Substrate is in it after two starts out of two. No home screen tweak was installed to see one
+  work. A fresh build without Substrate starts SpringBoard once and reaches Setup.
 - A stock iPhone 5: the home screen and Safari work, and there is no Cydia. Its kernel has neither patch.
 - A freshly built, jailbroken iPhone 4: Cydia, OpenSSH, and Substrate installed themselves, and SSH works. It was not taken past
   Setup.
@@ -137,14 +142,9 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
 - `repo666.ultrasn0w.com`, one of the bootstrap's sources, is gone, so every refresh ends with an error about it. The other
   sources work.
 
-### Known issues
+### Known issue
 
-**Tweaks for the home screen are lost at a restart of the iPhone 5.** SpringBoard starts before the boot job gets to Substrate, so
-it runs without it until it is restarted itself (seen in the library list of a forced crash report). Apps start later and are not
-affected. Ending the boot job with `launchctl stop com.apple.SpringBoard`, tried on a test phone only, loaded Substrate in two
-starts out of two. It shows the Apple logo a second time, for about 12 s.
-
-**The Apple logo on an iPhone 4.** An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
+An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
 the kernel for an event of the display driver (AppleCLCD, object + 0x208). The pipe's interrupt status was 0, its mask 1, and its
 last finished packet 9, so the end of a swap may have been missed. Starting the phone again helped. The cause is not known.
 

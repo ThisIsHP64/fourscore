@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import plistlib
 import struct
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -326,6 +327,25 @@ def test_aquila_install_sets_up_cydia_and_the_boot_job(tmp_path: Path) -> None:
         # launchd runs the script directly, and ignores a job others could write to
         assert (script.mode & 0o7777, script.uid, script.gid) == (0o755, 0, 0)
         assert (plist.mode & 0o7777, plist.uid, plist.gid) == (0o644, 0, 0)
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_the_boot_job_restarts_springboard_only_after_substrate(tmp_path: Path, installed: bool) -> None:
+    calls = tmp_path / "calls"
+    script = jailbreak.BOOT_SCRIPT_BODY.decode()
+    for guest, present in (("/bin/launchctl", True), ("/usr/libexec/substrate", installed)):
+        stand_in = tmp_path / Path(guest).name
+        if present:
+            stand_in.write_text(f'#!/bin/sh\necho "{stand_in.name} $1" >> "{calls}"\n')
+            stand_in.chmod(0o755)
+        assert guest in script
+        script = script.replace(guest, str(stand_in))
+    for folder in ("/private/var/mobile", "/Library/LaunchDaemons", "/etc/rc.d"):
+        assert folder in script
+        script = script.replace(folder, str(tmp_path if folder.endswith("mobile") else tmp_path / "none"))
+    subprocess.run(["/bin/sh", "-c", script], check=True, timeout=10)
+    # springboard starts before substrate at every boot, and without substrate there is nothing to restart it for
+    assert calls.read_text().splitlines() == ["launchctl load", *(["substrate ", "launchctl stop"] if installed else [])]
 
 
 def test_aquila_shows_cydia_where_a_capabilities_file_exists(tmp_path: Path) -> None:
