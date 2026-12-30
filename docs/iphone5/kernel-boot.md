@@ -137,14 +137,14 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
 - `repo666.ultrasn0w.com`, one of the bootstrap's sources, is gone, so every refresh ends with an error about it. The other
   sources work.
 
-### Not checked
+### Known issues
 
-- Whether SpringBoard itself loads Substrate after a restart. It starts early, and the boot job may only get to Substrate after it.
-  Tweaks for the home screen would depend on that.
+**Tweaks for the home screen are lost at a restart of the iPhone 5.** SpringBoard starts before the boot job gets to Substrate, so
+it runs without it until it is restarted itself (seen in the library list of a forced crash report). Apps start later and are not
+affected. Ending the boot job with `launchctl stop com.apple.SpringBoard`, tried on a test phone only, loaded Substrate in two
+starts out of two. It shows the Apple logo a second time, for about 12 s.
 
-### Known issue
-
-An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
+**The Apple logo on an iPhone 4.** An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
 the kernel for an event of the display driver (AppleCLCD, object + 0x208). The pipe's interrupt status was 0, its mask 1, and its
 last finished packet 9, so the end of a swap may have been missed. Starting the phone again helped. The cause is not known.
 
