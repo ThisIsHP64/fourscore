@@ -170,10 +170,7 @@ def find_keys(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
 
 
 def find_payload(dirs: list[Path], phone: str = DEFAULT_PHONE) -> Path | None:
-    source = DEVICES[phone].jailbreak_source
-    if source is None:
-        return None
-    prefix = source.folder_prefix
+    prefix = DEVICES[phone].jailbreak_source.folder_prefix
     for d in dirs:
         try:
             children = sorted(c for c in d.iterdir() if c.name.lower().startswith(prefix))
@@ -332,9 +329,7 @@ class SetupModel:
         search = search_dirs() if dirs is None else dirs
         ipsw = ipsw if ipsw is not None else find_ipsw(search, self.phone)
         keys = keys if keys is not None else find_keys(search, self.phone)
-        if not self.device.jailbreak:
-            payload = None
-        elif payload is None:
+        if payload is None:
             payload = find_payload(search, self.phone)
         if ipsw is not None:
             self.choose(IPSW, ipsw)
@@ -584,8 +579,6 @@ def row_text(name: str, device: Device) -> tuple[str, str, str]:
         return ("The firmware is encrypted. Its keys come as a small JSON file: open the link below and "
                 "save the page, for example as keys.json.", "Get the keys from ipsw.me", firmware.keys_url)
     source = device.jailbreak_source
-    if source is None:
-        return ("", "", "")
     return (f"A copy of the {source.name} repository holds the jailbreak bootstrap.",
             "Get it on GitHub", source.project_url)
 
@@ -820,8 +813,6 @@ class FileScreen(_FlowScreen):
         ok = self.model.rows[self.name].state is RowState.OK
         if self.name == IPSW:
             return self.next_button(lambda: FileScreen(self.flow, KEYS), ok)
-        if not self.model.device.jailbreak:
-            return self.next_button(lambda: wizard_location(self.flow), ok)
         return self.next_button(lambda: JailbreakScreen(self.flow), ok)
 
 
@@ -851,8 +842,7 @@ def choose_file(screen: _FlowScreen, name: str) -> None:
     start = str(current.parent if current is not None else Path.home())
     root = screen.flow.app.root
     if name == PAYLOAD:
-        source = model.device.jailbreak_source
-        folder = source.name if source else "jailbreak"
+        folder = model.device.jailbreak_source.name
         chosen = filedialog.askdirectory(parent=root, title=f"Choose the {folder} folder", initialdir=start,
                                          mustexist=True)
     else:
@@ -876,8 +866,7 @@ class JailbreakScreen(_FlowScreen):
                     ios5.Cell("Don't Install", accessory="check", on=not model.cydia, chosen=not model.cydia,
                               action=lambda: self.pick(False))])
         if model.cydia:
-            source = model.device.jailbreak_source
-            form.header(f"{source.name} Folder" if source else "Jailbreak Folder")
+            form.header(f"{model.device.jailbreak_source.name} Folder")
             form.group(file_cells(self, PAYLOAD, "Choose Folder..."))
             _, link_text, url = row_text(PAYLOAD, model.device)
             form.link(link_text, url)
@@ -978,11 +967,10 @@ class ReviewScreen(_FlowScreen):
         form.paragraph("Fourscore builds the phone with these choices. It takes a minute or two.", 15)
         form.gap(10)
         device = model.device
-        jailbreak = [ios5.Cell("Jailbreak", "Install" if model.cydia else "Off")] if device.jailbreak else []
         form.group([ios5.Cell("iPhone", device.name),
                     ios5.Cell("Firmware", f"iOS {device.firmware.ios_version}"),
                     ios5.Cell("Firmware Keys", device.firmware.build),
-                    *jailbreak,
+                    ios5.Cell("Jailbreak", "Install" if model.cydia else "Off"),
                     ios5.Cell("Location", _format(chosen) if chosen else "None")])
         form.header("Storage")
         form.group([ios5.Cell("Folder", str(paths.phone_home(model.phone, model.home))),

@@ -344,7 +344,7 @@ def test_keys_must_be_the_phones_own(tmp_path: Path) -> None:
 
 
 def test_iphone5_accepts_the_jailbreak(tmp_path: Path) -> None:
-    # iphone 5 is jailbreakable now (Aquila); check_inputs proceeds past check_jailbreak to the ipsw check
+    # a jailbreak folder is not refused, so the check goes on to the missing ipsw
     with pytest.raises(setup.SetupError, match="ipsw"):
         setup.check_inputs(tmp_path / "x", tmp_path / "k", tmp_path, tmp_path / "home", phone="iphone5")
     # without --ipsw and --keys the command opens the setup window

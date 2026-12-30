@@ -279,10 +279,7 @@ def _make_payload(args: argparse.Namespace) -> jailbreak.Payload | jailbreak.Aqu
     iPhone 5. returning None when --jailbreak is not given is what makes a stock build."""
     if not args.jailbreak:
         return None
-    device = DEVICES[args.device]
-    source = device.jailbreak_source
-    if source is None:
-        raise jailbreak.JailbreakError(f"the {device.name} has no offline jailbreak")
+    source = DEVICES[args.device].jailbreak_source
     if source.kind == "aquila":
         return jailbreak.AquilaPayload.from_dir(args.jailbreak)
     if source.kind == "g1lbertjb":

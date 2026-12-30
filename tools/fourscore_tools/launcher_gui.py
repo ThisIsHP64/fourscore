@@ -176,15 +176,12 @@ class OptionsScreen(ios5.Screen):
                         "speaker.")
         form.header("Network")
         online = prefs.net != "none"
-        network = [ios5.Cell("Internet", accessory="switch", on=online,
-                             action=lambda: self._change(net="none" if online else "user"))]
-        if state.device.jailbreak:
-            network.append(ios5.Cell("SSH Access", accessory="switch", on=prefs.ssh and online, enabled=online,
-                                     action=(lambda: self._change(ssh=not prefs.ssh)) if online else None))
-        form.group(network)
-        if state.device.jailbreak:
-            form.footer("While the phone runs: ssh -p 2222 root@localhost." if prefs.ssh and online else
-                        "SSH Access forwards port 2222 of this computer to the phone.")
+        form.group([ios5.Cell("Internet", accessory="switch", on=online,
+                              action=lambda: self._change(net="none" if online else "user")),
+                    ios5.Cell("SSH Access", accessory="switch", on=prefs.ssh and online, enabled=online,
+                              action=(lambda: self._change(ssh=not prefs.ssh)) if online else None)])
+        form.footer("While the phone runs: ssh -p 2222 root@localhost." if prefs.ssh and online else
+                    "SSH Access forwards port 2222 of this computer to the phone.")
         form.header("Location")
         form.group([ios5.Cell("Location", state.location_summary(), accessory="chevron", action=self.open_location)])
         form.header("Web Remote")

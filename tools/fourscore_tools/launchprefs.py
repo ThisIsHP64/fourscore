@@ -48,7 +48,7 @@ class LaunchPrefs:
 
     def hostfwd(self) -> list[str]:
         """the port forwards these options add; none without a network or an ssh server to reach."""
-        return [SSH_FORWARD] if self.ssh and self.net != "none" and DEVICES[self.phone].jailbreak else []
+        return [SSH_FORWARD] if self.ssh and self.net != "none" else []
 
 
 def path(home: Path) -> Path:

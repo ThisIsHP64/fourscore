@@ -136,6 +136,9 @@ class Device:
     symbols: KernelSymbols
     # the hw.model the SpringBoard.app capabilities plist is named after (N90AP, N42AP)
     hw_model: str
+    # the third party source that supplies the offline jailbreak. the ssh server comes with the jailbreak
+    # (and on ios 7 must be installed from cydia by the user, since the bootstrap ships without openssh)
+    jailbreak_source: JailbreakSource
     # nand-build --job-program arguments
     job_programs: tuple[str, ...] = ()
     # nand-build --disable-daemon and --remove-setting arguments
@@ -153,19 +156,10 @@ class Device:
     data_size_gib: str | None = None
     # what a build needs while it runs: the image, the decrypted root filesystem, and the rebuilt system volume
     setup_free_gib: int = 20
-    # the third party source that supplies the offline jailbreak; None means the phone cannot be
-    # jailbroken. the ssh server comes with the jailbreak (and on ios 7 must be installed from cydia
-    # by the user, since the bootstrap ships without openssh)
-    jailbreak_source: JailbreakSource | None = None
     # the qemu device that can report headphones in the jack
     headset: str | None = None
     # folder of its frames under assets/skins; empty for the folder itself
     skins_folder: str = ""
-
-    @property
-    def jailbreak(self) -> bool:
-        """whether setup can jailbreak this phone; the ssh server comes with the jailbreak."""
-        return self.jailbreak_source is not None
 
 
 # an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue

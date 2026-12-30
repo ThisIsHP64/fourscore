@@ -87,21 +87,13 @@ def sha1_file(path: Path, progress: Callable[[int, int], None] | None = None) ->
     return digest.hexdigest()
 
 
-def check_jailbreak(phone: str) -> None:
-    if not DEVICES[phone].jailbreak:
-        raise SetupError(f"the {DEVICES[phone].name} has no offline jailbreak")
-
-
 def resolve_payload(path: Path, phone: str = DEFAULT_PHONE) -> Path:
     """accepts a jailbreak source checkout or its payload folder and returns the payload folder.
 
     g1lbertJB ships its payload in payload/ (Cydia.tar + debs/); Aquila ships it in resources/
     (bootstrap.tar and truststore.tar). the returned path is what cli.py's
     _make_payload calls .from_dir on for the same phone."""
-    device = DEVICES[phone]
-    source = device.jailbreak_source
-    if source is None:
-        raise SetupError(f"the {device.name} has no offline jailbreak")
+    source = DEVICES[phone].jailbreak_source
     if source.kind == "aquila":
         try:
             return jailbreak.AquilaPayload.from_dir(path).resources
@@ -194,8 +186,6 @@ def check_inputs(ipsw: Path, keys_path: Path, payload: Path | None, home: Path, 
                  free_bytes: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
                  progress: Callable[[int, int], None] | None = None, phone: str = DEFAULT_PHONE) -> SetupInputs:
     """validates everything before a byte is written; the slow ipsw hash goes last."""
-    if payload is not None:
-        check_jailbreak(phone)
     check_existing(home, force, phone)
     check_helper()
     if not ipsw.is_file():
@@ -340,8 +330,6 @@ def cmd_setup(args: argparse.Namespace, run_command: RunCommand,
               start_phone: Callable[[], int] | None = None) -> int:
     """builds from flags, or opens the setup window when the flags leave the files out."""
     home = paths.data_home()
-    if args.phone is not None and args.jailbreak is not None:
-        check_jailbreak(args.phone)
     if args.ipsw is None or args.keys is None:
         return _cmd_setup_window(args, home, start_phone)
     phone = args.phone or DEFAULT_PHONE
@@ -380,10 +368,9 @@ def _cmd_setup_window(args: argparse.Namespace, home: Path, start_phone: Callabl
     except setup_gui.GuiUnavailable as exc:
         phone = args.phone or DEFAULT_PHONE
         source = DEVICES[phone].jailbreak_source
-        jailbreak_flag = f" [--jailbreak {source.name}]" if source else ""
         print(f"error: {exc}; without a window, pass the files as flags:\n"
               f"  ./fourscore setup{_run_flags(phone)} --ipsw {DEVICES[phone].firmware.ipsw_name} "
-              f"--keys keys.json{jailbreak_flag}",
+              f"--keys keys.json [--jailbreak {source.name}]",
               file=sys.stderr)
         return 2
     if outcome is setup_gui.Outcome.START and start_phone is not None:
