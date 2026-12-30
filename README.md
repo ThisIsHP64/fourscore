@@ -118,6 +118,7 @@ these options, but each has its own apps, settings, and data, and both can run a
 only. Closing the window starts nothing. Runs with `--qmp` or `--display none`, and runs without a display, skip the
 screen and use the saved options.
 
+- With the white frame, the iPhone 5 starts with a black Apple logo on white, as a white one does on iOS 7.
 - Click the frame's buttons for Home, Sleep/Wake, volume, and the mute switch. Drag on the screen to swipe.
 - The phone keeps its state between runs in `~/.local/share/fourscore/state`, the iPhone 5 in `iphone5/state` there.
   `./fourscore --reset` erases the phone it starts and

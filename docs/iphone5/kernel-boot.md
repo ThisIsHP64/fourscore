@@ -176,6 +176,25 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
 - `repo666.ultrasn0w.com`, one of the bootstrap's sources, is gone, so every refresh ends with an error about it. The other
   sources work.
 
+### The white boot screen
+
+With the white frame, the phone boots with a black logo on white, as a white iPhone 5 does. Two parts draw the logo:
+
+- **The first one is ours.** `with_white_boot` inverts the framebuffer in a copy of the boot bundle (`boot-white.fsb`, beside the
+  run logs) and sets `/product device-color-policy` to 1 in its device tree. iBoot derives that value from the cover glass color.
+- **The second one, with the progress bar, is iOS's.** `PUIProgressWindow` asks MobileGestalt for `DeviceColorMapPolicy` and uses
+  `apple-logo-black` when it is 1. The property's name does not appear in the library: it is looked up as the first 22
+  characters of base64(md5("MGCopyAnswer" + name)), like the questions.
+
+MobileGestalt saves its answers in `/var/mobile/Library/Caches/com.apple.MobileGestalt.plist` and drops them only when the iOS build
+changes, so a phone kept the colors of its first start. Setup clears the question's cache flags in the shared cache (file offset
+0xda83cd8). The hash of that page in the cache's ad-hoc signature has to change with it (0x1272733b). With only the first patch,
+processes that read the page lost their entitlements: MobileGestalt refused them the device ID, and `com.apple.datamigrator`
+crashed again and again behind the logo. A phone built before this needs `setup --force` and `--reset` to follow the frame.
+
+Checked on two stock phones, one started white and then black, the other the other way around: the logo and the progress bar have
+the frame's color at each start, and Setup's "Hello" appears. Not checked on a jailbroken phone.
+
 ### An iPhone 4 hang at the Apple logo (solved)
 
 An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in

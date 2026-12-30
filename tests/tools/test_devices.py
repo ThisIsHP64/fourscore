@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fourscore_tools import devicetree, hfsplus, hfsplus_patch, kernelboot, launch, macho, setup
+from fourscore_tools import devicetree, dyldcache, hfsplus, hfsplus_patch, kernelboot, launch, macho, setup
 from fourscore_tools.cli import build_parser
 from fourscore_tools.devicetree import DtNode
 from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5, Device, Memory, TreeValue
@@ -302,3 +302,21 @@ def test_iphone5_names_its_model() -> None:
     product_id = _value(DEVICES["iphone5"], "/product", "product-id")
     assert isinstance(product_id, bytes) and len(product_id) == 20
     assert any(product_id)
+
+
+SHARED_CACHE = Path(__file__).resolve().parents[2] / "firmware/n42/cache_armv7s"
+
+
+@pytest.mark.skipif(not SHARED_CACHE.exists(), reason="needs the iPhone 5's shared cache")
+def test_shared_cache_patches_keep_the_page_hash_right() -> None:
+    patches = [p.split(":") for p in IPHONE5.file_patches if p.startswith(dyldcache.ROOTFS_CACHE_PATH)]
+    (at, old, new), (slot, old_hash, new_hash) = (p[1:] for p in patches)
+    with SHARED_CACHE.open("rb") as f:
+        f.seek(int(at, 16) & ~0xFFF)
+        page = bytearray(f.read(0x1000))
+        f.seek(int(slot, 16))
+        assert f.read(20).hex() == old_hash == hashlib.sha1(page).hexdigest()
+    start = int(at, 16) & 0xFFF
+    assert page[start:start + 4].hex() == old
+    page[start:start + 4] = bytes.fromhex(new)
+    assert hashlib.sha1(page).hexdigest() == new_hash

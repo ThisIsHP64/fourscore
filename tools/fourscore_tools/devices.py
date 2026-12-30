@@ -162,6 +162,8 @@ class Device:
     headset: str | None = None
     # folder of its frames under assets/skins; empty for the folder itself
     skins_folder: str = ""
+    # whether its ios has a black logo on white for phones with a white front (new in ios 7)
+    white_boot: bool = False
 
 
 # an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue
@@ -217,9 +219,9 @@ _ACCELEROMETER: dict[str, bytes | int | str] = {
 
 IPHONE4 = Device(
     name="iPhone 4",
+    welcome="Welcome to 2011 again.",
     machine="fourscore-n90",
     gpu="s5l8930-sgx535",
-    welcome="Welcome to 2011 again.",
     # the top of dram is carved out the way iboot does it: video memory and the persistent ram the
     # kernel scans for a previous panic log, both described by the /vram and /pram tree nodes
     memory=Memory(virt_base=0x80000000, phys_base=0x40000000, dram_size=0x20000000,
@@ -354,9 +356,9 @@ _COMMCENTER_CLASSIC = "/System/Library/Frameworks/CoreTelephony.framework/Suppor
 
 IPHONE5 = Device(
     name="iPhone 5",
+    welcome="Welcome to 2014 again.",
     machine="fourscore-n42",
     gpu="s5l8950-sgx543",
-    welcome="Welcome to 2014 again.",
     memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
                   vram_size=0x00800000, pram_size=0x00100000, reserved_top=0x01000000),
     panel=Panel(width=640, height=1136),
@@ -422,6 +424,15 @@ IPHONE5 = Device(
     jailbreak_kernel_patches=("--ios7-sandbox-allow-all", "--root-remount-rw"),
     ramdisk_kernel_patches=("--root-remount-rw",),
     file_patches=(
+        # libMobileGestalt keeps its answers across restarts, so a phone would keep the boot logo colors of its first start
+        # (see with_white_boot). DeviceColorMapPolicy now has the flags of the answers it reads anew each time, as
+        # main-screen-width has
+        "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7s:da83cd8:18003000:0000ffff",
+        # the signature's hash of that page. with a wrong hash, every process that reads the page loses its entitlements,
+        # and the data migration crashes because it cannot ask for the device id
+        "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_armv7s:1272733b:"
+        "97eff058e424f18560bf030022660fe6cdf1bc84:"
+        "7f7f9ee9a59b4e343a61f7b620213bc937104e95",
         # the same activation check as on the iPhone 4: without this patch setup stops at "connect to itunes"
         "/usr/libexec/lockdownd:e926:6fd1:00bf",
         # without a radio, CommCenterClassic answers requests for the registration status (vm 0x76d20) with nothing,
@@ -498,6 +509,7 @@ IPHONE5 = Device(
         kind="aquila",
     ),
     skins_folder="iphone5",
+    white_boot=True,
 )
 
 # the phone commands and saved options mean when they name none

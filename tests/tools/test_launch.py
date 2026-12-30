@@ -511,6 +511,56 @@ def test_run_boots_the_located_copy_only_with_a_location(tmp_path: Path, monkeyp
     assert cfg.bundle == bundle
 
 
+def _color_bundle(path: Path) -> Path:
+    from fourscore_tools import devicetree, kernelboot
+
+    memory = IPHONE5.memory
+    root = devicetree.DtNode(props={"name": b"device-tree\x00"})
+    root.children.append(devicetree.DtNode(props={"name": b"product\x00", "device-color-policy": bytes(4)}, parent=root))
+    tree, base = devicetree.serialize(root), memory.phys_base + 0x10000
+    args = kernelboot.pack_boot_args(0, kernelboot.phys_to_virt(memory, base), len(tree), "-v", device=IPHONE5)
+    path.write_bytes(kernelboot.Bundle(base, base + 0x1000, [
+        kernelboot.BundleSegment(base, tree), kernelboot.BundleSegment(base + 0x1000, args),
+        kernelboot.BundleSegment(memory.vram_base, bytes((0, 0, 0, 0, 255, 255, 255, 0)))]).serialize())
+    return path
+
+
+@pytest.mark.parametrize("device, skin, white", [
+    (IPHONE5, "white", True), (IPHONE5, "black", False), (IPHONE5, "none", False), (devices.IPHONE4, "white", False)])
+def test_only_a_white_iphone5_boots_white(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: Device, skin: str,
+                                          white: bool) -> None:
+    from fourscore_tools import kernelboot
+
+    qemu = tmp_path / "qemu"
+    qemu.write_text("#!/bin/sh\nexit 0\n")
+    qemu.chmod(0o755)
+    nand = tmp_path / "nand.img"
+    nand.write_bytes(b"n")
+    bundle = _color_bundle(tmp_path / "boot.fsb")
+    before = bundle.read_bytes()
+    booted: list[Path] = []
+    monkeypatch.setattr(launch, "build_argv", lambda cfg: booted.append(cfg.bundle) or [str(cfg.qemu)])
+    cfg = launch.LaunchConfig(device=device, qemu=qemu, bundle=bundle, nand=nand, log_dir=tmp_path / "logs", skin=skin)
+    assert launch.run(cfg) == 0
+    assert booted == [tmp_path / "logs" / launch.WHITE_BUNDLE_NAME if white else bundle]
+    # the built phone's own bundle stays black, so another frame brings the black screen back
+    assert bundle.read_bytes() == before
+    if white:
+        # a location is added to the white copy, not to the original
+        cfg.location = "1.000000,2.000000"
+        assert launch.run(cfg) == 0
+        both = kernelboot.Bundle.parse(booted[-1].read_bytes())
+        assert kernelboot.command_line_of(both)[1] == "-v fs_location=1.000000,2.000000"
+        assert both.segments[2].data == bytes((255, 255, 255, 0, 0, 0, 0, 0))
+
+
+def test_white_bundle_reports_a_damaged_bundle(tmp_path: Path) -> None:
+    bundle = tmp_path / "boot.fsb"
+    bundle.write_bytes(b"junk")
+    with pytest.raises(launch.LaunchError, match="truncated"):
+        launch.white_bundle(bundle, IPHONE5, tmp_path / "logs")
+
+
 def test_build_argv_remote(tmp_path: Path) -> None:
     cfg = launch.LaunchConfig(qemu=tmp_path / "q", bundle=tmp_path / "b.fsb", nand=tmp_path / "n.img",
                               log_dir=tmp_path, skin="none")

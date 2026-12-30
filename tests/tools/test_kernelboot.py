@@ -305,3 +305,29 @@ def test_with_boot_arg_errors() -> None:
         kb.with_boot_arg(bundle, "k", "x" * 200)
     with pytest.raises(kb.KernelBootError, match="boot_args"):
         kb.with_boot_arg(kb.Bundle(1, 2, [kb.BundleSegment(3, b"x")]), "k", "1")
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+def test_white_boot_changes_only_the_policy_and_the_logo(virtual: bool) -> None:
+    tree = _tree()
+    _node("product", tree, **{"device-color-policy": bytes(4), "product-name": b"iPhone 5\x00"})
+    logo = bytes((10, 20, 30, 0, 0, 0, 0, 0))
+    bundle = kb.build_bundle(_kernel(), tree, kb.BootConfig(logo=logo, pointers_virtual=virtual))
+    white = kb.with_white_boot(bundle, MEM)
+    changed = [(a, b) for a, b in zip(bundle.segments, white.segments, strict=True) if a != b]
+    assert len(changed) == 2 and all(a.phys == b.phys and len(a.data) == len(b.data) for a, b in changed)
+    root = dt.parse(changed[0][1].data)
+    product = root.find("/product")
+    assert product is not None and product.props["device-color-policy"] == struct.pack("<I", 1)
+    product.props["device-color-policy"] = bytes(4)
+    assert dt.serialize(root) == changed[0][0].data
+    assert changed[1][1].data == bytes((245, 235, 225, 0, 255, 255, 255, 0))
+
+
+def test_white_boot_needs_the_policy_and_a_tree() -> None:
+    with pytest.raises(kb.KernelBootError, match="/product"):
+        kb.with_white_boot(kb.build_bundle(_kernel(), _tree()), MEM)
+    bundle = kb.build_bundle(_kernel(), _tree())
+    args = [s for s in bundle.segments if s.phys == bundle.r0]
+    with pytest.raises(kb.KernelBootError, match="device tree segment"):
+        kb.with_white_boot(kb.Bundle(bundle.entry, bundle.r0, args), MEM)

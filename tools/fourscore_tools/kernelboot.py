@@ -11,7 +11,7 @@ import struct
 from dataclasses import dataclass, field
 
 from .devices import IPHONE4, Device, Memory, TreeValue
-from .devicetree import DtNode, serialize
+from .devicetree import DtNode, parse, serialize
 from .macho import MachO
 
 # boot_video display word: 1 selects graphics mode, which is what iboot reports after drawing the logo
@@ -268,6 +268,11 @@ def pack_boot_args(top_of_kernel_data: int, dt_addr: int, dt_len: int, command_l
 RANDOM_SEED_BYTES = 64
 # where the command line sits in boot_args: the header, the video block, then the device tree words
 COMMAND_LINE_OFFSET = struct.calcsize("<HHIIII") + 24 + 12
+# the device tree's address and length, the last two of those words
+DEVICE_TREE_OFFSET = COMMAND_LINE_OFFSET - 8
+# the value of /product device-color-policy that makes ios 7 draw a black logo on white
+WHITE_COLOR_POLICY = 1
+_INVERTED = bytes(255 - value for value in range(256))
 
 
 def command_line_of(bundle: Bundle) -> tuple[int, str]:
@@ -297,6 +302,33 @@ def with_boot_arg(bundle: Bundle, key: str, value: str | None) -> Bundle:
         old[COMMAND_LINE_OFFSET + COMMAND_LINE_BYTES:]
     segments = list(bundle.segments)
     segments[index] = BundleSegment(bundle.segments[index].phys, data)
+    return Bundle(bundle.entry, bundle.r0, segments)
+
+
+def with_white_boot(bundle: Bundle, memory: Memory) -> Bundle:
+    """a copy of the bundle that boots with a black logo on white, as a phone with a white front does.
+
+    iboot draws the first logo in the colors of the cover glass and stores its choice in the device tree. ios reads it
+    there (MobileGestalt's DeviceColorMapPolicy) for the logo and the progress bar it draws itself."""
+    args_index, _ = command_line_of(bundle)
+    dt_pointer, dt_len = struct.unpack_from("<II", bundle.segments[args_index].data, DEVICE_TREE_OFFSET)
+    # the pointer is virtual unless the bundle was built with pointers_virtual off
+    addresses = (dt_pointer, virt_to_phys(memory, dt_pointer))
+    segments = list(bundle.segments)
+    found = False
+    for i, seg in enumerate(segments):
+        if seg.phys in addresses and len(seg.data) == dt_len:
+            root = parse(seg.data)
+            _set(_node(root, "/product"), "device-color-policy", _u32(WHITE_COLOR_POLICY))
+            segments[i] = BundleSegment(seg.phys, serialize(root))
+            found = True
+        elif seg.phys == memory.vram_base:
+            inverted = bytearray(seg.data.translate(_INVERTED))
+            # the unused byte of each xrgb8888 pixel stays zero
+            inverted[3::4] = bytes(len(inverted[3::4]))
+            segments[i] = BundleSegment(seg.phys, bytes(inverted))
+    if not found:
+        raise KernelBootError("bundle has no device tree segment")
     return Bundle(bundle.entry, bundle.r0, segments)
 
 
