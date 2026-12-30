@@ -12,6 +12,9 @@ a white home button with a grey square, while the camera and the earpiece slot s
 of the black frame carries a diagonal glare; its brightness is kept as a faint lift of the white so
 the two skins read as the same object.
 
+black glass hides the window of the light and proximity sensors, so the black frame has none. on the white
+model it is a dark pill above the earpiece, which is drawn here; its place and size were measured on photos.
+
 the black frame is "IPhone 4 Mock No Shadow PSD.png" by Justin14 (wikimedia commons, cc by-sa 3.0), so the
 white frame this writes is a derived work under the same licence; see assets/skins/LICENSE.md.
 """
@@ -40,6 +43,9 @@ HOME_RADIUS = 73.0
 CAMERA_CENTRE = (256.0, 135.0)
 CAMERA_RADIUS = 20.0
 EARPIECE_BOX = (314, 116, 460, 156)
+# the sensors' window, about 6 mm by 1.4 mm on the phone
+SENSOR_BOX = (348, 63, 426, 81)
+SENSOR_RIM, SENSOR_GLASS = np.array([52.0, 52.0, 55.0]), np.array([24.0, 24.0, 25.5])
 
 WHITE_GLASS = np.array([246.0, 246.0, 244.0])
 
@@ -91,6 +97,11 @@ def whiten(src: Image.Image, screen: tuple[int, int, int, int]) -> Image.Image:
     # a thin grey ring keeps the button visible on white glass
     ring = (np.abs(home) < 1.5) & (depth > GASKET_DEPTH)
     out[ring] = np.array([205.0, 205.0, 205.0])
+    edge = _slot_distance((h, w), SENSOR_BOX)
+    window = np.where(edge[..., None] > -2, SENSOR_RIM, SENSOR_GLASS)
+    # partly covered pixels at the outline mix with the glass
+    share = np.clip(0.5 - edge, 0, 1)[..., None]
+    out = window * share + out * (1 - share)
     result = np.dstack([np.clip(out, 0, 255), alpha]).astype(np.uint8)
     return Image.fromarray(result)
 
@@ -103,6 +114,15 @@ def _inside_slot(shape: tuple[int, int], box: tuple[int, int, int, int]) -> NDAr
     left, right = x0 + 2 + r, x1 - 2 - r
     dx = np.maximum(np.maximum(left - xx, xx - right), 0)
     return np.asarray(np.hypot(dx, yy - (y0 + y1) / 2.0) <= r, dtype=bool)
+
+
+def _slot_distance(shape: tuple[int, int], box: tuple[int, int, int, int]) -> NDArray[np.float64]:
+    """distance of every pixel's middle from the outline of a stadium filling box, negative inside."""
+    x0, y0, x1, y1 = box
+    yy, xx = np.mgrid[0 : shape[0], 0 : shape[1]] + 0.5
+    r = (y1 - y0) / 2.0
+    dx = np.maximum(np.maximum(x0 + r - xx, xx - (x1 - r)), 0)
+    return np.asarray(np.hypot(dx, yy - (y0 + y1) / 2.0) - r)
 
 
 def main(argv: list[str] | None = None) -> int:

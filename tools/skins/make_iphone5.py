@@ -44,6 +44,10 @@ BAND = 43.0
 HOME_CENTRE, HOME_RADIUS = (1263.0, 4313.5), 200.5
 CAMERA_CENTRE, CAMERA_RADIUS = (1260.0, 318.0), 42.0
 EARPIECE = (1071.0, 441.0, 1464.0, 531.0)
+# the window of the light and proximity sensors, about 1.8 mm wide. black glass hides it, so the picture has none;
+# this is where photos of white phones show it
+SENSOR_CENTRE, SENSOR_RADIUS = (932.0, 486.0), 32.5
+SENSOR_RIM, SENSOR_GLASS = np.array([52.0, 52.0, 55.0]), np.array([24.0, 24.0, 25.5])
 WHITE_GLASS = np.array([246.0, 246.0, 244.0])
 
 # where the buttons are drawn: rows on the left side, and columns on top
@@ -96,7 +100,7 @@ def slot_distance(shape: tuple[int, ...], box: tuple[float, float, float, float]
 
 
 def whiten(black: Pixels) -> Pixels:
-    """silver metal, white glass, and a light home button; the camera and the earpiece stay dark."""
+    """silver metal, white glass, and a light home button; the camera and the earpiece stay dark, and the sensors show."""
     shape = black.shape[:2]
     alpha = black[..., 3]
     lum = black[..., :3] @ np.array([0.299, 0.587, 0.114])
@@ -122,6 +126,10 @@ def whiten(black: Pixels) -> Pixels:
     # partly covered pixels at the outline mix with the glass
     share = np.clip(0.5 - dark, 0, 1)[:, :, None]
     out[..., :3] = black[..., :3] * share + out[..., :3] * (1 - share)
+    edge = distance(shape, SENSOR_CENTRE) - SENSOR_RADIUS * SCALE
+    share = np.clip(0.5 - edge, 0, 1)[:, :, None]
+    window = np.where(edge[:, :, None] > -2, SENSOR_RIM, SENSOR_GLASS)
+    out[..., :3] = window * share + out[..., :3] * (1 - share)
     return out
 
 

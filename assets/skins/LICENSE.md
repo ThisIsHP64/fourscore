@@ -14,8 +14,9 @@ Changes:
 
 - `black/frame.png`: the original image, unmodified (renamed).
 - `white/frame.png`: derived from the original by `tools/skins/make_white.py`. The front glass, the gasket around
-  it and the home button were recoloured to make a white variant. The steel band, the camera and the earpiece are
-  unchanged. This derived image is distributed under the same CC BY-SA 3.0 licence.
+  it and the home button were recoloured to make a white variant, and the dark window of the light and proximity
+  sensors was added above the earpiece. The steel band, the camera and the earpiece are unchanged. This derived
+  image is distributed under the same CC BY-SA 3.0 licence.
 - `../icon.png` (the app menu icon): the original image scaled down and centred on a transparent square by
   `tools/skins/make_icon.py`. This derived image is distributed under the same CC BY-SA 3.0 licence.
 
@@ -28,7 +29,8 @@ Changes, both made by `tools/skins/make_iphone5.py`:
 
 - `iphone5/black/frame.png`: the original image, trimmed and scaled down.
 - `iphone5/white/frame.png`: the same, recoloured to make a white variant. The metal, the front glass, and the home
-  button were changed. The camera and the earpiece were not.
+  button were changed, and the dark window of the light and proximity sensors was added beside the earpiece. The
+  camera and the earpiece were not changed.
 
 Both derived images are distributed under the same CC BY-SA 3.0 licence.
 
