@@ -80,8 +80,8 @@ Building takes a minute or two: it decrypts the firmware, patches the kernel, an
 phone's flash image into `~/.local/share/fourscore` (set `FOURSCORE_HOME` to use another folder). The iPhone 5 has its
 own folder in there, `iphone5`. The decrypted intermediate files are deleted when it finishes.
 
-To add the other phone later, run `./fourscore setup` again, or pick it under **iPhone** on the options screen and press
-**Set Up**. The phone you already have is not touched.
+The first screen asks which phone to build. To add the other one later, run `./fourscore setup` again, or start
+`./fourscore` and click it. The phone you already have is not touched.
 
 Running `./fourscore` before setup, or clicking the app menu icon, opens the same steps and goes on to the options
 screen once the phone is built. To rebuild, for example to add the jailbreak later, use **Rebuild iPhone** on the options
@@ -99,17 +99,19 @@ Without a display (over SSH, or in a script), pass the files as flags instead:
 ## Run
 
 ```sh
-./fourscore                      # the options screen, then the phone in a window
+./fourscore                      # choose a phone and its options, then it opens in a window
 ./fourscore --no-launcher        # boot at once with the saved options
-./fourscore --phone iphone5      # start this phone; the options screen can also switch between them
+./fourscore --phone iphone5      # go straight to this phone's options
 ./fourscore --renderer cpu       # draw with the software renderer instead of the GPU
 ./fourscore --skin white         # white frame; none shows the bare screen
 ./fourscore install-launcher     # add Fourscore to the app menu
 ./fourscore --help               # every option
 ```
 
-Every launch first opens an options screen in the style of the phone's Settings app: which iPhone, the renderer, the device
-frame, the audio output, the Internet and SSH switches, the location, and the web remote. Press **Start** to boot.
+Every launch first asks which phone to start: click it, or use the arrow keys and Return. Its options screen follows, in
+the style of the phone's own Settings app, iOS 5 for the iPhone 4 and iOS 7 for the iPhone 5: the renderer, the device
+frame, the audio output, the Internet and SSH switches, the location, and the web remote. Press **Start** to boot, or
+**Back** to choose the other phone.
 What is on screen then is remembered for the next launch (in `launcher.json`, beside the phone). Both phones share
 these options, but each has its own apps, settings, and data, and both can run at once. A flag such as
 `--renderer cpu` fills in that option for the launch. **Don't Save Changes** and **Erase iPhone** apply to one start

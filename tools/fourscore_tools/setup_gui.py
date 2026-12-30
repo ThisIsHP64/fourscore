@@ -22,7 +22,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import IO, Any, Callable, Union
 
-from . import desktop, ios5, launch, launchprefs, location, paths, setup
+from . import desktop, ios5, ios7, launch, launchprefs, location, paths, setup
 from .devices import DEFAULT_PHONE, DEVICES, Device, Firmware
 
 # key lists are a few kilobytes; skipping big json keeps the search instant
@@ -35,6 +35,8 @@ TOOLS_DIR = Path(__file__).resolve().parents[1]
 POLL_MS = 50
 # the log keeps the tail only; a full nand build prints far less, this guards runaway output
 MAX_LOG_LINES = 5000
+# made by tools/skins/make_chooser.py, one per window scale
+CHOOSER_PICTURES = PROJECT_ROOT / "assets" / "chooser"
 
 IPSW, KEYS, PAYLOAD = "ipsw", "keys", "payload"
 
@@ -583,11 +585,6 @@ def row_text(name: str, device: Device) -> tuple[str, str, str]:
             "Get it on GitHub", source.project_url)
 
 
-COLORS = ios5.COLORS
-# the build log keeps the phone's dark look rather than the linen
-LOG_COLORS = {"background": "#1c1d20", "foreground": "#d6d6d8"}
-
-
 def _sentence(text: str) -> str:
     return text[:1].upper() + text[1:] if text else text
 
@@ -596,17 +593,26 @@ def _gib(n: int) -> str:
     return f"{n / (1 << 30):.0f} GB"
 
 
+# each phone's screens look like the ios it runs
+THEMES: dict[str, ios5.Theme] = {"iphone4": ios5.THEME, "iphone5": ios7.THEME}
+
+
+def theme_for(phone: str) -> ios5.Theme:
+    return THEMES[phone]
+
+
 class SetupFlow:
     """the wizard over one SetupModel inside an ios5.App; on_done runs from the Thank You screen.
 
     rebuild starts at the firmware screen instead of the welcome slider, for a phone
-    that is already built. base holds the screens that stay under the Thank You screen.
-    pick_phone lets the user choose the phone, which comes before its files."""
+    that is already built. base holds the screens that stay under the Thank You screen."""
 
     def __init__(self, app: Any, model: SetupModel, on_done: Callable[[], None], done_hint: str,
-                 base: list[Any] | None = None, pick_phone: bool = False) -> None:
+                 base: list[Any] | None = None) -> None:
         self.app, self.model = app, model
-        self.pick_phone = pick_phone
+        self.theme = theme_for(model.phone)
+        # set when another wizard takes over, so this one stops looking for events
+        self.closed = False
         self.base = list(base or [])
         self.on_done = on_done
         self.done_hint = done_hint
@@ -624,11 +630,13 @@ class SetupFlow:
         return [WelcomeScreen(self)] if welcome else [self.first_step()]
 
     def first_step(self) -> Any:
-        return PhoneScreen(self) if self.pick_phone else FileScreen(self, IPSW)
+        return FileScreen(self, IPSW)
 
     # worker events
 
     def poll(self) -> None:
+        if self.closed:
+            return
         changed = False
         for event in self.model.pump():
             if isinstance(event, (RowChanged, LocationChanged)):
@@ -667,11 +675,13 @@ class SetupFlow:
 
     def make_log(self, parent: Any) -> Any:
         tk = self.app.tk
-        frame = tk.Frame(parent, background=LOG_COLORS["background"], highlightthickness=0, borderwidth=0)
+        colors = self.theme.log_colors
+        frame = tk.Frame(parent, background=colors["background"], highlightthickness=0, borderwidth=0)
         text = tk.Text(frame, wrap="none", state="disabled", font="TkFixedFont", relief="flat", borderwidth=0,
-                       highlightthickness=0, padx=6, pady=4, **LOG_COLORS)
+                       highlightthickness=0, padx=6, pady=4, background=colors["background"],
+                       foreground=colors["foreground"])
         scroll = tk.Scrollbar(frame, command=text.yview, width=10, relief="flat", borderwidth=0,
-                              background="#3a3b3e", troughcolor=LOG_COLORS["background"])
+                              background=colors["scrollbar"], troughcolor=colors["background"])
         text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         text.pack(side="left", fill="both", expand=True)
@@ -732,12 +742,114 @@ class SetupFlow:
             self.app.pop_to(review)
 
 
+class ChooserScreen(ios5.Screen):
+    """the first screen: one half for each phone, in the look its own screens have."""
+    style = ios5.SETUP
+    has_bar = False
+    # in points: where the phones stand, the middles of the two lines below them, and the strip at the bottom
+    FLOOR, NAME_Y, IOS_Y, STRIP = 332, 360, 386, 34
+
+    def __init__(self, current: str, pick: Callable[[str], None]) -> None:
+        super().__init__()
+        self.theme = ios5.THEME
+        # the phone Return opens; the last one used, until the pointer or the arrow keys move it
+        self.current = current
+        self.pick = pick
+
+    def content(self, form: ios5.Form) -> None:
+        app = self.app
+        assert app is not None
+        c, bar, old, new = app.body, app.bar, app.look_for(ios5.THEME), app.look_for(ios7.THEME)
+        assert isinstance(new, ios7.Look7)
+        px = old.px
+        top = -px(ios5.NAV_H)
+        half = px(ios5.SCREEN_W / 2)
+        # as high as the taller phone's window, which this screen slides into
+        linen = old.background(ios5.SETUP, new.h)
+        c.create_image(0, top, image=linen, anchor="nw")
+        bar.create_image(0, 0, image=linen, anchor="nw")
+        for canvas in (c, bar):
+            canvas.create_rectangle(half, top, old.w, new.h, fill="#ffffff", width=0)
+        for i, (phone, device) in enumerate(DEVICES.items()):
+            cx = half // 2 + i * half
+            image = self.picture(phone)
+            if image is not None:
+                c.create_image(cx, top + px(self.FLOOR), image=image, anchor="s")
+            flat = theme_for(phone) is ios7.THEME
+            font = new.font(19) if flat else old.font(19, True)
+            lit = phone == self.current
+            y = top + px(self.NAME_Y)
+            if lit:
+                w = font.measure(device.name) + px(24)
+                pill = new.pill(w, px(30)) if flat else old.bar_button(w, ios5.SETUP, "done", False)
+                c.create_image(cx, y, image=pill)
+            if not flat:
+                c.create_text(cx, y - 1, text=device.name, font=font, fill=old_shadow(lit))
+            c.create_text(cx, y, text=device.name, font=font, fill="#000000" if flat and not lit else "#ffffff")
+            small = new.font(14) if flat else old.font(14)
+            c.create_text(cx, top + px(self.IOS_Y), text=f"iOS {device.firmware.ios_version}", font=small,
+                          fill=ios7.COLORS["value"] if flat else ios5.COLORS["linen_header"])
+            x0, x1 = i * half, (i + 1) * half
+            for where, y0, y1 in (("body", 0, old.h + top), ("bar", 0, px(ios5.NAV_H))):
+                form.view.hits.append((where, ios5._Hit(("phone", phone), (x0, y0, x1, y1), self._opener(phone))))
+        c.create_rectangle(0, top + old.h - px(self.STRIP), old.w, new.h, fill="#1c1c1e", width=0)
+        c.create_text(half, top + old.h - px(self.STRIP / 2), text="No data is shared between devices.",
+                      font=old.font(13), fill="#d4d4d6")
+
+    def picture(self, phone: str) -> Any:
+        """the phone's picture for this window's scale, or the next smaller one; None if it cannot be read."""
+        assert self.app is not None
+        look = self.app.look
+        folder = CHOOSER_PICTURES / phone
+        try:
+            sizes = sorted(int(p.stem) for p in folder.glob("*.png"))
+            size = max((s for s in sizes if s <= round(look.scale * 100)), default=sizes[0])
+            return look.raw_png(("chooser", phone, size), (folder / f"{size}.png").read_bytes())
+        except (OSError, ValueError, IndexError, self.app.tk.TclError) as exc:
+            # the names below still tell the phones apart
+            print(f"warning: no picture of the {DEVICES[phone].name} ({exc})", file=sys.stderr)
+            return None
+
+    def _opener(self, phone: str) -> Callable[[], None]:
+        return lambda: self.open(phone)
+
+    def open(self, phone: str) -> None:
+        self.current = phone
+        self.pick(phone)
+
+    def highlight(self, phone: str) -> None:
+        if phone != self.current:
+            self.current = phone
+            self.refresh()
+
+    def on_hover(self, x: float, y: float) -> None:
+        self.highlight(list(DEVICES)[min(int(x // (ios5.SCREEN_W / 2)), 1)])
+
+    def on_arrow(self, step: int) -> None:
+        phones = list(DEVICES)
+        self.highlight(phones[max(0, min(len(phones) - 1, phones.index(self.current) + step))])
+
+    def on_return(self) -> None:
+        self.open(self.current)
+
+    def on_escape(self) -> None:
+        # there is nothing to go back to, so this closes the window like its own button
+        if self.app is not None:
+            self.app.close()
+
+
+def old_shadow(lit: bool) -> str:
+    """the dark edge above white text, on the blue button or on the linen."""
+    return "#1a1a1a" if lit else ios5.COLORS["linen_shadow"]
+
+
 class _FlowScreen(ios5.Screen):
     style = ios5.SETUP
 
     def __init__(self, flow: SetupFlow) -> None:
         super().__init__()
         self.flow = flow
+        self.theme = flow.theme
 
     @property
     def model(self) -> SetupModel:
@@ -747,51 +859,16 @@ class _FlowScreen(ios5.Screen):
         return ios5.BarButton(label, lambda: self.flow.app.push(make()), kind="done", enabled=enabled)
 
 
-# the height in points of the phone's bottom bar
-BOTTOM_BAR = 95
-
-
 class WelcomeScreen(_FlowScreen):
     """the slide to set up screen."""
     title = ""
     has_bar = False
 
     def content(self, form: ios5.Form) -> None:
-        form.gap(130)
-        form.big_title("Fourscore")
-        form.paragraph("Welcome to 2011 again.", 18)
-        # the slider sits across the bar's gloss break, which is halfway down it
-        form.bottom_bar(BOTTOM_BAR)
-        form.gap((BOTTOM_BAR - ios5.SLIDER_H) / 2)
-        form.slider("slide to set up", self.on_return)
-        # the page ends at the window's bottom, so there is nothing to scroll
-        form.y = ios5.SCREEN_H - ios5.NAV_H - 10
+        form.welcome("Fourscore", self.model.device.welcome, "slide to set up", self.on_return)
 
     def on_return(self) -> None:
         self.flow.app.push(self.flow.first_step())
-
-
-class PhoneScreen(_FlowScreen):
-    """which phone to build."""
-    title = "iPhone"
-
-    def content(self, form: ios5.Form) -> None:
-        form.paragraph("Choose a device to build.", 15)
-        form.gap(10)
-        chosen = self.model.phone
-        form.group([ios5.Cell(device.name, f"iOS {device.firmware.ios_version}", accessory="check",
-                              on=phone == chosen, chosen=phone == chosen, action=self._picker(phone))
-                    for phone, device in DEVICES.items()])
-
-    def _picker(self, phone: str) -> Callable[[], None]:
-        return lambda: self.pick(phone)
-
-    def pick(self, phone: str) -> None:
-        self.model.set_phone(phone)
-        self.refresh()
-
-    def right_button(self) -> ios5.BarButton:
-        return self.next_button(lambda: FileScreen(self.flow, IPSW), True)
 
 
 class FileScreen(_FlowScreen):
@@ -820,7 +897,8 @@ def file_cells(screen: _FlowScreen, name: str, choose_label: str) -> list[ios5.C
     row = screen.model.rows[name]
     cells: list[ios5.Cell] = []
     if row.path is not None:
-        color = {RowState.OK: COLORS["ok"], RowState.BAD: COLORS["bad"]}.get(row.state, "")
+        colors = screen.flow.theme.colors
+        color = {RowState.OK: colors["ok"], RowState.BAD: colors["bad"]}.get(row.state, "")
         message = _sentence(row.message)
         if row.state is RowState.CHECKING:
             message = f"{message}, {int(row.progress * 100)}%"
@@ -912,7 +990,7 @@ class LocationScreen(ios5.Screen):
         form.header("Latitude, Longitude")
         form.group([ios5.Cell(entry=ios5.Entry("coordinates", model.location_text, self.typed, enabled=not busy))])
         state, message = model.location_status()
-        form.footer(message, COLORS["bad"] if state is RowState.BAD else "")
+        form.footer(message, form.colors["bad"] if state is RowState.BAD else "")
         form.group([ios5.Cell("No Location", centered=True, action=lambda: self.typed(""),
                               enabled=not busy and bool(model.location_text.strip()))])
 
@@ -978,7 +1056,7 @@ class ReviewScreen(_FlowScreen):
         space = model.space_error()
         if space is not None:
             form.footer(f"Not enough space: {space}. Free some space, or set FOURSCORE_HOME to a folder on a "
-                        "bigger disk.", COLORS["bad"])
+                        "bigger disk.", form.colors["bad"])
         else:
             form.footer(f"Building needs {_gib(setup.min_free_bytes(model.phone))} free while it runs.")
         if model.existing():
@@ -1062,7 +1140,7 @@ class ThankYouScreen(_FlowScreen):
         form.paragraph("Your iPhone is now set up.", 17, bold=True)
         form.paragraph(self.flow.done_hint, 16)
         form.gap(12)
-        form.image(self.flow.app.look.set_up_phone())
+        form.image(form.look.set_up_phone())
         installed = model.launcher_installed()
         form.group([ios5.Cell("Add to App Menu", accessory="check", on=installed, chosen=installed,
                               action=None if installed else self.add_launcher)])
@@ -1091,23 +1169,23 @@ def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | 
     """shows the setup wizard until it is closed; raises GuiUnavailable when there is no display.
 
     start_after only changes the wording: the caller starts the phone on Outcome.START.
-    phone leaves out the question which one to build."""
+    phone leaves out the screen that asks which one to build."""
     if not gui_available():
         raise GuiUnavailable("no display to open the setup window on")
     home = home if home is not None else paths.data_home()
-    model = SetupModel(home, phone or DEFAULT_PHONE)
-    model.prefill(ipsw, keys, payload)
-    model.prefill_location()
     try:
         # the app menu entry claims windows of the phone's class, so the dock shows its icon for this one too
         app = ios5.App("Fourscore Setup", class_name=launch.APP_ID)
     except Exception as exc:  # tk raises TclError, which needs tkinter imported to name
         raise GuiUnavailable(f"cannot open a window: {exc}") from exc
     outcome = [Outcome.CLOSED]
+    base: list[ios5.Screen] = []
+    flow: SetupFlow | None = None
 
     def done() -> None:
+        assert flow is not None
         try:
-            remember_phone(home, model.phone)
+            remember_phone(home, flow.model.phone)
         except OSError as exc:
             app.alert("Could Not Save the Options", str(exc), [ios5.AlertButton("OK", preferred=True)])
             return
@@ -1115,14 +1193,37 @@ def open_setup(home: Path | None = None, ipsw: Path | None = None, keys: Path | 
         app.close()
 
     hint = ("Start it now." if start_after else "Start it now, or later from the app menu or with ./fourscore.")
-    flow = SetupFlow(app, model, done, hint, pick_phone=phone is None)
+
+    def begin(chosen: str) -> None:
+        nonlocal flow
+        if flow is not None:
+            flow.closed = True
+        model = SetupModel(home, chosen)
+        model.prefill(ipsw, keys, payload)
+        model.prefill_location()
+        flow = SetupFlow(app, model, done, hint, base=base)
+        app.push(flow.screens(welcome=not paths.is_built(chosen, home))[0])
+
     set_icon(app)
     install_close(app, lambda: flow, outcome)
-    app.replace(flow.screens(welcome=not any(paths.is_built(name, home) for name in DEVICES)), animate=False)
+    if phone is None:
+        base.append(ChooserScreen(saved_phone(home), begin))
+        app.replace(base, animate=False)
+    else:
+        begin(phone)
     app.run()
-    if outcome[0] is Outcome.CLOSED and flow.result is not None and flow.result.ok:
+    if outcome[0] is Outcome.CLOSED and flow is not None and flow.result is not None and flow.result.ok:
         return Outcome.BUILT
     return outcome[0]
+
+
+def saved_phone(home: Path) -> str:
+    """the phone the last launch used."""
+    try:
+        return launchprefs.load(home).phone
+    except launchprefs.PrefsError:
+        # the launch itself reports a damaged file
+        return DEFAULT_PHONE
 
 
 def remember_phone(home: Path, phone: str) -> None:

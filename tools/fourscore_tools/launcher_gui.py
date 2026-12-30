@@ -1,9 +1,10 @@
 """the window every launch opens first: options in the style of the phone's Settings app.
 
 LauncherState holds the choices and saves them; it never touches tk, so tests drive it
-directly. the screens only draw it. when no phone is built yet the same window starts
-with the setup wizard and moves on to the options once the phone is ready. nothing
-boots until Start is pressed; closing the window boots nothing.
+directly. the screens only draw it, in the look of the ios the phone runs. the first
+screen asks which phone. one that is not built yet opens its setup wizard, and moves on to
+the options once it is ready. nothing boots until Start is pressed; closing the window
+boots nothing.
 """
 from __future__ import annotations
 
@@ -15,7 +16,6 @@ from . import desktop, ios5, launch, launchprefs, location, paths, remote, setup
 from .devices import DEVICES, Device
 from .setup_gui import GuiUnavailable, SetupFlow, SetupModel
 
-PHONE_LABELS = {phone: device.name for phone, device in DEVICES.items()}
 RENDERER_LABELS = {"vulkan": "Vulkan", "cpu": "Software"}
 SKIN_LABELS = {"black": "Black", "white": "White", "none": "None"}
 AUDIO_LABELS = {"pipewire": "PipeWire", "pa": "PulseAudio", "alsa": "ALSA", "sdl": "SDL", "none": "Off"}
@@ -145,6 +145,7 @@ class OptionsScreen(ios5.Screen):
     def __init__(self, launcher: Launcher) -> None:
         super().__init__()
         self.launcher = launcher
+        self.theme = setup_gui.theme_for(launcher.state.prefs.phone)
 
     @property
     def state(self) -> LauncherState:
@@ -153,9 +154,7 @@ class OptionsScreen(ios5.Screen):
     def content(self, form: ios5.Form) -> None:
         state, prefs = self.state, self.state.prefs
         for note in state.notes:
-            form.footer(note, ios5.COLORS["bad"])
-        if not state.fixed_phone:
-            form.group([ios5.Cell("iPhone", state.device.name, accessory="chevron", action=self.open_phones)])
+            form.footer(note, form.colors["bad"])
         form.header("Display")
         form.group([self._pick("Renderer", "renderer", RENDERER_LABELS,
                                "Vulkan draws on this computer's graphics card, and falls back to software when no "
@@ -193,7 +192,7 @@ class OptionsScreen(ios5.Screen):
         form.group(cells)
         error = state.port_error()
         if error:
-            form.footer(error, ios5.COLORS["bad"])
+            form.footer(error, form.colors["bad"])
         else:
             form.footer("Use another phone on your network to control this one.")
         form.header("This Launch")
@@ -205,12 +204,10 @@ class OptionsScreen(ios5.Screen):
         form.group(launch_cells)
         form.footer("Only for this start. Don't Save Changes forgets everything done on the phone when it shuts "
                     "down.")
-        tools = [] if state.needs_setup else [ios5.Cell("Rebuild iPhone", accessory="chevron",
-                                                        action=self.launcher.rebuild)]
+        tools = [ios5.Cell("Rebuild iPhone", accessory="chevron", action=self.launcher.rebuild)]
         if not state.launcher_installed():
             tools.append(ios5.Cell("Add to App Menu", centered=True, action=self.add_launcher))
-        if tools:
-            form.group(tools)
+        form.group(tools)
 
     def _pick(self, label: str, name: str, labels: dict[str, str], note: str) -> ios5.Cell:
         current = getattr(self.state.prefs, name)
@@ -220,15 +217,6 @@ class OptionsScreen(ios5.Screen):
             self.app.push(ChoiceScreen(label, labels, lambda: getattr(self.state.prefs, name),
                                        lambda value: self._change(**{name: value}), note))
         return ios5.Cell(label, labels.get(current, current), accessory="chevron", action=open_choices)
-
-    def open_phones(self) -> None:
-        assert self.app is not None
-        self.app.push(ChoiceScreen("iPhone", PHONE_LABELS, lambda: self.state.prefs.phone, self._pick_phone,
-                                   "No data is shared between devices."))
-
-    def _pick_phone(self, phone: str) -> None:
-        self.state.set_phone(phone)
-        self.refresh()
 
     def _change(self, **changes: Any) -> None:
         self.state.set(**changes)
@@ -282,12 +270,7 @@ class OptionsScreen(ios5.Screen):
         self.refresh()
 
     def right_button(self) -> ios5.BarButton:
-        if self.state.needs_setup:
-            return ios5.BarButton("Set Up", self.launcher.rebuild, kind="done")
         return ios5.BarButton("Start", self.launcher.start, kind="done", enabled=self.state.can_start())
-
-    def left_button(self) -> None:
-        return None
 
 
 class ChoiceScreen(ios5.Screen):
@@ -334,20 +317,19 @@ class QrScreen(ios5.Screen):
             self.error = f"The access code cannot be kept: {exc}"
 
     def content(self, form: ios5.Form) -> None:
-        assert self.app is not None
         if self.error:
-            form.paragraph(self.error, 15, color=ios5.COLORS["bad"])
+            form.paragraph(self.error, 15, color=form.colors["bad"])
             return
         if not self.links:
             form.paragraph("This computer has no home network address, so no phone can reach it. Connect it to "
                            "your Wi-Fi or wired network.", 15)
             return
         try:
-            png = remote.qr_png(self.links[0], scale=max(3, self.app.look.px(4)))
+            png = remote.qr_png(self.links[0], scale=max(3, form.look.px(4)))
         except remote.RemoteError as exc:
             form.paragraph(str(exc), 15)
         else:
-            form.image(self.app.look.raw_png(("qr", self.links[0], self.app.look.scale), png))
+            form.image(form.look.raw_png(("qr", self.links[0], form.look.scale), png))
         form.paragraph("Scan this with the other phone's camera once this one is running. Both must be on the "
                        "same network. Anyone with the link can use the phone.", 15)
         form.gap(6)
@@ -360,27 +342,46 @@ class QrScreen(ios5.Screen):
 
 
 class Launcher:
-    """owns the window for one launch: the options, and the setup wizard when it is needed."""
+    """owns the window for one launch: the choice of phone, its options, and its setup wizard when needed.
 
-    def __init__(self, app: ios5.App, state: LauncherState, needs_setup: bool) -> None:
+    ask starts with the choice; without it the phone in state opens at once, and Back still leads there."""
+
+    def __init__(self, app: ios5.App, state: LauncherState, needs_setup: bool, ask: bool = False) -> None:
         self.app = app
         self.state = state
         self.choice: Choice | None = None
         self.flow: SetupFlow | None = None
-        self.options = OptionsScreen(self)
-        # a phone that is built can still start, so only a first launch goes straight to the wizard
-        if needs_setup and not any(paths.is_built(phone, state.home) for phone in DEVICES):
-            self.flow = self._flow(base=[], pick_phone=not state.fixed_phone)
-            app.replace(self.flow.screens(welcome=True), animate=False)
+        state.needs_setup = needs_setup
+        # what stays below every phone's screens; files given as flags fit one phone only, so there is no choice
+        self.base: list[ios5.Screen] = []
+        if not state.fixed_phone:
+            self.base.append(setup_gui.ChooserScreen(state.prefs.phone, self.choose))
+        if ask and self.base:
+            app.replace(self.base, animate=False)
         else:
-            app.replace([self.options], animate=False)
+            app.replace([*self.base, self._first_screen()], animate=False)
 
-    def _flow(self, base: list[ios5.Screen], pick_phone: bool = False) -> SetupFlow:
+    def choose(self, phone: str) -> None:
+        """opens a phone from the first screen."""
+        self.state.set_phone(phone)
+        self.app.push(self._first_screen())
+
+    def _first_screen(self) -> ios5.Screen:
+        """the options of a phone that is built, else its setup from the start."""
+        if not self.state.needs_setup:
+            return OptionsScreen(self)
+        self.flow = self._flow(self.base)
+        screen: ios5.Screen = self.flow.screens(welcome=True)[0]
+        return screen
+
+    def _flow(self, base: list[ios5.Screen]) -> SetupFlow:
+        if self.flow is not None:
+            self.flow.closed = True
         model = SetupModel(self.state.home, self.state.prefs.phone, apps_dir=self.state.apps_dir)
         model.prefill(None, None, None)
         model.prefill_location()
         flow = SetupFlow(self.app, model, self.after_setup, "Choose how it runs on the next screen, then start it.",
-                         base=base, pick_phone=pick_phone)
+                         base=base)
         return flow
 
     def after_setup(self) -> None:
@@ -392,12 +393,13 @@ class Launcher:
             self.state.has_saved_phone = True
         elif self.flow is not None:
             self.state.set_phone(self.flow.model.phone)
+            self.flow.closed = True
         self.flow = None
-        self.app.replace([self.options])
+        self.app.replace([*self.base, OptionsScreen(self)])
 
     def rebuild(self) -> None:
-        """opens the wizard for the chosen phone, whether or not it was built before."""
-        self.flow = self._flow(base=[self.options])
+        """opens the wizard for a phone that is already built."""
+        self.flow = self._flow(self.base)
         self.app.push(self.flow.screens(welcome=False)[0])
 
     def start(self) -> None:
@@ -410,8 +412,11 @@ class Launcher:
 
 
 def open_launcher(home: Path, prefs: launchprefs.LaunchPrefs, needs_setup: bool, ephemeral: bool = False,
-                  reset: bool = False, has_saved_phone: bool = True, fixed_phone: bool = False) -> Choice | None:
-    """shows the options until Start (the choice) or close (None); raises GuiUnavailable without a display."""
+                  reset: bool = False, has_saved_phone: bool = True, fixed_phone: bool = False,
+                  ask: bool = False) -> Choice | None:
+    """shows the window until Start (the choice) or close (None); raises GuiUnavailable without a display.
+
+    ask starts with the choice of phone rather than with the one in prefs."""
     if not setup_gui.gui_available():
         raise GuiUnavailable("no display to open the launcher on")
     state = LauncherState(home, prefs, ephemeral, reset, has_saved_phone, needs_setup=needs_setup,
@@ -422,7 +427,7 @@ def open_launcher(home: Path, prefs: launchprefs.LaunchPrefs, needs_setup: bool,
     except Exception as exc:  # tk raises TclError, which needs tkinter imported to name
         raise GuiUnavailable(f"cannot open a window: {exc}") from exc
     setup_gui.set_icon(app)
-    launcher = Launcher(app, state, needs_setup)
+    launcher = Launcher(app, state, needs_setup, ask)
     setup_gui.install_close(app, lambda: launcher.flow, [None], None)
     app.run()
     return launcher.choice

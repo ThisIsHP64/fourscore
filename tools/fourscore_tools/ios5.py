@@ -9,6 +9,9 @@ Assistant and Settings screens.
 
 screens describe themselves through Form calls and are redrawn whole after every change;
 the images are cached, so a redraw only costs the canvas items.
+
+a Theme says how all of this looks. the one here is ios 5's; ios7.py holds another, and
+both draw the same screens, so the strings and the behavior exist only once.
 """
 from __future__ import annotations
 
@@ -69,6 +72,10 @@ FRAME_MS = 10
 DRAG_SLOP = 6
 # the slide to set up control's height in points
 SLIDER_H = 52
+# the height in points of the phone's bottom bar
+BOTTOM_BAR = 95
+# the build log keeps the phone's dark look rather than the linen
+LOG_COLORS = {"background": "#1c1d20", "foreground": "#d6d6d8", "scrollbar": "#3a3b3e"}
 
 
 def hex_rgb(text: str) -> RGB:
@@ -282,13 +289,16 @@ def linen_tile(size: int, seed: int = 5) -> list[list[RGB]]:
 
 
 class Look:
+    # the height of the window in points
+    screen_h = SCREEN_H
+
     def __init__(self, root: Any, scale: float) -> None:
         import tkinter as tk
         from tkinter import font as tkfont
         self.tk = tk
         self.root = root
         self.scale = scale
-        self.w, self.h = self.px(SCREEN_W), self.px(SCREEN_H)
+        self.w, self.h = self.px(SCREEN_W), self.px(self.screen_h)
         self._images: dict[Any, Any] = {}
         families = set(tkfont.families(root))
         family = next((f for f in ("Helvetica Neue", "Helvetica", "Liberation Sans", "Arial", "Nimbus Sans",
@@ -661,7 +671,7 @@ class Look:
 
 
 def pick_scale(screen_height: int) -> float:
-    """1.5 times the phone's points fits a 1080 line screen with room for the title bar."""
+    """1.5 times the points of the tallest phone fits a 1080 line screen with room for the title bar."""
     env = os.environ.get("FOURSCORE_UI_SCALE")
     if env:
         try:
@@ -672,7 +682,7 @@ def pick_scale(screen_height: int) -> float:
             return value
     if screen_height >= 1400:
         return 2.0
-    return 1.5 if screen_height >= 900 else 1.25
+    return 1.5 if screen_height >= 960 else 1.25
 
 
 # screens
@@ -747,6 +757,8 @@ class Screen:
 
     def __init__(self) -> None:
         self.app: App | None = None
+        # how it is drawn; a screen without one takes that of the screen it is opened from
+        self.theme: Theme | None = None
 
     def content(self, form: Form) -> None:
         raise NotImplementedError
@@ -773,6 +785,12 @@ class Screen:
         if left is not None and left.enabled:
             left.action()
 
+    def on_arrow(self, step: int) -> None:
+        """the left (-1) and right (1) keys."""
+
+    def on_hover(self, x: float, y: float) -> None:
+        """the pointer moved over the page, in points from the window's top left corner."""
+
     def shown(self) -> None:
         """called once the screen is on top."""
 
@@ -789,6 +807,8 @@ class _View:
 
     def __init__(self, app: App, screen: Screen, tag: str) -> None:
         self.app, self.screen, self.tag = app, screen, tag
+        self.theme = screen.theme or app.theme
+        self.look = app.look_for(self.theme)
         self.dx = 0.0
         self.scroll = 0
         self.visible = False
@@ -809,8 +829,12 @@ class _View:
         self._scrolling = False
         self._last_y = 0
 
+    def visible_h(self) -> int:
+        """the page's height in pixels; the window can be taller while another screen slides in."""
+        return self.look.h - self.look.px(NAV_H)
+
     def max_scroll(self) -> int:
-        return max(0, self.content_h - int(self.app.body.cget("height")))
+        return max(0, self.content_h - self.visible_h())
 
     def scroll_to(self, value: int) -> None:
         value = max(0, min(self.max_scroll(), value))
@@ -820,7 +844,7 @@ class _View:
 
     def scroll_by(self, units: int) -> None:
         if self.alert is None:
-            self.scroll_to(self.scroll + units * self.app.look.px(10))
+            self.scroll_to(self.scroll + units * self.look.px(10))
 
     def _point(self, where: str, e: Any) -> tuple[float, float]:
         return e.x - self.dx, e.y + (self.scroll if where == "body" else 0)
@@ -886,12 +910,17 @@ class _View:
             hit.action()
 
 
+def _browse(url: str) -> None:
+    webbrowser.open(url)
+
+
 class Form:
     """lays out one screen's content top to bottom in points; every call draws at once."""
 
     def __init__(self, app: App, view: _View) -> None:
         self.app, self.view = app, view
-        self.look = app.look
+        self.look = view.look
+        self.colors = view.theme.colors
         self.c: Any = app.body
         self.style = view.screen.style
         self.y = 0.0
@@ -957,14 +986,15 @@ class Form:
         self.paragraph(text, size=15, color=color)
         self.y += 6
 
-    def link(self, text: str, action: Callable[[], None] | str) -> None:
+    @staticmethod
+    def opener(action: Callable[[], None] | str) -> Callable[[], None]:
+        """what a link does; a plain address opens in the browser."""
         if isinstance(action, str):
-            url = action
+            return functools.partial(_browse, action)
+        return action
 
-            def go() -> None:
-                webbrowser.open(url)
-        else:
-            go = action
+    def link(self, text: str, action: Callable[[], None] | str) -> None:
+        go = self.opener(action)
         key = self._key("link")
         pressed = self.view.pressed == key
         fill = "#ffffff" if self.style == SETUP else COLORS["value"]
@@ -1101,9 +1131,9 @@ class Form:
         if widget is None:
             var = tk.StringVar(master=self.app.root, value=field_.value)
             widget = tk.Entry(self.c, textvariable=var, relief="flat", borderwidth=0, highlightthickness=0,
-                              background=COLORS["cell"], foreground=COLORS["value"], font=look.font(17),
-                              insertbackground=COLORS["value"], disabledbackground=COLORS["cell"],
-                              disabledforeground=COLORS["disabled"])
+                              background=self.colors["cell"], foreground=self.colors["value"], font=look.font(17),
+                              insertbackground=self.colors["value"], disabledbackground=self.colors["cell"],
+                              disabledforeground=self.colors["disabled"])
             widget.var = var
             widget.syncing = False
 
@@ -1121,10 +1151,10 @@ class Form:
         under = view.alert is not None
         # a canvas window always draws over the veil, so under an alert the field takes the veiled colors
         # itself; taking it away instead would bare the canvas for a moment
-        text_color = COLORS["value"] if field_.enabled else COLORS["disabled"]
+        text_color = self.colors["value"] if field_.enabled else self.colors["disabled"]
         widget.configure(state="normal" if field_.enabled and not under else "disabled",
-                         disabledbackground=dimmed(COLORS["cell"]) if under else COLORS["cell"],
-                         disabledforeground=dimmed(text_color) if under else COLORS["disabled"])
+                         disabledbackground=dimmed(self.colors["cell"]) if under else self.colors["cell"],
+                         disabledforeground=dimmed(text_color) if under else self.colors["disabled"])
         if under:
             # stands in for the field should the alert box cover it, since then the field must go
             self.c.create_text(left + 1, mid, text=field_.value, font=look.font(17), fill=text_color, anchor="w")
@@ -1177,6 +1207,18 @@ class Form:
         self.y += height + 10
         return widget
 
+    def welcome(self, title: str, text: str, label: str, done: Callable[[], None]) -> None:
+        """the phone's first Setup screen: a large word, a line, and the slide to set up control."""
+        self.gap(130)
+        self.big_title(title)
+        self.paragraph(text, 18)
+        # the slider sits across the bar's gloss break, which is halfway down it
+        self.bottom_bar(BOTTOM_BAR)
+        self.gap((BOTTOM_BAR - SLIDER_H) / 2)
+        self.slider(label, done)
+        # the page ends at the window's bottom, so there is nothing to scroll
+        self.y = SCREEN_H - NAV_H - 10
+
     def bottom_bar(self, height: float) -> None:
         """the phone's dark bar along the bottom of the window; what follows is laid on it."""
         self.y = SCREEN_H - NAV_H - height
@@ -1214,16 +1256,135 @@ class Form:
         self.y += SLIDER_H + 12
 
 
+class Theme:
+    """how the screens look; this one is ios 5's."""
+
+    colors = COLORS
+    log_colors = LOG_COLORS
+    look: type[Look] = Look
+    form: type[Form] = Form
+
+    def top_gap(self, style: str) -> float:
+        """the space in points between the bar and what a screen draws first."""
+        return 14 if style == SETTINGS else 10
+
+    def draw_bar(self, app: App, view: _View, screen: Screen) -> None:
+        app.bar.create_image(0, 0, image=view.look.bar(screen.style), anchor="nw")
+        self.bar_items(app, view, screen)
+
+    def bar_shadow(self, app: App, view: _View, screen: Screen) -> int:
+        """what the bar casts on the page, as a canvas item that stays put while the page scrolls; 0 for none."""
+        if screen.style != SETUP:
+            return 0
+        return int(app.body.create_image(0, 0, image=view.look.bar_shadow(), anchor="nw"))
+
+    def tick(self, app: App, view: _View) -> None:
+        """called on every turn of the spinner, for other things that move by themselves."""
+
+    def bar_items(self, app: App, view: _View, screen: Screen) -> None:
+        """the title and the buttons."""
+        look, bar = view.look, app.bar
+        mid = look.px(NAV_H) / 2
+        shadow = "#4a5566" if screen.style == SETTINGS else "#0a0a0a"
+        left, right = screen.left_button(), screen.right_button()
+        reserve = 0
+        for button, side in ((left, "left"), (right, "right")):
+            if button is None:
+                continue
+            font = look.font(12.5, True)
+            text_w = font.measure(button.label)
+            w = text_w + look.px(20) + (look.px(8) if button.kind == "back" else 0)
+            w = max(w, look.px(50))
+            x = look.px(5) if side == "left" else look.w - look.px(5) - w
+            key = ("bar", side)
+            pressed = view.pressed == key and button.enabled
+            kind = button.kind if (button.enabled or button.kind != "done") else "plain"
+            img = look.bar_button(w, screen.style, kind, pressed)
+            bar.create_image(x, mid - look.px(15), image=img, anchor="nw")
+            text_x = x + w / 2 + (look.px(4) if button.kind == "back" else 0)
+            color = "#ffffff" if button.enabled else "#7a7a7c"
+            if button.enabled:
+                bar.create_text(text_x, mid - 1, text=button.label, font=font, fill="#1a1a1a" if screen.style == SETUP
+                                else "#3c4a5e")
+            bar.create_text(text_x, mid, text=button.label, font=font, fill=color)
+            if button.enabled:
+                view.hits.append(("bar", _Hit(key, (x, 0, x + w, look.px(NAV_H)), button.action)))
+            reserve = max(reserve, w + look.px(10))
+        title_font = look.font(20, True)
+        title = look.fit(screen.title, title_font, look.w - 2 * reserve - look.px(8))
+        bar.create_text(look.w / 2, mid - 1, text=title, font=title_font, fill=shadow)
+        bar.create_text(look.w / 2, mid, text=title, font=title_font, fill="#ffffff")
+
+    def draw_alert(self, app: App, view: _View) -> None:
+        look, body, bar = view.look, app.body, app.bar
+        alert = view.alert
+        assert alert is not None
+        top = view.scroll
+        bar.create_image(0, 0, image=look.dim(), anchor="nw")
+        body.create_image(0, top, image=look.dim(), anchor="nw")
+        w = look.px(284)
+        inner = w - look.px(32)
+        title_font, msg_font = look.font(18, True), look.font(16)
+        # measured with throwaway items, since the box must be drawn before its text
+        probe_t = body.create_text(0, 0, text=alert.title, font=title_font, width=inner, anchor="nw")
+        probe_m = body.create_text(0, 0, text=alert.message, font=msg_font, width=inner, anchor="nw")
+        th = body.bbox(probe_t)[3] if alert.title else 0
+        mh = body.bbox(probe_m)[3] if alert.message else 0
+        body.delete(probe_t, probe_m)
+        rows = 1 if len(alert.buttons) <= 2 else len(alert.buttons)
+        bh = look.px(43)
+        h = look.px(20) + th + look.px(8) + mh + look.px(18) + rows * (bh + look.px(8)) + look.px(8)
+        x0 = (look.w - w) // 2
+        visible = view.visible_h()
+        y0 = top + max(look.px(8), (visible - h) // 2 - look.px(NAV_H) // 2)
+        body.create_image(x0, y0, image=look.alert_box(w, h), anchor="nw")
+        app.clear_windows(view, (x0, y0, x0 + w, y0 + h))
+        y = y0 + look.px(20)
+        cx = x0 + w / 2
+        for text, font, height in ((alert.title, title_font, th), (alert.message, msg_font, mh)):
+            if not text:
+                continue
+            body.create_text(cx, y - 1, text=text, font=font, fill="#000000", width=inner, justify="center",
+                             anchor="n")
+            body.create_text(cx, y, text=text, font=font, fill="#ffffff", width=inner, justify="center", anchor="n")
+            y += height + look.px(8)
+        y += look.px(10)
+        pad = look.px(12)
+        if len(alert.buttons) <= 2:
+            n = len(alert.buttons)
+            bw = (w - 2 * pad - (n - 1) * look.px(8)) // n
+            spots = [(x0 + pad + i * (bw + look.px(8)), y, bw) for i in range(n)]
+        else:
+            bw = w - 2 * pad
+            spots = [(x0 + pad, y + i * (bh + look.px(8)), bw) for i in range(len(alert.buttons))]
+        for i, (button, (bx, by, bw_)) in enumerate(zip(alert.buttons, spots)):
+            key = ("alert", i)
+            pressed = view.pressed == key
+            body.create_image(bx, by, image=look.alert_button(bw_, button.preferred, pressed), anchor="nw")
+            font = look.font(18, True)
+            body.create_text(bx + bw_ / 2, by + bh / 2 - 1, text=button.label, font=font, fill="#000000")
+            body.create_text(bx + bw_ / 2, by + bh / 2, text=button.label, font=font, fill="#ffffff")
+            view.hits.append(("body", _Hit(key, (bx, by, bx + bw_, by + bh),
+                                           functools.partial(app.press_alert, view, button))))
+
+
+THEME = Theme()
+
+
 class App:
     """the window: a navigation stack of screens, alerts and the spinner clock."""
 
-    def __init__(self, title: str, class_name: str = "fourscore") -> None:
+    def __init__(self, title: str, class_name: str = "fourscore", theme: Theme = THEME) -> None:
         import tkinter as tk
         self.tk = tk
+        # for a first screen that names none
+        self.theme = theme
+        self._looks: dict[type[Look], Look] = {}
         self.root = tk.Tk(className=class_name)
         self.root.title(title)
-        self.look = Look(self.root, pick_scale(self.root.winfo_screenheight()))
-        look = self.look
+        self.scale = pick_scale(self.root.winfo_screenheight())
+        self.look = look = self.look_for(theme)
+        self.height = look.h
         self.root.geometry(f"{look.w}x{look.h}")
         self.root.resizable(False, False)
         self.root.configure(background="#000000")
@@ -1245,13 +1406,29 @@ class App:
             canvas.bind("<ButtonPress-1>", functools.partial(self._event, "press", where))
             canvas.bind("<B1-Motion>", functools.partial(self._event, "motion", where))
             canvas.bind("<ButtonRelease-1>", functools.partial(self._event, "release", where))
+            canvas.bind("<Motion>", functools.partial(self._hover, where))
             canvas.bind("<Button-4>", functools.partial(self._wheel, -3))
             canvas.bind("<Button-5>", functools.partial(self._wheel, 3))
             canvas.bind("<MouseWheel>", lambda e: self._wheel(-3 if e.delta > 0 else 3))
         self.root.bind("<Return>", lambda e: self._on_return())
         self.root.bind("<KP_Enter>", lambda e: self._on_return())
         self.root.bind("<Escape>", lambda e: self._on_escape())
+        self.root.bind("<Left>", lambda e: self._on_arrow(-1))
+        self.root.bind("<Right>", lambda e: self._on_arrow(1))
         self.root.after(SPIN_MS, self._spin)
+
+    def look_for(self, theme: Theme) -> Look:
+        """the theme's fonts and images, which are made once for the window."""
+        look = self._looks.get(theme.look)
+        if look is None:
+            look = self._looks[theme.look] = theme.look(self.root, self.scale)
+        return look
+
+    def _set_height(self, height: int) -> None:
+        if height != self.height:
+            self.height = height
+            self.body.configure(height=height - self.look.px(NAV_H))
+            self.root.geometry(f"{self.look.w}x{height}")
 
     # input goes to the top screen, and nowhere while a slide runs
 
@@ -1265,6 +1442,13 @@ class App:
             view.on_motion(where, e)
         else:
             view.on_release(where, e)
+
+    def _hover(self, where: str, e: Any) -> None:
+        if self.animating or self.top is None or self.alert_open():
+            return
+        view = self._view(self.top)
+        y = e.y + (self.look.px(NAV_H) + view.scroll if where == "body" else 0)
+        self.top.on_hover(e.x / self.scale, y / self.scale)
 
     def _wheel(self, units: int, e: Any = None) -> None:
         if not self.animating and self.top is not None:
@@ -1284,9 +1468,14 @@ class App:
             self.views[id(screen)] = view
         return view
 
-    def push(self, screen: Screen, animate: bool = True) -> None:
+    def _adopt(self, screen: Screen, before: Screen | None) -> None:
         screen.app = self
+        if screen.theme is None:
+            screen.theme = before.theme if before is not None else self.theme
+
+    def push(self, screen: Screen, animate: bool = True) -> None:
         before = self.top
+        self._adopt(screen, before)
         self.stack.append(screen)
         self._transition(before, screen, forward=True, animate=animate and before is not None)
 
@@ -1311,7 +1500,7 @@ class App:
         before = self.top
         old = list(self.stack)
         for s in screens:
-            s.app = self
+            self._adopt(s, before)
         self.stack = list(screens)
         for s in old:
             if s is not before and s not in screens:
@@ -1347,6 +1536,8 @@ class App:
         new_view = self._view(new)
         new_view.visible = True
         new_view.dx = sign * w if animate and old is not None else 0.0
+        # both screens have to fit while they slide, so the window only shrinks once the taller one is gone
+        self._set_height(max(new_view.look.h, self.height) if animate and old is not None else new_view.look.h)
         self.redraw(new)
         if not animate or old is None:
             if old is not None and old is not new:
@@ -1370,6 +1561,7 @@ class App:
                 self.root.after(FRAME_MS, step)
                 return
             self._hide(old_view)
+            self._set_height(new_view.look.h)
             self.animating = False
             if drop is not None:
                 self._forget(drop)
@@ -1391,7 +1583,7 @@ class App:
         view = self._view(screen)
         if not view.visible:
             return
-        look, bar, body = self.look, self.bar, self.body
+        look, theme, bar, body = view.look, view.theme, self.bar, self.body
         bar.delete(view.tag)
         for item in body.find_withtag(view.tag):
             if str(body.type(item)) != "window":
@@ -1401,16 +1593,14 @@ class App:
         bar_mark, body_mark = self._probe(bar), self._probe(body)
         bar_h = look.px(NAV_H)
         if screen.has_bar:
-            bar.create_image(0, 0, image=look.bar(screen.style), anchor="nw")
-            self._bar_items(view, screen)
-        form = Form(self, view)
+            theme.draw_bar(self, view, screen)
+        form = theme.form(self, view)
         if not screen.has_bar:
             # without a bar the content starts at the top of the window, under where the bar would be
             form.y = -NAV_H
-        form.gap(14 if screen.style == SETTINGS else 10)
+        form.gap(theme.top_gap(screen.style))
         screen.content(form)
-        visible_h = int(body.cget("height"))
-        view.content_h = max(look.px(form.y + 10), visible_h)
+        view.content_h = max(look.px(form.y + 10), view.visible_h())
         bg_top = 0 if screen.has_bar else -bar_h
         background = look.background(screen.style, view.content_h - bg_top)
         bg = body.create_image(0, bg_top, image=background, anchor="nw")
@@ -1418,15 +1608,17 @@ class App:
         if not screen.has_bar:
             bar.create_image(0, 0, image=background, anchor="nw")
             bar.tag_lower(bar.find_all()[-1])
-        elif screen.style == SETUP:
-            view.shade = body.create_image(0, 0, image=look.bar_shadow(), anchor="nw")
+            if screen.left_button() is not None:
+                theme.bar_items(self, view, screen)
+        view.shade = theme.bar_shadow(self, view, screen) if screen.has_bar else 0
         # a text field that moves bares the canvas's own color until the next paint, so that color is the
         # one the field sits on
         if screen is self.top:
-            body.configure(background=dimmed(COLORS["cell"]) if view.alert is not None else COLORS["cell"])
+            cell = theme.colors["cell"]
+            body.configure(background=dimmed(cell) if view.alert is not None else cell)
         view.scroll = max(0, min(view.max_scroll(), view.scroll))
         if view.alert is not None:
-            self._draw_alert(view)
+            theme.draw_alert(self, view)
         for canvas, mark in ((bar, bar_mark), (body, body_mark)):
             for item in canvas.find_all():
                 if item >= mark:
@@ -1434,104 +1626,25 @@ class App:
         # drawn at content positions; one move puts them where the slide and the scroll have them
         bar.move(view.tag, round(view.dx), 0)
         body.move(view.tag, round(view.dx), -view.scroll)
-        if screen.has_bar and screen.style == SETUP:
+        if view.shade:
             # the bar's shadow stays under the bar while the page scrolls
             body.move(view.shade, 0, view.scroll)
         for key in [k for k in view.windows if k not in view.used]:
             body.delete(view.windows.pop(key))
 
-    def _bar_items(self, view: _View, screen: Screen) -> None:
-        look, bar = self.look, self.bar
-        mid = look.px(NAV_H) / 2
-        shadow = "#4a5566" if screen.style == SETTINGS else "#0a0a0a"
-        left, right = screen.left_button(), screen.right_button()
-        reserve = 0
-        for button, side in ((left, "left"), (right, "right")):
-            if button is None:
-                continue
-            font = look.font(12.5, True)
-            text_w = font.measure(button.label)
-            w = text_w + look.px(20) + (look.px(8) if button.kind == "back" else 0)
-            w = max(w, look.px(50))
-            x = look.px(5) if side == "left" else look.w - look.px(5) - w
-            key = ("bar", side)
-            pressed = view.pressed == key and button.enabled
-            kind = button.kind if (button.enabled or button.kind != "done") else "plain"
-            img = look.bar_button(w, screen.style, kind, pressed)
-            bar.create_image(x, mid - look.px(15), image=img, anchor="nw")
-            text_x = x + w / 2 + (look.px(4) if button.kind == "back" else 0)
-            color = "#ffffff" if button.enabled else "#7a7a7c"
-            if button.enabled:
-                bar.create_text(text_x, mid - 1, text=button.label, font=font, fill="#1a1a1a" if screen.style == SETUP
-                                else "#3c4a5e")
-            bar.create_text(text_x, mid, text=button.label, font=font, fill=color)
-            if button.enabled:
-                view.hits.append(("bar", _Hit(key, (x, 0, x + w, look.px(NAV_H)), button.action)))
-            reserve = max(reserve, w + look.px(10))
-        title_font = look.font(20, True)
-        title = look.fit(screen.title, title_font, look.w - 2 * reserve - look.px(8))
-        bar.create_text(look.w / 2, mid - 1, text=title, font=title_font, fill=shadow)
-        bar.create_text(look.w / 2, mid, text=title, font=title_font, fill="#ffffff")
-
-    def _draw_alert(self, view: _View) -> None:
-        look, body, bar = self.look, self.body, self.bar
-        alert = view.alert
-        assert alert is not None
-        top = view.scroll
-        bar.create_image(0, 0, image=look.dim(), anchor="nw")
-        body.create_image(0, top, image=look.dim(), anchor="nw")
-        w = look.px(284)
-        inner = w - look.px(32)
-        title_font, msg_font = look.font(18, True), look.font(16)
-        # measured with throwaway items, since the box must be drawn before its text
-        probe_t = body.create_text(0, 0, text=alert.title, font=title_font, width=inner, anchor="nw")
-        probe_m = body.create_text(0, 0, text=alert.message, font=msg_font, width=inner, anchor="nw")
-        th = body.bbox(probe_t)[3] if alert.title else 0
-        mh = body.bbox(probe_m)[3] if alert.message else 0
-        body.delete(probe_t, probe_m)
-        rows = 1 if len(alert.buttons) <= 2 else len(alert.buttons)
-        bh = look.px(43)
-        h = look.px(20) + th + look.px(8) + mh + look.px(18) + rows * (bh + look.px(8)) + look.px(8)
-        x0 = (look.w - w) // 2
-        visible = int(body.cget("height"))
-        y0 = top + max(look.px(8), (visible - h) // 2 - look.px(NAV_H) // 2)
-        body.create_image(x0, y0, image=look.alert_box(w, h), anchor="nw")
+    def clear_windows(self, view: _View, box: tuple[float, float, float, float]) -> None:
+        """takes away the text fields an alert covers, since a canvas window always draws over it."""
+        x0, y0, x1, y1 = box
         for name, item in list(view.windows.items()):
-            fx0, fy0, fx1, fy1 = body.bbox(item)
-            if fx0 < x0 + w and x0 < fx1 and fy0 < y0 + h and y0 < fy1:
-                body.delete(view.windows.pop(name))
-        y = y0 + look.px(20)
-        cx = x0 + w / 2
-        for text, font, height in ((alert.title, title_font, th), (alert.message, msg_font, mh)):
-            if not text:
-                continue
-            body.create_text(cx, y - 1, text=text, font=font, fill="#000000", width=inner, justify="center",
-                             anchor="n")
-            body.create_text(cx, y, text=text, font=font, fill="#ffffff", width=inner, justify="center", anchor="n")
-            y += height + look.px(8)
-        y += look.px(10)
-        pad = look.px(12)
-        if len(alert.buttons) <= 2:
-            n = len(alert.buttons)
-            bw = (w - 2 * pad - (n - 1) * look.px(8)) // n
-            spots = [(x0 + pad + i * (bw + look.px(8)), y, bw) for i in range(n)]
-        else:
-            bw = w - 2 * pad
-            spots = [(x0 + pad, y + i * (bh + look.px(8)), bw) for i in range(len(alert.buttons))]
-        for i, (button, (bx, by, bw_)) in enumerate(zip(alert.buttons, spots)):
-            key = ("alert", i)
-            pressed = view.pressed == key
-            body.create_image(bx, by, image=look.alert_button(bw_, button.preferred, pressed), anchor="nw")
-            font = look.font(18, True)
-            body.create_text(bx + bw_ / 2, by + bh / 2 - 1, text=button.label, font=font, fill="#000000")
-            body.create_text(bx + bw_ / 2, by + bh / 2, text=button.label, font=font, fill="#ffffff")
+            fx0, fy0, fx1, fy1 = self.body.bbox(item)
+            if fx0 < x1 and x0 < fx1 and fy0 < y1 and y0 < fy1:
+                self.body.delete(view.windows.pop(name))
 
-            def press(b: AlertButton = button) -> None:
-                view.alert = None
-                self.redraw(view.screen)
-                if b.action is not None:
-                    b.action()
-            view.hits.append(("body", _Hit(key, (bx, by, bx + bw_, by + bh), press)))
+    def press_alert(self, view: _View, button: AlertButton) -> None:
+        view.alert = None
+        self.redraw(view.screen)
+        if button.action is not None:
+            button.action()
 
     def alert(self, title: str, message: str, buttons: list[AlertButton], screen: Screen | None = None) -> None:
         screen = screen or self.top
@@ -1568,7 +1681,8 @@ class App:
                 for item in self.body.find_withtag("spinner"):
                     spec = next(t for t in self.body.gettags(item) if t.startswith("spin:"))
                     _, size, color = spec.split(":")
-                    self.body.itemconfigure(item, image=self.look.spinner(self.spin_frame, float(size), color))
+                    self.body.itemconfigure(item, image=view.look.spinner(self.spin_frame, float(size), color))
+                view.theme.tick(self, view)
         try:
             self.root.after(SPIN_MS, self._spin)
         except self.tk.TclError:
@@ -1603,6 +1717,10 @@ class App:
                 chosen.action()
             return
         screen.on_escape()
+
+    def _on_arrow(self, step: int) -> None:
+        if self.top is not None and not self.animating and not self.alert_open():
+            self.top.on_arrow(step)
 
     def run(self) -> None:
         self.root.mainloop()

@@ -779,7 +779,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             fixed = bool(args.bundle or args.base or args.state_dir)
             choice = launcher_gui.open_launcher(home, prefs, needs_setup=_needs_setup(args, prefs.phone),
                                                 ephemeral=ephemeral, reset=reset,
-                                                has_saved_phone=saved_image.exists(), fixed_phone=fixed)
+                                                has_saved_phone=saved_image.exists(), fixed_phone=fixed,
+                                                ask=args.phone is None)
             opened = True
         except setup_gui.GuiUnavailable as exc:
             print(f"warning: {exc}; starting with the saved options", file=sys.stderr)
@@ -1024,7 +1025,13 @@ def _run_subcommand(argv: list[str]) -> int:
 
 def cmd_setup(args: argparse.Namespace) -> int:
     """builds the boot bundle and base nand image from the user's ipsw and keys."""
-    return setup.cmd_setup(args, _run_subcommand, start_phone=lambda: cmd_run(build_parser().parse_args(["run"])))
+    def start() -> int:
+        from . import setup_gui
+
+        # setup just remembered the phone it built; naming it keeps the launcher from asking again
+        phone = setup_gui.saved_phone(paths.data_home())
+        return cmd_run(build_parser().parse_args(["run", "--phone", phone]))
+    return setup.cmd_setup(args, _run_subcommand, start_phone=start)
 
 
 def cmd_sgx_regress(args: argparse.Namespace) -> int:

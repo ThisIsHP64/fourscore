@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from fourscore_tools import cli, desktop, ios5, launch, launcher_gui, launchprefs, location, paths, remote, setup_gui
+from fourscore_tools import (cli, desktop, ios5, ios7, launch, launcher_gui, launchprefs, location, paths, remote,
+                             setup_gui)
 from fourscore_tools.devices import DEVICES, IPHONE4, IPHONE5
 
 
@@ -178,6 +179,22 @@ def test_run_boots_with_the_launchers_choice(tmp_path: Path, monkeypatch: pytest
     assert cfg.hostfwd == [launchprefs.SSH_FORWARD]
 
 
+@pytest.mark.parametrize("flags,ask", [([], True), (["--phone", "iphone5"], False)])
+def test_run_asks_unless_a_phone_is_named(monkeypatch: pytest.MonkeyPatch, flags: list[str], ask: bool) -> None:
+    seen = _open(monkeypatch, None)
+    assert cli.main(["run", *flags]) == 0
+    assert seen[0]["ask"] is ask
+
+
+def test_setup_starts_the_phone_it_built(monkeypatch: pytest.MonkeyPatch, isolated_data_home: Path) -> None:
+    launchprefs.save(isolated_data_home, launchprefs.LaunchPrefs(phone="iphone5"))
+    monkeypatch.setattr(setup_gui, "open_setup", lambda *a, **k: setup_gui.Outcome.START)
+    seen = _open(monkeypatch, None)
+    assert cli.main(["setup"]) == 0
+    # the phone was just chosen, so the launcher does not ask for it again
+    assert seen[0]["prefs"].phone == "iphone5" and seen[0]["ask"] is False
+
+
 def test_closing_the_launcher_boots_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _open(monkeypatch, None)
     monkeypatch.setattr(launch, "run", lambda cfg: pytest.fail("the phone must not start"))
@@ -301,6 +318,8 @@ def test_linen_tile_is_seeded() -> None:
 
 def test_scale_follows_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FOURSCORE_UI_SCALE", raising=False)
+    # a 900 line screen has no room for the iphone 5's window at 1.5
+    assert ios5.pick_scale(900) == 1.25
     assert ios5.pick_scale(800) == 1.25 and ios5.pick_scale(1080) == 1.5 and ios5.pick_scale(1600) == 2.0
     monkeypatch.setenv("FOURSCORE_UI_SCALE", "1.75")
     assert ios5.pick_scale(800) == 1.75
@@ -466,53 +485,283 @@ def test_switching_phones_follows_what_is_built(tmp_path: Path) -> None:
 
 def _cell_labels(monkeypatch: pytest.MonkeyPatch, screen: ios5.Screen) -> list[str]:
     seen: list[str] = []
-    real = ios5.Form.group
+    # each look lays out its own tables
+    form_class = (screen.theme or ios5.THEME).form
+    real = form_class.group
     with monkeypatch.context() as m:
-        m.setattr(ios5.Form, "group", lambda form, cells: (seen.extend(c.label for c in cells), real(form, cells))[1])
+        m.setattr(form_class, "group", lambda form, cells: (seen.extend(c.label for c in cells), real(form, cells))[1])
         screen.refresh()
     return seen
 
 
+def _launcher(app: Any, home: Path, phone: str = "iphone4", ask: bool = True) -> launcher_gui.Launcher:
+    state = launcher_gui.LauncherState(home, launchprefs.LaunchPrefs(phone=phone), apps_dir=home / "apps")
+    return launcher_gui.Launcher(app, state, needs_setup=not paths.is_built(phone, home), ask=ask)
+
+
 def test_options_fit_the_chosen_phone(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _build(tmp_path, "iphone4")
-    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), apps_dir=tmp_path / "apps")
-    launcher_gui.Launcher(app, state, needs_setup=False)
+    for phone in DEVICES:
+        _build(tmp_path, phone)
+    launcher = _launcher(app, tmp_path)
+    launcher.choose("iphone4")
+    _settle(app)
     options = app.top
+    assert isinstance(options, launcher_gui.OptionsScreen) and options.theme is ios5.THEME
     labels = _cell_labels(monkeypatch, options)
-    assert labels[0] == "iPhone" and {"Headphones", "SSH Access", "Rebuild iPhone"} <= set(labels)
-    assert options.right_button().label == "Start"
-    options.open_phones()
+    assert "iPhone" not in labels and {"Headphones", "SSH Access", "Rebuild iPhone"} <= set(labels)
+    assert options.right_button().label == "Start" and options.left_button().label == "Back"
+    app._on_escape()
     _settle(app)
-    app.top.choose("iphone5")
-    app.pop()
+    assert isinstance(app.top, setup_gui.ChooserScreen)
+    launcher.choose("iphone5")
     _settle(app)
-    # iphone 5 is now jailbreakable; ssh access is offered (as on the iphone 4)
-    assert "SSH Access" in _cell_labels(monkeypatch, options)
-    assert options.right_button().label == "Set Up"
-    options.right_button().action()
-    _settle(app)
-    # the phone is already chosen, so its wizard starts with the firmware
-    assert isinstance(app.top, setup_gui.FileScreen) and app.top.model.phone == "iphone5"
+    options = app.top
+    assert isinstance(options, launcher_gui.OptionsScreen) and options.theme is ios7.THEME
+    labels = _cell_labels(monkeypatch, options)
+    # iphone 5 has no headphones option, and is jailbreakable, so ssh access is offered
+    assert "Headphones" not in labels and "SSH Access" in labels
+    assert options.right_button().label == "Start" and options.left_button().label == "Back"
+    launcher.start()
+    assert launcher.choice is not None and launcher.choice.prefs.phone == "iphone5"
 
 
 def test_first_launch_asks_which_phone(app: Any, tmp_path: Path) -> None:
-    state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), needs_setup=True)
-    launcher = launcher_gui.Launcher(app, state, needs_setup=True)
-    assert isinstance(app.top, setup_gui.WelcomeScreen)
-    app.top.on_return()
+    launcher = _launcher(app, tmp_path)
+    assert isinstance(app.top, setup_gui.ChooserScreen) and launcher.flow is None
+    app.top.open("iphone5")
     _settle(app)
-    assert isinstance(app.top, setup_gui.PhoneScreen)
-    app.top.pick("iphone5")
+    assert isinstance(app.top, setup_gui.WelcomeScreen) and app.top.theme is ios7.THEME
     assert launcher.flow is not None and launcher.flow.model.phone == "iphone5"
     _build(tmp_path, "iphone5")
     launcher.after_setup()
-    assert state.prefs.phone == "iphone5" and not state.needs_setup
+    _settle(app)
+    assert launcher.state.prefs.phone == "iphone5" and not launcher.state.needs_setup
+    assert isinstance(app.top, launcher_gui.OptionsScreen) and app.top.theme is ios7.THEME
+    assert isinstance(app.stack[0], setup_gui.ChooserScreen)
+
+
+def test_a_phone_that_is_not_built_opens_its_setup(app: Any, tmp_path: Path) -> None:
+    _build(tmp_path, "iphone4")
+    launcher = _launcher(app, tmp_path)
+    launcher.choose("iphone5")
+    _settle(app)
+    assert isinstance(app.top, setup_gui.WelcomeScreen)
+    abandoned = launcher.flow
+    assert abandoned is not None and app.top.left_button().label == "Back"
+    app._on_escape()
+    _settle(app)
+    launcher.choose("iphone5")
+    _settle(app)
+    # only the newest wizard still listens to its workers
+    assert launcher.flow is not abandoned and abandoned.closed and not launcher.flow.closed
+
+
+@pytest.mark.parametrize("built", [True, False])
+def test_a_named_phone_opens_at_once(app: Any, tmp_path: Path, built: bool) -> None:
+    if built:
+        _build(tmp_path, "iphone5")
+    _launcher(app, tmp_path, "iphone5", ask=False)
+    assert isinstance(app.top, launcher_gui.OptionsScreen if built else setup_gui.WelcomeScreen)
+    app._on_escape()
+    _settle(app)
+    assert isinstance(app.top, setup_gui.ChooserScreen) and app.top.current == "iphone5"
+
+
+def test_the_chooser_highlights_and_opens(app: Any) -> None:
+    opened: list[str] = []
+    chooser = setup_gui.ChooserScreen("iphone5", opened.append)
+    app.replace([chooser], animate=False)
+    assert chooser.current == "iphone5"
+    app._on_arrow(-1)
+    assert chooser.current == "iphone4"
+    app._on_arrow(-1)
+    assert chooser.current == "iphone4"
+    chooser.on_hover(300, 100)
+    app._on_return()
+    assert opened == ["iphone5"]
+    view = app._view(chooser)
+    for x, phone in ((40, "iphone4"), (280, "iphone5")):
+        for where in ("bar", "body"):
+            hit = view._find(where, app.look.px(x), app.look.px(20))
+            assert hit is not None and hit.action is not None
+            hit.action()
+            assert opened[-1] == phone
+
+
+def test_the_chooser_works_without_its_pictures(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(setup_gui, "CHOOSER_PICTURES", tmp_path / "gone")
+    app.replace([setup_gui.ChooserScreen("iphone4", lambda phone: None)], animate=False)
+    assert "no picture of the iPhone 4" in capsys.readouterr().err
+
+
+def test_there_are_pictures_for_every_scale() -> None:
+    for phone in DEVICES:
+        assert {p.stem for p in (setup_gui.CHOOSER_PICTURES / phone).glob("*.png")} == {"125", "150", "200", "300"}
+
+
+def test_the_window_takes_each_phones_height(app: Any, tmp_path: Path) -> None:
+    for phone in DEVICES:
+        _build(tmp_path, phone)
+    launcher = _launcher(app, tmp_path)
+    px = app.look.px
+    assert app.height == px(480)
+    launcher.choose("iphone5")
+    # it grows before the slide, so the taller page is never cut
+    assert app.height == px(568)
+    _settle(app)
+    assert app.height == px(568)
+    app.pop()
+    assert app.height == px(568)
+    _settle(app)
+    assert app.height == px(480)
+    launcher.choose("iphone4")
+    _settle(app)
+    assert app.height == px(480)
+
+
+# the two looks
+
+
+def _texts(app: Any) -> set[str]:
+    """every text on the window, in capitals since ios 7 shows headers so; not what an ellipsis cuts."""
+    found: set[str] = set()
+    letters: dict[int, str] = {}
+    for canvas in (app.bar, app.body):
+        for item in canvas.find_all():
+            if canvas.type(item) != "text":
+                continue
+            text = canvas.itemcget(item, "text")
+            spec = next((t for t in canvas.gettags(item) if t.startswith("shim:")), None)
+            if spec is not None:
+                letters[int(spec.split(":")[1])] = text
+            elif "\u2026" not in text:
+                found.add(text.upper())
+    if letters:
+        found.add("".join(letters[i] for i in sorted(letters)).upper())
+    # the words inside ios 5's switches, and the empty title of the page after the welcome
+    return found - {"ON", "OFF", ""}
+
+
+def _screens(app: Any, home: Path, theme: ios5.Theme, monkeypatch: pytest.MonkeyPatch) -> dict[str, set[str]]:
+    """the texts of every screen of the iphone 4 drawn in one look."""
+    monkeypatch.setitem(setup_gui.THEMES, "iphone4", theme)
+    monkeypatch.setattr(remote, "lan_addresses", lambda: ["192.168.1.5"])
+    launcher = _launcher(app, home, ask=False)
+    launcher.state.remote_on = True
+    options = app.top
+    options.refresh()
+    seen = {"options": _texts(app)}
+    options.toggle_erase()
+    seen["erase"] = _texts(app)
+    app._on_escape()
+    for name, open_it in (("location", options.open_location), ("qr", options.open_qr)):
+        open_it()
+        _settle(app)
+        seen[name] = _texts(app)
+        app.pop()
+        _settle(app)
+    model = setup_gui.SetupModel(home, free_bytes=lambda p: 1 << 40, apps_dir=home / "apps")
+    flow = setup_gui.SetupFlow(app, model, lambda: None, "hint")
+    flow.step = (2, 5, "a step")
+    flow.result = setup_gui.BuildFinished(False, False, "it broke")
+    row = model.rows[setup_gui.KEYS]
+    row.path, row.state, row.message = Path("keys.json"), setup_gui.RowState.BAD, "not a key list"
+    model.cydia = True
+    for name, screen in {"welcome": setup_gui.WelcomeScreen(flow), "ipsw": setup_gui.FileScreen(flow, setup_gui.IPSW),
+                         "keys": setup_gui.FileScreen(flow, setup_gui.KEYS),
+                         "jailbreak": setup_gui.JailbreakScreen(flow), "where": setup_gui.wizard_location(flow),
+                         "review": setup_gui.ReviewScreen(flow), "building": setup_gui.BuildingScreen(flow),
+                         "failed": setup_gui.FailedScreen(flow), "thanks": setup_gui.ThankYouScreen(flow)}.items():
+        app.push(screen, animate=False)
+        assert screen.theme is theme
+        seen[name] = _texts(app)
+    flow.closed = True
+    return seen
+
+
+def test_both_looks_show_the_same_strings(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _build(tmp_path, "iphone4")
+    old = _screens(app, tmp_path, ios5.THEME, monkeypatch)
+    new = _screens(app, tmp_path, ios7.THEME, monkeypatch)
+    assert old == new
+    assert all(old.values())
+    assert {"FOURSCORE", "WELCOME TO 2011 AGAIN.", "SLIDE TO SET UP"} <= old["welcome"]
+
+
+def test_every_phone_has_a_look_and_a_welcome() -> None:
+    assert set(setup_gui.THEMES) == set(DEVICES)
+    assert (IPHONE4.welcome, IPHONE5.welcome) == ("Welcome to 2011 again.", "Welcome to 2014 again.")
+
+
+def test_ios7_first_screen_slides(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    done: list[bool] = []
+
+    class Page(ios5.Screen):
+        style = ios5.SETUP
+        has_bar = False
+
+        def content(self, form: ios5.Form) -> None:
+            form.welcome("Fourscore", "text", "slide", lambda: done.append(True))
+    page = Page()
+    page.theme = ios7.THEME
+    app.replace([page], animate=False)
+    view = app._view(page)
+    drag = view._find("body", 10, 10).drag
+    drag(40, False)
+    assert view.slider_offset == 40
+    drag(40, True)
+    for _ in range(200):
+        app.root.update()
+        if view.slider_offset == 0:
+            break
+        app.root.after(5)
+    assert view.slider_offset == 0 and not done
+    drag(app.look.w * ios7.SLIDE_DONE + 1, True)
+    assert done == [True]
+
+
+def test_ios7_parts_draw(app: Any) -> None:
+    look = app.look_for(ios7.THEME)
+    assert isinstance(look, ios7.Look7) and look is app.look_for(ios7.THEME)
+    on, off, dull = look.switch(True, True), look.switch(False, True), look.switch(True, False)
+    middle = (on.width() // 4, on.height() // 2)
+    assert on.get(*middle) == ios5.hex_rgb(ios7.GREEN)
+    assert off.get(*middle) == (255, 255, 255) and dull.get(*middle) != on.get(*middle)
+    bar = look.progress(100, 0.5)
+    assert bar.get(20, 1) == ios5.hex_rgb(ios7.BLUE) and bar.get(80, 1) != bar.get(20, 1)
+    assert look.background(ios5.SETTINGS, 10).get(3, 3) == ios5.hex_rgb(ios7.COLORS["page"])
+
+
+def test_ios7_shimmer_moves() -> None:
+    dark = ios5.hex_color(ios7.SHIMMER_DARK)
+    first = [ios7.shimmer(i, 10, now=ios7.SHIMMER_S * 0.4) for i in range(10)]
+    later = [ios7.shimmer(i, 10, now=ios7.SHIMMER_S * 0.6) for i in range(10)]
+    assert first != later and dark in first
+    # between two passes the whole text is plain
+    assert {ios7.shimmer(i, 10, now=0.0) for i in range(10)} == {dark}
+
+
+def test_ios7_alert_buttons_work(app: Any, tmp_path: Path) -> None:
+    _build(tmp_path, "iphone5")
+    launcher = _launcher(app, tmp_path, "iphone5", ask=False)
+    pressed: list[str] = []
+    for names in (("No", "Yes"), ("One", "Two", "Three")):
+        for i, name in enumerate(names):
+            app.alert("Title", "message", [ios5.AlertButton(n, lambda n=n: pressed.append(n)) for n in names])
+            view = app._view(app.top)
+            hit = next(h for _, h in view.hits if h.key == ("alert", i))
+            hit.action()
+            assert pressed[-1] == name and not app.alert_open()
+    assert launcher.choice is None
 
 
 def test_flags_that_name_files_fix_the_phone(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = launcher_gui.LauncherState(tmp_path, launchprefs.LaunchPrefs(), fixed_phone=True)
-    launcher_gui.Launcher(app, state, needs_setup=False)
+    launcher_gui.Launcher(app, state, needs_setup=False, ask=True)
     assert "iPhone" not in _cell_labels(monkeypatch, app.top)
+    # there is no choice to go back to
+    assert isinstance(app.top, launcher_gui.OptionsScreen) and app.top.left_button() is None
 
 
 def test_iphone5_shows_the_jailbreak_step(app: Any, tmp_path: Path) -> None:
@@ -541,3 +790,31 @@ def test_run_starts_the_chosen_phone(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert captured[0].bundle == five / "boot.fsb" and captured[0].nand == five / "state" / "nand.img"
     assert captured[0].log_dir == five / "state" and captured[1].log_dir == isolated_data_home / "state"
     assert captured[0].render_cache != captured[1].render_cache
+
+
+@pytest.mark.parametrize("phone", [None, "iphone5"])
+def test_setup_window_asks_unless_a_phone_is_named(app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                   phone: str | None) -> None:
+    given = tmp_path / "keys.json"
+    given.write_text("{}")
+    seen: list[Any] = []
+
+    def look_around(window: ios5.App) -> None:
+        first = window.top
+        if phone is None:
+            assert isinstance(first, setup_gui.ChooserScreen)
+            first.open("iphone5")
+            _settle(window)
+        welcome = window.top
+        assert isinstance(welcome, setup_gui.WelcomeScreen) and welcome.model.phone == "iphone5"
+        # files given as flags reach the phone picked later
+        assert welcome.model.rows[setup_gui.KEYS].path == given
+        assert (welcome.left_button() is None) is (phone is not None)
+        welcome.flow.on_done()
+        seen.append(welcome)
+
+    monkeypatch.setattr(setup_gui, "gui_available", lambda: True)
+    monkeypatch.setattr(setup_gui, "search_dirs", lambda: [])
+    monkeypatch.setattr(ios5.App, "run", look_around)
+    assert setup_gui.open_setup(tmp_path / "home", keys=given, phone=phone) is setup_gui.Outcome.START
+    assert seen and launchprefs.load(tmp_path / "home").phone == "iphone5"

@@ -111,6 +111,8 @@ class JailbreakSource:
 class Device:
     # what the setup and options screens call the phone
     name: str
+    # the line under the name on its first setup screen
+    welcome: str
     # the qemu machine type, and its gpu, which takes the renderer options
     machine: str
     gpu: str
@@ -217,6 +219,7 @@ IPHONE4 = Device(
     name="iPhone 4",
     machine="fourscore-n90",
     gpu="s5l8930-sgx535",
+    welcome="Welcome to 2011 again.",
     # the top of dram is carved out the way iboot does it: video memory and the persistent ram the
     # kernel scans for a previous panic log, both described by the /vram and /pram tree nodes
     memory=Memory(virt_base=0x80000000, phys_base=0x40000000, dram_size=0x20000000,
@@ -353,6 +356,7 @@ IPHONE5 = Device(
     name="iPhone 5",
     machine="fourscore-n42",
     gpu="s5l8950-sgx543",
+    welcome="Welcome to 2014 again.",
     memory=Memory(virt_base=0x80000000, phys_base=0x80000000, dram_size=0x40000000,
                   vram_size=0x00800000, pram_size=0x00100000, reserved_top=0x01000000),
     panel=Panel(width=640, height=1136),
