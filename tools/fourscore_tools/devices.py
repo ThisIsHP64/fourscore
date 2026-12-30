@@ -431,11 +431,20 @@ IPHONE5 = Device(
         f"{_COMMCENTER_CLASSIC}:75d8e:02f0f983:00bf00bf",
         f"{_COMMCENTER_CLASSIC}:75d9a:b9f0adff0168:0d9500f07eb9",
         f"{_COMMCENTER_CLASSIC}:760bc:0c980168:012504e0",
+        # the same push registration check as on the iphone 4 (vm 0xd8506): the branch to the "connect to itunes"
+        # alert is taken out, so registration goes on
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard:d7506:01d0:00bf",
+        # the hash of that page in the code signature. ios 7 takes the entitlements away from a process that ran a page
+        # with a wrong hash, and springboard stops responding without them
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard:3d8872:"
+        "f3a7d89f8d84b18dc8b83fe803910b26792651ab:882de72e53b438b5c84d4d53d601819a33854179",
     ),
     # this phone's CommCenter uses the baseband without checking that there is one, crashes, and holds up
     # springboard. ios runs CommCenterClassic on the iphone 4 and on ipads without a radio, and that one copes
     job_programs=(f"com.apple.CommCenter:{_COMMCENTER_CLASSIC}",),
-    disabled_daemons=_UPDATE_DAEMONS,
+    # without bluetooth, wirelessproxd crashes on the bluetooth service that it does not find. touchsetupd, which sets
+    # up an apple tv over bluetooth, crashes in turn without wirelessproxd
+    disabled_daemons=(*_UPDATE_DAEMONS, "com.apple.wirelessproxd", "com.apple.touchsetupd"),
     removed_settings=_UPDATE_SETTINGS,
     symbols=KernelSymbols(kernproc=0x8038E1D8, exit1=None, external_method=0x8009CD1C, registry_root=0x8037E11C),
     hw_model="N42AP",

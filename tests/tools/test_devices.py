@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import plistlib
 import shutil
 import struct
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -176,6 +178,50 @@ def test_iphone5_takes_the_location_helper(tmp_path: Path) -> None:
         # pytest keeps old folders, and this file is 1.7 gb
         copy.unlink(missing_ok=True)
     assert isinstance(daemon, dict) and "com.apple.locationd.simulation" in daemon["MachServices"]
+
+
+def _load_commands(blob: bytes | bytearray, kind: int) -> Iterator[int]:
+    """offsets of the load commands of one kind in a thin 32 bit mach-o."""
+    at = 28
+    for _ in range(struct.unpack_from("<I", blob, 16)[0]):
+        command, size = struct.unpack_from("<2I", blob, at)
+        if command == kind:
+            yield at
+        at += size
+
+
+def test_iphone5_push_patch_removes_the_branch_to_the_alert() -> None:
+    patches = [p for p in IPHONE5.file_patches if "/SpringBoard:" in p]
+    assert len(patches) == 2
+    old, new = (int.from_bytes(bytes.fromhex(h), "little") for h in patches[0].split(":")[2:])
+    # the conditional branch taken when the push connection has no identity becomes a nop
+    assert old >> 8 == 0xD0 and new == 0xBF00
+
+
+@pytest.mark.skipif(not IPHONE5_ROOTFS.is_file(), reason="needs the decrypted iphone 5 root filesystem")
+def test_iphone5_patched_springboard_matches_its_code_signature() -> None:
+    patches = [hfsplus_patch.parse_file_patch(p) for p in IPHONE5.file_patches if "/SpringBoard:" in p]
+    with hfsplus.Volume(str(IPHONE5_ROOTFS)) as vol:
+        blob = bytearray(vol.read_file(vol.resolve(patches[0][0])))
+    for _, offset, old, new in patches:
+        assert blob[offset:offset + len(old)] == old
+        blob[offset:offset + len(new)] = new
+    signature = next(struct.unpack_from("<I", blob, at + 8)[0] for at in _load_commands(blob, 0x1D))
+    # the code directory is the first blob of the signature
+    directory = signature + struct.unpack_from(">I", blob, signature + 16)[0]
+    magic, hashes, slots, code_limit = (struct.unpack_from(">I", blob, directory + at)[0] for at in (0, 16, 28, 32))
+    assert magic == 0xFADE0C02 and blob[directory + 36:directory + 40] == bytes([20, 1, 0, 12])
+    for page in range(slots):
+        digest = hashlib.sha1(blob[page * 4096:min((page + 1) * 4096, code_limit)]).digest()
+        assert digest == blob[directory + hashes + 20 * page:directory + hashes + 20 * (page + 1)], hex(page)
+
+
+def test_iphone5_does_not_run_the_bluetooth_proxy() -> None:
+    # it crashes at every start without bluetooth, and no other phone here has the service
+    assert "/arm-io/uart3/bluetooth" in IPHONE5.absent_hardware
+    # its client crashes in turn when only the proxy is off
+    assert {"com.apple.wirelessproxd", "com.apple.touchsetupd"} <= set(IPHONE5.disabled_daemons)
+    assert "com.apple.wirelessproxd" not in IPHONE4.disabled_daemons
 
 
 def test_iphone5_registration_patch_answers_not_registered() -> None:

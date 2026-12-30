@@ -520,7 +520,8 @@ right lpn).
 - Interrupts: the ios isr (0x80893ad0) reads the pipe status `+0x102c`, ands it with the enabled mask kept in the driver
   (`this+0x30c`, value 1 for the panel) and writes the handled bits back, so the status is write one to clear and bit 0 is
   the vertical blank. `displaypipe.c` now latches bit 0 at 60 Hz (properties `vblank-hz`, `vblank-lines`, defaults 60 and 3)
-  and drives irq 42 and 41 from `status != 0`. A first pulse based attempt made the isr spin millions of times because it
+  and drives irq 42 and 41 from `status != 0` (since 2026-12-29 from `status & mask`, see session 15 in
+  `docs/iphone5/kernel-boot.md`). A first pulse based attempt made the isr spin millions of times because it
   returns "not handled" while the status reads zero. qtest `displaypipe/vblank`, 57 qtests, 161 pytest.
 - Still open: SpringBoard stays idle after the client setup calls (user client method table at 0x8088c034, 0x18 byte
   entries, selector `(addr - 0x8088c034) / 0x18`; set_hotplug_notify is 0x80884acc and forwards to the framebuffer vtable
@@ -1141,7 +1142,8 @@ right lpn).
   relaunch with no input, and wifid rejoins by itself (iscan, `WLC_SET_SSID`, link up).
 - Open: some page elements do not draw (example.com's heading, Google's search box) while the GPU logs
   `no vdm stream or end of tile state` render errors, a renderer issue rather than a network one. `system_reset` does
-  not reboot the guest (UART goes quiet); reboots are tested by quitting and relaunching. Modern https sites will
+  not reboot the guest (UART goes quiet); reboots are tested by quitting and relaunching (fixed since, see
+  session 16 in `docs/iphone5/kernel-boot.md`). Modern https sites will
   likely fail on iOS 5's TLS stack.
 
 ## Session 65: boot without the hardware the machine does not emulate (2026-11-26)
@@ -1226,8 +1228,8 @@ did not reset in 5 msecs", `swapBusy: 1`). Every other process was still alive, 
   a 1 ms delay loop until power drops. The PMU model now ends the machine on that write: a power off requests a
   guest shutdown, a restart a guest reset. Before it, the console shows `IOFlashNVRAM::sync: ...done`, "pmu
   restarting", "pmu restart".
-- The launcher passes `-no-reboot`, so a guest restart (which this machine cannot come back from yet) also ends the
-  run instead of hanging the window.
+- The launcher passes `-no-reboot`, so a guest restart (which this machine could not come back from until session 16 in
+  `docs/iphone5/kernel-boot.md`) also ends the run instead of hanging the window.
 - After a power off, the next boot of that image skips the flash recovery entirely (no "CXT is not valid",
   `FTL_Open` 1.5 s after start) and reaches its UI in 28 s. Closing the window still kills QEMU like pulling the
   battery, and the next boot then recovers in about 2.5 s.

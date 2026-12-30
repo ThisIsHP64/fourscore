@@ -263,6 +263,7 @@ The boot loader's requests and the message headers are at the top of `qemu/hw/ar
 
 - The chip is on SPI1: chip select on gpio pin 49, interrupt on 201, and reset on 231. The driver is
   `AppleMultitouchN1SPI`, as on the iPhone 4, and the protocol is the same. It adds command 0xee, which wakes the chip.
+  A finger record also has a half word at +0x1c that marks a touch from an edge (`kernel-boot.md`, session 16).
 - The firmware `C1F57,1` is 64,452 bytes in `N42.mtprops`, for family 0x57, version 0x0264.
 - The sensor has 20 rows and 10 columns over 50.00 x 89.00 mm. User space has its own pitch for this family
   (`_mt_InitM68SurfaceSpecifics`, 0x32978fc8 in the shared cache): 409/92 mm for y and 749/150 mm for x. Positions run from

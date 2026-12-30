@@ -103,6 +103,40 @@ no model, with the pc that made it.
 | Cpu `apple-swift` | `target/arm/tcg/cpu32.c`, with its timer interrupt in `cpu-irq.c` and `helper.c` |
 | Tests | `tests/qtest/fourscore-n42-test.c` |
 
+## Session 16, 2026-12-29: five leftovers
+
+- **Control Center, and the swipe back from the left edge.** iOS 7 only takes a swipe as one from an edge when the touch
+  controller says so. A finger record of 0x1e bytes or more has a half word at +0x1c for it: bit 0 a flat finger from an edge,
+  bit 1 a fingertip from an edge, bit 2 a corner. The model now sends records of that size on this phone, with bit 1 for a
+  touch that starts within about 2.5 mm of an edge. The iPhone 4's records are as before.
+- **A restart inside one QEMU process**, on both phones. The kernel's zero filled memory is not in the boot bundle, so after a
+  restart it still held the values of the run before. The machine now clears the gaps between the segments at every reset. The
+  iPhone 4 then stopped with "IOP: startup ping failed": nothing reset the I/O processor's core, so it was still powered on
+  and ignored the kernel's release. The launcher keeps `-no-reboot`, so there a restart still ends the run.
+- **"Connect to iTunes to Use Push Notifications".** SpringBoard shows it when an app registers for push and the phone has no
+  identity from an activation. A patch takes out that branch. The hash of the page in SpringBoard's code signature has to be
+  patched as well: the boot arguments let a changed page run, but the process loses its entitlements, and the lock screen then
+  ignores every touch.
+- **`wirelessproxd` crashed at each boot** without Bluetooth, and is now disabled. `touchsetupd` is its client and crashes
+  without it, so it is disabled too. It sets up an Apple TV over Bluetooth.
+- **`remote/drives-buttons-and-rotation`** of the iPhone 4's tests now skips pictures that were sent before the connection
+  closed.
+
+### Checked
+
+- Control Center from the lock screen and the home screen, and the swipe back in Settings.
+- `system_reset` on both phones: back to the lock screen, and unlocked, without a panic.
+- The iTunes Store cannot reach its server here and never gets to register for push, so a debugger made it call the
+  registration function. Without the patch the alert appears, with it iOS asks whether to allow notifications.
+- No new crash log on an image with all the changes.
+- `fourscore-n42-test` 92 cases, `fourscore-n90-test` 158, pytest 702. The remote test passed 200 times out of 200, 24 at a
+  time.
+
+### Known issues
+
+- Push messages themselves were not tested. They need an identity that only Apple's activation gives.
+- The missing wallpaper of session 6 did not come back in six openings at 10 pictures a second.
+
 ## Session 15, 2026-12-29: the jailbreak
 
 Stage 9. The jailbreak is laid into the flash image while it is built, as on the iPhone 4, and its files come from Aquila.
@@ -142,11 +176,20 @@ Aquila's exploit and untether are not used, since the tools patch the kernel the
 - `repo666.ultrasn0w.com`, one of the bootstrap's sources, is gone, so every refresh ends with an error about it. The other
   sources work.
 
-### Known issue
+### An iPhone 4 hang at the Apple logo (solved)
 
 An iPhone 4 stayed at the Apple logo on its first start, once in five first starts of the same image. DataMigrator, which draws the progress bar there, waited in
 the kernel for an event of the display driver (AppleCLCD, object + 0x208). The pipe's interrupt status was 0, its mask 1, and its
-last finished packet 9, so the end of a swap may have been missed. Starting the phone again helped. The cause is not known.
+last finished packet 9, the one the driver was waiting for. Starting the phone again helped.
+
+The display model raised its interrupt without looking at the mask (0x1028). iOS commits its first swap after a boot at 0x80893c52 and
+unmasks the blank only at 0x80893c80. A blank in between ran the interrupt handler, which clears every status bit when it expected
+none (0x80893b6c), and with them the one that says the swap is done. Nothing after that swap could finish. The mask stays on from then
+on, so only the first swap was at risk. The iPhone 5's model already followed its mask, and now both do.
+
+- Holding the driver between the two for 100 ms: stuck in 2 boots of 2 before, then a panic with `Exceeded aborted swap limit`.
+  With the fix, 2 of 2 reach the lock screen. The same hold in swap 3 did no harm before the fix either.
+- `displaypipe/masked-blank-waits` in `fourscore-n90-test` fails without the fix.
 
 ## Session 14, 2026-12-28: setup and launcher
 
@@ -320,10 +363,10 @@ host. Start it with `-nic user,model=bcm4334-usb`; the launcher's tools pick the
 ### Known issues
 
 - A restart inside one QEMU process hangs early, with and without Wi-Fi. The launcher is not affected, because it runs QEMU
-  with `-no-reboot`.
+  with `-no-reboot`. Fixed in session 16.
 - The phone counts as plugged in and never enters system sleep, so only the screen lock was tested.
 - `remote/drives-buttons-and-rotation` of the iPhone 4's tests failed once, while a phone and both test suites ran: it read
-  a byte where it expected the connection to close. It passed in more than 100 runs after that. The cause is not known.
+  a byte where it expected the connection to close. It passed in more than 100 runs after that. Session 16 fixes the test.
 
 ## Session 9, 2026-12-27: sound and the microphone
 
@@ -390,7 +433,7 @@ Cellular page of Settings work.
 
 - Three boots side by side, of a new system volume with the data of a phone past Setup: home screen, "No Service".
 - A new image: "Hello", then "No Service" in Setup, up to the license.
-- No crash log of CommCenter. `wirelessproxd` still crashes once per boot, since there is no Bluetooth.
+- No crash log of CommCenter. `wirelessproxd` still crashes once per boot, since there is no Bluetooth. Session 16 disables it.
 - The RAM disk image, which runs the unchanged `CommCenter`: 55 s without a panic.
 - The iPhone 4: its boot bundle and its patched system volume are byte identical. QEMU did not change.
 
@@ -450,7 +493,7 @@ that differed in two pixels with the old division.
 ### Known issue
 
 `system_reset` in the QEMU monitor leaves the phone at the Apple logo, without a line from the kernel. The version before
-this session does the same. Quitting and starting again works.
+this session does the same. Quitting and starting again works. Fixed in session 16.
 
 ## Session 6, 2026-12-26: iOS draws with the GPU
 
@@ -483,12 +526,12 @@ One boot of that copy with the Vulkan renderer ended in `AppleCLCD::Exceeded abo
 a frame. The driver gives each swap a deadline and panics when five have missed it (0x80885f98 to 0x80886046), so a host that
 is too slow is enough to cause it. It did not come back in 40 boots, 20 with this version and 20 with the one before any
 iPhone 5 work: idle, beside a phone that writes captures, with a busy disk, and with the graphics driver's shader cache off.
-The cause is not known, and neither is whether the older version can do it too.
+Session 15 found the likely cause: a first swap that never finishes ends in the same panic. It is fixed there.
 
 ### Not working yet
 
 - Control Center does not open. A swipe from the bottom edge scrolls the page instead. The touch arrives where it should, so
-  this is about how iOS recognizes the edge, not about the GPU.
+  this is about how iOS recognizes the edge, not about the GPU. Fixed in session 16.
 - Drawing is by the host's cpu, so animations are not smooth. Session 7 changes that.
 - Now and then the home screen has no wallpaper and no status bar for a second or two while an app opens. It happens with the
   GPU and with the cpu drawing (1 of 3 and 2 of 3 phones, four openings each), and the display pipe shows one plain full
