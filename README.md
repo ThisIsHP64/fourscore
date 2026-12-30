@@ -16,7 +16,6 @@ tweaks, and SSH. 3D games and YouTube have only been done on the iPhone 4.
 What does not: cellular (no baseband, the status bar says "No Service"), Bluetooth, the camera, and
 keyboard passthrough. On the iPhone 5 also:
 
-- Control Center does not open.
 - Maps shows an empty grid, because Apple no longer serves its tiles to iOS 7.
 - Video is H.264 only, not MPEG-4.
 - There is no gyroscope, no shake gesture, and no headphones option.
