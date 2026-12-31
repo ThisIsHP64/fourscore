@@ -59,6 +59,8 @@ def test_iphone5_render_job() -> None:
     assert len(blob) == 124 + sgxdump.PAGE
 
 
-def test_iphone5_transfer_job_is_refused() -> None:
-    with pytest.raises(sgxdraw.JobError, match="sgx543"):
-        sgxdraw.export_job(iphone5_record(sgxdump.KIND_TRANSFER))
+def test_iphone5_transfer_job() -> None:
+    """version 5: the same as a render, but the packet is a transfer's"""
+    blob = sgxdraw.export_job(iphone5_record(sgxdump.KIND_TRANSFER))
+    assert struct.unpack_from("<3I", blob, 0) == (sgxdraw.JOB_MAGIC, sgxdraw.JOB_VERSION_543_TRANSFER, PACKET)
+    assert blob[12:] == sgxdraw.export_job(iphone5_record(sgxdump.KIND_RENDER))[12:]

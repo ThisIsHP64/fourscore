@@ -204,10 +204,12 @@ class _Text:
         self.used.add(name)
         return self.f.get(name, 0)
 
-    def dst(self, bits: int = 7, double: bool = True, mask: str = "mask") -> None:
+    def dst(self, bits: int = 7, double: bool = True, mask: str = "mask", rotated: bool = False) -> None:
         text = _reg(BANK_D[self.get("extd")][self.get("bankd")], self.get("dst"), bits, double)
         if mask and mask in self.f:
             m = self.get(mask)
+            if rotated:  # bit 0 is w, the rest x to z
+                m = m >> 1 | (m & 1) << 3
             text += "." + "".join(c for i, c in enumerate("xyzw") if m >> i & 1)
         self.ops.append(text)
 
@@ -317,7 +319,7 @@ def _operands(t: _Text, name: str) -> str:
             t.src(2, double=False)
         return op[get("op2")] + (".16" if get("half") else "")
     if name in ("sop2", "sop2m", "sop3", "i8mad", "i16mad", "i32mad", "i32mad2"):
-        t.dst(7, False, "mask" if name == "sop2m" else "")
+        t.dst(7, False, "mask" if name == "sop2m" else "", rotated=name == "sop2m")
         if name not in ("sop2", "sop2m"):
             t.src(0, double=False)
         t.src(1, double=False)

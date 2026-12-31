@@ -382,6 +382,7 @@ def _describe_pixel(pix: PixelProgram) -> list[str]:
 JOB_MAGIC = 0x4A584753  # "SGXJ"
 JOB_VERSION = 3
 JOB_VERSION_543 = 4
+JOB_VERSION_543_TRANSFER = 5
 BIF_TILE0_REG = 0xC0C
 JOB_KIND_RENDER = 0
 JOB_KIND_TRANSFER = 1
@@ -408,13 +409,12 @@ def _snapshot_pages(rec: Record) -> dict[int, bytearray]:
 
 
 def _export_job_543(rec: Record) -> bytes:
-    """an iphone 5 render: magic, version 4, packet, 16 use code base registers, 10 bif tiling registers, page count
-    and the pages. the replay reads everything else from the packet."""
-    if rec.kind_name != "render":
-        raise JobError("transfers of the sgx543 are not modelled")
+    """an iphone 5 render or transfer: magic, version 4 or 5, packet, 16 use code base registers, 10 bif tiling
+    registers, page count and the pages. the replay reads everything else from the packet."""
+    version = JOB_VERSION_543_TRANSFER if rec.kind_name == "transfer" else JOB_VERSION_543
     pages = _snapshot_pages(rec)
     first = BIF_TILE0_REG // 4
-    out = bytearray(struct.pack("<III", JOB_MAGIC, JOB_VERSION_543, rec.packet))
+    out = bytearray(struct.pack("<III", JOB_MAGIC, version, rec.packet))
     out += struct.pack("<16I", *rec.code_bases)
     out += struct.pack("<10I", *rec.regs[first:first + 10])
     out += struct.pack("<I", len(pages))

@@ -82,6 +82,8 @@ typedef unsigned int GLbitfield;
 typedef char GLchar;
 
 #define GL_ZERO 0
+#define GL_RENDERER 0x1F01
+#define GL_VERSION 0x1F02
 #define GL_EXTENSIONS 0x1F03
 #define GL_NUM_SHADER_BINARY_FORMATS 0x8DF9
 #define GL_NUM_PROGRAM_BINARY_FORMATS_OES 0x87FE
@@ -124,6 +126,10 @@ typedef char GLchar;
 #define GL_UNSIGNED_SHORT_4_4_4_4 0x8033
 #define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
 #define GL_UNSIGNED_SHORT_5_6_5 0x8363
+#define GL_UNSIGNED_SHORT_8_8_APPLE 0x85BA
+#define GL_UNSIGNED_SHORT_8_8_REV_APPLE 0x85BB
+#define GL_RGB_422_APPLE 0x8A1F
+#define GL_HALF_FLOAT_OES 0x8D61
 #define GL_NEAREST_MIPMAP_NEAREST 0x2700
 #define GL_REPEAT 0x2901
 #define GL_TEXTURE_CUBE_MAP 0x8513
@@ -204,6 +210,9 @@ void glGetShaderInfoLog(GLuint sh, GLsizei n, GLsizei *len, GLchar *log);
 GLuint glCreateProgram(void);
 void glAttachShader(GLuint prog, GLuint sh);
 void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name);
+GLint glGetAttribLocation(GLuint prog, const GLchar *name);
+void glGenerateMipmap(GLenum target);
+void glDiscardFramebufferEXT(GLenum target, GLsizei count, const GLenum *attachments);
 void glLinkProgram(GLuint prog);
 void glGetProgramiv(GLuint prog, GLenum pname, GLint *v);
 void glUseProgram(GLuint prog);

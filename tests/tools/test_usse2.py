@@ -19,6 +19,9 @@ from fourscore_tools import usse2
         (0xFB24000001200082, "emit.t0 r0, r2, r4 [immlo=4 f20=1 end]"),
         (0xFA44000000000353, "phas #0x1a98"),
         (0xF804014000000000, "nop [end]"),
+        # the mask of sop2m is stored rotated: bit 0 of the field is w
+        (0x91810802A0002100, "sop2m pa0.w, pa66, #0 [mod1=1]"),
+        (0x90807180B80001C6, "sop2m r64.xyz, pa3, sa70 [sel1=6]"),
     ],
 )
 def test_captured_words(word: int, text: str) -> None:

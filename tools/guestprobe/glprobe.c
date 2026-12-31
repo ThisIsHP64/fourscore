@@ -1,5 +1,5 @@
 /*
- * glprobe: a headless opengl es 2.0 program for the emulated iphone 4.
+ * glprobe: a headless opengl es 2.0 program for the emulated iphone 4 and iphone 5.
  *
  * each case renders offscreen with one driver feature the renderer has not
  * seen in captures yet (msaa resolve, depth load/store between renders, depth
@@ -1554,6 +1554,417 @@ static void case_fog(void)
     }
 }
 
+/* extension names are separated by spaces, so a name that starts another one's must not count */
+static int has_extension(const char *name)
+{
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    size_t n = strlen(name);
+
+    while (ext && (ext = strstr(ext, name)) != 0) {
+        if (ext[n] == ' ' || ext[n] == 0) {
+            return 1;
+        }
+        ext += n;
+    }
+    plog("glprobe:   skipped, %s is not listed\n", name);
+    return 0;
+}
+
+/* case 46: what the driver offers, one name per line. nothing is drawn or checked */
+static void case_extensions(void)
+{
+    static char name[96];
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    size_t n = 0;
+
+    stage_case = 46;
+    stage = "query";
+    plog("glprobe: case 46 extensions (pid %d)\n", getpid());
+    plog("glprobe:   renderer %s\n", (const char *)glGetString(GL_RENDERER));
+    plog("glprobe:   version %s\n", (const char *)glGetString(GL_VERSION));
+    for (; ext && *ext; ext++) {
+        if (*ext != ' ' && n + 1 < sizeof name) {
+            name[n++] = *ext;
+        }
+        if ((*ext == ' ' || ext[1] == 0) && n) {
+            name[n] = 0;
+            plog("glprobe:   offers %s\n", name);
+            n = 0;
+        }
+    }
+}
+
+/* a program that samples tex with the given sampler precision and scales the colour */
+static GLuint sampling_prog(const char *precision, const char *uv, const char *scale)
+{
+    static char fs[256];
+
+    snprintf(fs, sizeof fs,
+             "precision %s float;\nvarying mediump vec2 v_uv;\nuniform %s sampler2D tex;\n"
+             "void main() { gl_FragColor = texture2D(tex, %s) * %s; }\n", precision, precision, uv, scale);
+    return prog_from(fs, 1);
+}
+
+static const struct {
+    GLenum fmt;
+    unsigned channels;
+    const char *label;
+} FLOAT_FORMATS[] = {
+    {GL_RGBA, 4, "rgba"}, {GL_RGB, 3, "rgb"}, {GL_LUMINANCE_ALPHA, 2, "la"}, {GL_LUMINANCE, 1, "l"}, {GL_ALPHA, 1, "a"},
+};
+
+/*
+ * cases 47 and 48: float and half float textures. the sampler's precision picks the form in which a sample reaches
+ * the shader, and a computed coordinate samples from the program instead of before it. the first three rows hold
+ * 1 to 4, beyond what a fixed point path keeps; lowp cannot, so its row holds a quarter of that.
+ */
+static void float_textures(int number, const char *name, GLenum type, const char *extension)
+{
+    static const struct {
+        const char *precision, *uv, *scale;
+        int small;
+    } ROWS[] = {
+        {"highp", "v_uv", "0.25", 0}, {"mediump", "v_uv", "0.25", 0}, {"mediump", "v_uv * 0.5 + 0.25", "0.25", 0},
+        {"lowp", "v_uv", "1.0", 1},
+    };
+    static const char *const ROW_NAMES[] = {"highp", "mediump", "computed", "lowp"};
+    static const unsigned short HALVES[2][4] = {{0x3c00, 0x4000, 0x4200, 0x4400}, {0x3400, 0x3800, 0x3a00, 0x3c00}};
+    static const unsigned char LEVELS[4] = {0x40, 0x80, 0xbf, 0xff};
+    static GL_DATA float f[4 * 4 * 4];
+    static GL_DATA unsigned short h[4 * 4 * 4];
+
+    make_fbo(0, 1);
+    begin(number, name, 0);
+    if (!has_extension(extension)) {
+        return;
+    }
+    for (unsigned r = 0; r < 4; r++) {
+        GLuint prog = sampling_prog(ROWS[r].precision, ROWS[r].uv, ROWS[r].scale);
+
+        for (unsigned i = 0; i < 5; i++) {
+            unsigned n = FLOAT_FORMATS[i].channels;
+
+            for (unsigned t = 0; t < 16 * n; t++) {
+                f[t] = (float)(t % n + 1) * (ROWS[r].small ? 0.25f : 1.0f);
+                h[t] = HALVES[ROWS[r].small][t % n];
+            }
+            new_texture(GL_TEXTURE_2D, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, (GLint)FLOAT_FORMATS[i].fmt, 4, 4, 0, FLOAT_FORMATS[i].fmt, type,
+                         type == GL_FLOAT ? (const void *)f : (const void *)h);
+            check_gl(FLOAT_FORMATS[i].label);
+            glViewport((GLint)i * 12, (GLint)r * 16, 12, 16);
+            draw_textured(prog);
+        }
+    }
+    glViewport(0, 0, W, H);
+    read_back();
+    for (unsigned r = 0; r < 4; r++) {
+        /* a texture without alpha samples as 1, which the first rows scale like the rest */
+        unsigned one = ROWS[r].small ? 0xff : 0x40;
+
+        for (unsigned i = 0; i < 5; i++) {
+            char label[32];
+            unsigned a = LEVELS[0], want = 0;
+
+            switch (FLOAT_FORMATS[i].fmt) {
+            case GL_RGBA:
+                want = (unsigned)LEVELS[0] << 24 | (unsigned)LEVELS[1] << 16 | (unsigned)LEVELS[2] << 8 | LEVELS[3];
+                break;
+            case GL_RGB:
+                want = (unsigned)LEVELS[0] << 24 | (unsigned)LEVELS[1] << 16 | (unsigned)LEVELS[2] << 8 | one;
+                break;
+            case GL_LUMINANCE_ALPHA:
+                want = a << 24 | a << 16 | a << 8 | LEVELS[1];
+                break;
+            case GL_LUMINANCE:
+                want = a << 24 | a << 16 | a << 8 | one;
+                break;
+            default:
+                want = a;
+                break;
+            }
+            snprintf(label, sizeof label, "%s %s", FLOAT_FORMATS[i].label, ROW_NAMES[r]);
+            expect(label, (int)i * 12 + 6, (int)r * 16 + 8, want, 3);
+        }
+    }
+}
+
+static void case_float_tex(void)
+{
+    float_textures(47, "float-tex", GL_FLOAT, "GL_OES_texture_float");
+}
+
+static void case_half_tex(void)
+{
+    float_textures(48, "half-tex", GL_HALF_FLOAT_OES, "GL_OES_texture_half_float");
+}
+
+/* case 49: packed 4:2:2 textures. the driver does no colour conversion: red is cr, green is y, and blue is cb */
+static void case_rgb422(void)
+{
+    static GL_DATA const unsigned char uyvy[] = {
+        0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80,
+        0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80,
+    };
+    static GL_DATA const unsigned char yuyv[] = {
+        0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0,
+        0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0, 0x80, 0x40, 0x80, 0xc0,
+    };
+    static const char *const PRECISIONS[2] = {"lowp", "mediump"};
+
+    make_fbo(0, 1);
+    begin(49, "rgb422", 0);
+    if (!has_extension("GL_APPLE_rgb_422")) {
+        return;
+    }
+    for (int p = 0; p < 2; p++) {
+        GLuint prog = sampling_prog(PRECISIONS[p], "v_uv", "1.0");
+
+        for (int i = 0; i < 2; i++) {
+            new_texture(GL_TEXTURE_2D, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 4, 4, 0, GL_RGB_422_APPLE,
+                         i ? GL_UNSIGNED_SHORT_8_8_REV_APPLE : GL_UNSIGNED_SHORT_8_8_APPLE, i ? yuyv : uyvy);
+            check_gl("glTexImage2D 422");
+            glViewport(i * 32, p * 32, 32, 32);
+            draw_textured(prog);
+        }
+    }
+    glViewport(0, 0, W, H);
+    read_back();
+    for (int p = 0; p < 2; p++) {
+        expect(p ? "uyvy mediump" : "uyvy lowp", 16, p * 32 + 16, 0xc08040ff, 3);
+        expect(p ? "yuyv mediump" : "yuyv lowp", 48, p * 32 + 16, 0xc08040ff, 3);
+    }
+}
+
+/* cases 50 and 51: a half float render target, checked by drawing it at a quarter so values above 1 must survive */
+static void case_half_target(void)
+{
+    static const char *const fs =
+        "precision mediump float;\nuniform mediump vec4 col;\nvoid main() { gl_FragColor = col; }\n";
+    GLuint fbo = 0;
+
+    stage_case = 50;
+    stage = "setup";
+    if (!has_extension("GL_EXT_color_buffer_half_float") || !has_extension("GL_OES_texture_half_float")) {
+        return;
+    }
+    GLuint prog = prog_from(fs, 0);
+    GLuint tex = new_texture(GL_TEXTURE_2D, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA, GL_HALF_FLOAT_OES, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        plog("glprobe: half float framebuffer incomplete\n");
+        failures++;
+        return;
+    }
+    glViewport(0, 0, W, H);
+    begin(50, "half-target", 0);
+    glUseProgram(prog);
+    glUniform4f(glGetUniformLocation(prog, "col"), 1.0f, 2.0f, 3.0f, 4.0f);
+    quad(-1, -1, 0, 1, 0);
+    glFlush();
+    make_fbo(0, 1);
+    begin(51, "half-sample", 0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    draw_textured(sampling_prog("mediump", "v_uv", "0.25"));
+    read_back();
+    expect("beyond one", 16, 32, 0x4080bfff, 3);
+    expect("cleared", 48, 32, 0x0d000040, 2);
+}
+
+/*
+ * case 52: vertices from 3, 4, 6, and 8 buffers, each with its own stride. every value read from its own place is 1
+ * and what lies between is 0, so a wrong stride darkens the quad.
+ */
+#define STREAMS_MAX 8
+static void case_streams(void)
+{
+    static const int COUNTS[4] = {3, 4, 6, 8};
+    static GL_DATA const GLfloat corners[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    static GL_DATA GLfloat data[4 * (STREAMS_MAX + 2)];
+    static char vs[768];
+
+    make_fbo(0, 1);
+    begin(52, "streams", 0);
+    for (int k = 0; k < 4; k++) {
+        GLuint buffers[STREAMS_MAX];
+        int n = snprintf(vs, sizeof vs, "attribute vec4 pos;\nvarying mediump vec4 v;\n");
+
+        for (int a = 1; a < COUNTS[k]; a++) {
+            n += snprintf(vs + n, sizeof vs - (size_t)n, "attribute float a%d;\n", a);
+        }
+        n += snprintf(vs + n, sizeof vs - (size_t)n, "void main() {\n gl_Position = pos;\n float s = 0.0;\n");
+        for (int a = 1; a < COUNTS[k]; a++) {
+            n += snprintf(vs + n, sizeof vs - (size_t)n, " s += a%d;\n", a);
+        }
+        snprintf(vs + n, sizeof vs - (size_t)n, " v = vec4(s / %d.0, 0.5, 0.0, 1.0);\n}\n", COUNTS[k] - 1);
+        GLuint prog = link_prog(vs, "varying mediump vec4 v;\nvoid main() { gl_FragColor = v; }\n", 0);
+
+        glUseProgram(prog);
+        glGenBuffers(COUNTS[k], buffers);
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+        for (int a = 1; a < COUNTS[k]; a++) {
+            char name[8];
+            int words = a + 2;
+
+            for (int i = 0; i < 4 * words; i++) {
+                data[i] = i % words == 0 ? 1.0f : 0.0f;
+            }
+            snprintf(name, sizeof name, "a%d", a);
+            GLuint at = (GLuint)glGetAttribLocation(prog, name);
+            glBindBuffer(GL_ARRAY_BUFFER, buffers[a]);
+            glBufferData(GL_ARRAY_BUFFER, 4 * words * 4, data, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(at);
+            glVertexAttribPointer(at, 1, GL_FLOAT, 0, words * 4, 0);
+        }
+        glViewport((k & 1) * 32, (k >> 1) * 32, 32, 32);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        for (GLuint a = 1; a < STREAMS_MAX; a++) {
+            glDisableVertexAttribArray(a);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+    glViewport(0, 0, W, H);
+    read_back();
+    for (int k = 0; k < 4; k++) {
+        char label[32];
+
+        snprintf(label, sizeof label, "%d buffers", COUNTS[k]);
+        expect(label, (k & 1) * 32 + 4, (k >> 1) * 32 + 4, 0xff8000ff, 2);
+        expect(label, (k & 1) * 32 + 27, (k >> 1) * 32 + 27, 0xff8000ff, 2);
+    }
+}
+
+/* case 53: polygon offset by slope alone, on a plane slanted in depth. the factors differ in size, so a capture
+ * shows where the state words keep them */
+static void case_slope_bias(void)
+{
+    static GL_DATA const GLfloat plane[] = {-1, -1, -0.5f, 1, 1, -1, 0.5f, 1, -1, 1, -0.5f, 1, 1, 1, 0.5f, 1};
+
+    make_fbo(GL_DEPTH_COMPONENT16, 1);
+    begin(53, "slope-bias", GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_SCISSOR_TEST);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, 0, 0, plane);
+    glScissor(0, 0, W, H);
+    flat(1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-3.0f, 0.0f);
+    glScissor(0, 0, W / 2, H);
+    flat(0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glPolygonOffset(5.0f, 0.0f);
+    glScissor(W / 2, 0, W / 2, H);
+    flat(0, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    read_back();
+    expect("pulled green", 16, 32, 0x00ff00ff, 2);
+    expect("pushed red", 48, 32, 0xff0000ff, 2);
+}
+
+/* case 54: mipmaps made by the driver, down to targets smaller than a tile of the gpu. the left half of the texture is
+ * white and the right half blue, so every level but the last keeps two flat halves */
+static void case_small_copies(void)
+{
+    static GL_DATA unsigned char texels[16 * 16 * 4];
+    GLuint tex;
+
+    for (int i = 0; i < 16 * 16; i++) {
+        texels[4 * i] = texels[4 * i + 1] = i % 16 < 8 ? 255 : 0;
+        texels[4 * i + 2] = texels[4 * i + 3] = 255;
+    }
+    make_fbo(0, 1);
+    begin(54, "small-copies", 0);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    check_gl("glGenerateMipmap");
+    glViewport(0, 32, 16, 16);
+    draw_textured(tex_prog);
+    glViewport(16, 32, 8, 8);
+    draw_textured(tex_prog);
+    glViewport(24, 32, 4, 4);
+    draw_textured(tex_prog);
+    glViewport(28, 32, 2, 2);
+    draw_textured(tex_prog);
+    glViewport(0, 0, W, H);
+    read_back();
+    expect("level 0 white", 4, 40, 0xffffffff, 2);
+    expect("level 0 blue", 12, 40, 0x0000ffff, 2);
+    expect("level 1 white", 17, 36, 0xffffffff, 2);
+    expect("level 1 blue", 22, 36, 0x0000ffff, 2);
+    expect("level 2 white", 24, 34, 0xffffffff, 2);
+    expect("level 2 blue", 27, 34, 0x0000ffff, 2);
+    expect("level 3 white", 28, 33, 0xffffffff, 2);
+    expect("level 3 blue", 29, 33, 0x0000ffff, 2);
+}
+
+/* case 55: a depth buffer the app gives up after the frame, as games do, needs no store */
+static void case_depth_discard(void)
+{
+    static const GLenum depth = GL_DEPTH_ATTACHMENT;
+
+    make_fbo(GL_DEPTH_COMPONENT16, 1);
+    begin(55, "depth-discard", GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    flat(0, 1, 0, 1);
+    quad(-1, -1, 0, 1, 0.25f);
+    flat(1, 0, 0, 1);
+    quad(-1, -1, 1, 1, 0.5f);
+    glDisable(GL_DEPTH_TEST);
+    glDiscardFramebufferEXT(GL_FRAMEBUFFER, 1, &depth);
+    check_gl("glDiscardFramebufferEXT");
+    read_back();
+    expect("near green", 16, 32, 0x00ff00ff, 2);
+    expect("far red", 48, 32, 0xff0000ff, 2);
+}
+
+/* case 56: indices that start in the middle of a word of their buffer, as in games that keep many objects in one buffer.
+ * read one index early, the draw loses its right top corner */
+static void case_index_offset(void)
+{
+    static GL_DATA const GLfloat v[] = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+    static GL_DATA const unsigned short idx[] = {3, 0, 1, 2, 0, 2, 3};
+    GLuint b[2];
+
+    make_fbo(0, 1);
+    begin(56, "index-offset", 0);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    flat(1, 0, 1, 1);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 4, GL_FLOAT, 0, 0, 0);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)sizeof idx[0]);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    read_back();
+    expect("left bottom", 1, 1, 0xff00ffff, 2);
+    expect("right bottom", 62, 1, 0xff00ffff, 2);
+    expect("left top", 1, 62, 0xff00ffff, 2);
+    expect("right top", 62, 62, 0xff00ffff, 2);
+}
+
 struct probe_case {
     const char *name;
     void (*run)(void);
@@ -1601,6 +2012,16 @@ static const struct probe_case CASES[] = {
     {"vertex-colour", case_vertex_colour},
     {"code-heap", case_code_heap},
     {"fog", case_fog},
+    {"extensions", case_extensions},
+    {"float-tex", case_float_tex},
+    {"half-tex", case_half_tex},
+    {"rgb422", case_rgb422},
+    {"half-target", case_half_target},
+    {"streams", case_streams},
+    {"slope-bias", case_slope_bias},
+    {"small-copies", case_small_copies},
+    {"depth-discard", case_depth_discard},
+    {"index-offset", case_index_offset},
 };
 
 int main(int argc, char **argv)
