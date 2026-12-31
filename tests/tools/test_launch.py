@@ -542,7 +542,10 @@ def test_only_a_white_iphone5_boots_white(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(launch, "build_argv", lambda cfg: booted.append(cfg.bundle) or [str(cfg.qemu)])
     cfg = launch.LaunchConfig(device=device, qemu=qemu, bundle=bundle, nand=nand, log_dir=tmp_path / "logs", skin=skin)
     assert launch.run(cfg) == 0
-    assert booted == [tmp_path / "logs" / launch.WHITE_BUNDLE_NAME if white else bundle]
+    if white:
+        assert booted == [tmp_path / "logs" / launch.WHITE_BUNDLE_NAME]
+    else:
+        assert booted == [tmp_path / "logs" / launch.DEVICE_BUNDLE_NAME if device.launch_boot_args else bundle]
     # the built phone's own bundle stays black, so another frame brings the black screen back
     assert bundle.read_bytes() == before
     if white:
@@ -550,8 +553,24 @@ def test_only_a_white_iphone5_boots_white(tmp_path: Path, monkeypatch: pytest.Mo
         cfg.location = "1.000000,2.000000"
         assert launch.run(cfg) == 0
         both = kernelboot.Bundle.parse(booted[-1].read_bytes())
-        assert kernelboot.command_line_of(both)[1] == "-v fs_location=1.000000,2.000000"
+        assert kernelboot.command_line_of(both)[1] == "-v charger-sleep-interval=0 fs_location=1.000000,2.000000"
         assert both.segments[2].data == bytes((255, 255, 255, 0, 0, 0, 0, 0))
+
+
+def test_device_bundle_keeps_an_iphone5_from_system_sleep(tmp_path: Path) -> None:
+    from fourscore_tools import kernelboot
+
+    bundle = _real_bundle(tmp_path / "boot.fsb")
+    out = launch.device_bundle(bundle, IPHONE5, tmp_path / "logs")
+    assert out == tmp_path / "logs" / launch.DEVICE_BUNDLE_NAME
+    line = kernelboot.command_line_of(kernelboot.Bundle.parse(out.read_bytes()))[1]
+    assert line == "-v serial=3 charger-sleep-interval=0"
+    # a second pass over its own result adds nothing
+    again = launch.device_bundle(out, IPHONE5, tmp_path / "again")
+    assert again.read_bytes() == out.read_bytes()
+    bundle.write_bytes(b"junk")
+    with pytest.raises(launch.LaunchError, match="cannot add boot arguments"):
+        launch.device_bundle(bundle, IPHONE5, tmp_path / "logs")
 
 
 def test_white_bundle_reports_a_damaged_bundle(tmp_path: Path) -> None:

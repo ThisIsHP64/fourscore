@@ -383,7 +383,8 @@ host. Start it with `-nic user,model=bcm4334-usb`; the launcher's tools pick the
 
 - A restart inside one QEMU process hangs early, with and without Wi-Fi. The launcher is not affected, because it runs QEMU
   with `-no-reboot`. Fixed in session 16.
-- The phone counts as plugged in and never enters system sleep, so only the screen lock was tested.
+- Only the screen lock was tested, not system sleep. A phone left locked could still enter system sleep and hang: see
+  "System sleep" in `hardware.md`.
 - `remote/drives-buttons-and-rotation` of the iPhone 4's tests failed once, while a phone and both test suites ran: it read
   a byte where it expected the connection to close. It passed in more than 100 runs after that. Session 16 fixes the test.
 

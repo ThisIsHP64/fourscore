@@ -181,7 +181,7 @@ I2C0, address 0x74, interrupt on gpio pin 6. Registers are read at 0x80bdc794 an
 | Register | Use |
 |---|---|
 | 0x01 to 0x09 | Events, cleared by reading. Event 2 bit 5 is the end of an adc conversion |
-| 0x0a to 0x11 | Status. Bit 3 of 0x0a is usb power |
+| 0x0a to 0x11 | Status. Bits 3 and 6 of 0x0a are usb power, see "System sleep" |
 | 0x12 to 0x1a | Event masks |
 | 0x1b | Bit 0 is standby or power off |
 | 0x1e | Page, for registers from 0x5e up |
@@ -193,6 +193,23 @@ I2C0, address 0x74, interrupt on gpio pin 6. Registers are read at 0x80bdc794 an
 | 0x99 | Watchdog: bit 0 arms it, bit 2 has it fed by the keepact line, gpio pin 19 |
 | 0xa5 to 0xa8 | Clock offset |
 | 0xb0 | Boot flags, 0x90 for a restart |
+
+### System sleep
+
+iOS 7 puts a locked phone into system sleep about a minute after the start, a little later with Wi-Fi. The display, Wi-Fi, and
+the flash go off (`AppleNANDFTL::setPowerState: sleep-drain complete`), and nothing in the machine wakes the kernel again.
+`AppleD1972PMUPowerSource` decides whether that sleep is allowed (function at 0x80be39cc):
+
+- Status register 0x0a: bit 3 is USB power, and a cable that was off counts as attached only once bit 6 is up as well. The
+  model had bit 3 alone, so the phone ran from its battery.
+- With power, sleep is allowed only while `charger-sleep-interval` is not 0. It is a device tree property, and a boot argument
+  of the same name wins. The launcher passes 0 at each start (`launch_boot_args` in `devices.py`), and the driver then logs
+  `disabling idle sleep`.
+- The supply still reads `usb disabled`, because the port chip reports nothing in the port. So iOS shows a full battery that
+  does not charge.
+- Boot argument `pmu-debug=1` turns the driver's log on. `enable-acsleep=1` allows the sleep in spite of a cable.
+
+A phone started without the launcher needs the boot argument in its bundle.
 
 ### Display
 

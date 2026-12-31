@@ -33,6 +33,8 @@ STATE_IMAGE_NAME = "nand.img"
 STATE_LOCK_NAME = "run.lock"
 # the boot bundle copy that carries this run's location, written next to the run logs
 LOCATED_BUNDLE_NAME = "boot-located.fsb"
+# the copy with the boot arguments its device always gets
+DEVICE_BUNDLE_NAME = "boot-device.fsb"
 # the copy that boots with a black logo on white
 WHITE_BUNDLE_NAME = "boot-white.fsb"
 # kernel argument the guest location helper reads (see location.py, tools/guestlocation)
@@ -371,6 +373,17 @@ def located_bundle(bundle: Path, location: str, out_dir: Path) -> Path:
     return _write_bundle(located, out_dir / LOCATED_BUNDLE_NAME)
 
 
+def device_bundle(bundle: Path, device: Device, out_dir: Path) -> Path:
+    """writes a copy of the bundle whose kernel command line has the device's launch_boot_args, and returns its path."""
+    try:
+        parsed = kernelboot.Bundle.parse(bundle.read_bytes())
+        for key, value in device.launch_boot_args:
+            parsed = kernelboot.with_boot_arg(parsed, key, value)
+    except kernelboot.KernelBootError as exc:
+        raise LaunchError(f"cannot add boot arguments to {bundle}: {exc}") from exc
+    return _write_bundle(parsed, out_dir / DEVICE_BUNDLE_NAME)
+
+
 def white_bundle(bundle: Path, device: Device, out_dir: Path) -> Path:
     """writes a copy of the bundle that boots with a black logo on white, and returns its path."""
     try:
@@ -398,6 +411,8 @@ def run(cfg: LaunchConfig) -> int:
         cfg.render_cache.parent.mkdir(parents=True, exist_ok=True)
     if cfg.qmp is not None:
         cfg.qmp.unlink(missing_ok=True)
+    if cfg.device.launch_boot_args:
+        cfg = replace(cfg, bundle=device_bundle(cfg.bundle, cfg.device, cfg.log_dir))
     if cfg.skin == "white" and cfg.device.white_boot:
         cfg = replace(cfg, bundle=white_bundle(cfg.bundle, cfg.device, cfg.log_dir))
     if cfg.location is not None:

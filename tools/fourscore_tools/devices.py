@@ -164,6 +164,8 @@ class Device:
     skins_folder: str = ""
     # whether its ios has a black logo on white for phones with a white front (new in ios 7)
     white_boot: bool = False
+    # kernel boot arguments the launcher adds at each start, so phones built before one existed get it too
+    launch_boot_args: tuple[tuple[str, str], ...] = ()
 
 
 # an emulated phone cannot install an update. with wi-fi, this service also asks about every file in apple's catalogue
@@ -510,6 +512,9 @@ IPHONE5 = Device(
     ),
     skins_folder="iphone5",
     white_boot=True,
+    # a locked phone would enter system sleep, which the machine cannot wake from. with usb power, the kernel's power
+    # driver only allows that sleep while this interval is not 0
+    launch_boot_args=(("charger-sleep-interval", "0"),),
 )
 
 # the phone commands and saved options mean when they name none
